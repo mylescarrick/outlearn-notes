@@ -26,6 +26,16 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   without them. Deploying needs Myles's approval and `bun run cf-login` first.
 - `bun run types` regenerates `.cloudflare/types` after changing `cloudflare.config.ts`.
 
+## The app (`app/`, macOS only)
+
+- Build and run it on a Mac satellite: `cargo build -p notes-app`, `cargo test -p notes-app`, and
+  headless checks with `./target/debug/notes --scene page --snap out.png --scale 2`.
+- Rune is pinned to one `dev` rev in `app/Cargo.toml` and the root `Cargo.toml`'s
+  `[patch.crates-io]`; change them together.
+- The app reads only through the server's JSON API (`server/src/api.ts`), never Artifacts.
+- In an orb, `cf dev` listens on `[::1]` only, while a Mac port forward connects to 127.0.0.1;
+  relay 127.0.0.1:5173 to `[::1]:5173` in the orb to point the app at the local server.
+
 ## Cloudflare access
 
 Adapted from portona-deploy and outlearn26.

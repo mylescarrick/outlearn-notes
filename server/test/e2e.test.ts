@@ -322,3 +322,47 @@ test("pages are MCP resources", async () => {
   const { contents } = await myles.client.readResource({ uri: big.uri })
   expect((contents[0] as { text: string }).text).toStartWith("# Big\n\nParagraph 0")
 })
+
+test("the app's JSON API reads Spaces and pages with the same token as /mcp", async () => {
+  const token = await signIn(origin)
+  const get = async (path: string, init?: RequestInit) => {
+    const res = await fetch(`${origin}/mcp/api/${path}`, {
+      ...init,
+      headers: { authorization: `Bearer ${token}` },
+    })
+    return { status: res.status, json: (await res.json()) as any }
+  }
+  expect((await get("me")).json).toMatchObject({ email: "myles@example.com" })
+  const spaces = (await get("spaces")).json
+  expect(spaces.map((s: { kind: string; name: string }) => [s.kind, s.name])).toEqual([
+    ["personal", "myles's notes"],
+    ["team", "Notes team"],
+  ])
+  const team = spaces[1].id
+  await myles.call("create_page", {
+    space: team,
+    path: "plan/next-steps",
+    title: "Next steps",
+    markdown: "# Next\n\n- one\n- two",
+  })
+  const pages = (await get(`spaces/${team}/pages`)).json
+  expect(pages.pages.map((p: { path: string }) => p.path)).toEqual(["plan", "plan/next-steps"])
+
+  // A nested path, with its slash plain or encoded, and the page ID all read the page.
+  const page = (await get(`spaces/${team}/pages/plan/next-steps`)).json
+  expect(page).toMatchObject({ title: "Next steps", markdown: "# Next\n\n- one\n- two" })
+  expect(page.blocks.map((b: { text: string }) => b.text)).toEqual(["# Next", "- one\n- two"])
+  expect((await get(`spaces/${team}/pages/plan%2Fnext-steps`)).json.id).toBe(page.id)
+  expect((await get(`spaces/${team}/pages/${page.id}`)).json.path).toBe("plan/next-steps")
+  expect((await get("spaces/personal/pages")).json.pages.length).toBeGreaterThan(0)
+
+  expect(await get(`spaces/${team}/pages/nope`)).toEqual({
+    status: 404,
+    json: { error: 'No page "nope" in this Space.' },
+  })
+  // Sam's personal Space isn't Myles's to read.
+  const samsSpace = (await sam.call("list_spaces")).json[0].id
+  expect((await get(`spaces/${samsSpace}/pages`)).status).toBe(404)
+  expect((await get("spaces", { method: "POST" })).status).toBe(405)
+  expect((await fetch(`${origin}/mcp/api/spaces`)).status).toBe(401)
+})

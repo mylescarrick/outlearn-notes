@@ -1,0 +1,47 @@
+# Notes for macOS
+
+A native app in [Rune](https://github.com/anomalyco/rune), read-only for now: sign in, list your
+Personal and Team Spaces, browse each Space's page tree, and read a page rendered as Markdown.
+
+It reads through the server's JSON API (`server/src/api.ts`, under `/mcp/api/`), never from
+Artifacts directly, so every read goes through the same operations and role checks as the MCP
+tools.
+
+## Running it
+
+On a Mac with Rust (the toolchain is pinned in `rust-toolchain.toml`), from the repository root:
+
+```sh
+NOTES_SERVER=https://<your notes host> cargo run -p notes-app
+```
+
+`NOTES_SERVER` only fills in the server field; you can type it instead. Click **Sign in**: the
+browser opens the server's `/authorize` page behind Cloudflare Access, and after **Allow** the app
+has your Spaces. The session (a refresh token and the app's client ID) stays in the Keychain under
+`com.mylescarrick.notes.session`, so the next launch opens signed in. **Sign out** deletes it.
+
+Against `bun run dev` instead, use `NOTES_SERVER=http://localhost:5173`; the dev login signs you
+in without Access.
+
+## How sign-in works
+
+The app signs in the way an MCP client does: dynamic client registration, then the authorization
+code flow with PKCE, with the code arriving on a loopback redirect
+(`http://127.0.0.1:<random port>/callback`, RFC 8252). Its tokens are bound to the `<server>/mcp`
+resource, which covers `/mcp/api/`. Access tokens live an hour and refresh on their own.
+
+## Checking it without a window
+
+Debug builds have Rune's headless tooling. The scenes use sample data and stay off the network
+and the Keychain:
+
+```sh
+cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also signed-out, signing-in, loading
+cargo test -p notes-app
+```
+
+## Not yet
+
+- Editing. Pages are rendered from the server's Markdown, so the app has no Rust page-format parser
+  yet; it needs one (tested against `spec/fixtures/`) once it edits blocks.
+- Attachments (`att:` images) show as a missing image.

@@ -9,7 +9,8 @@ A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 | `src/server.ts` | The Worker entry. `@cloudflare/workers-oauth-provider` serves `/token`, `/register` and the `.well-known` metadata, checks the access token on `/mcp`, and passes the signed-in user to it. |
 | `src/auth.ts` | `/authorize`: Cloudflare Access signs the user in (Google or one-time PIN); this page checks Access's JWT, asks the user to approve the client, and completes the grant. |
 | `src/mcp.ts` | The MCP tools and the `notes://<space>/<page>` resources, on the Agents SDK's `createMcpHandler` (MCP SDK v2). Thin: each tool calls one operation. |
-| `src/ops.ts` | Every operation, with the role check in D1 before it touches a Space. A future HTTP JSON API for the app calls the same functions. |
+| `src/api.ts` | The macOS app's JSON API under `/mcp/api/` (read-only: `me`, `spaces`, `spaces/<space>/pages`, `spaces/<space>/pages/<id or path>`). Under `/mcp` so the same OAuth tokens work; as thin as the tools. |
+| `src/ops.ts` | Every operation, with the role check in D1 before it touches a Space. The MCP tools and the JSON API both call these. |
 | `src/space.ts` | The `Space` Durable Object, one per Space: the single writer. Pages live in its SQLite (with FTS5 search), and it commits them to the Space's Artifacts repo in batches. |
 | `src/git.ts`, `src/memory-fs.ts` | isomorphic-git on an in-memory filesystem, because the Artifacts binding can't write files. The clone stays warm in the Durable Object. |
 | `src/format.ts` | The page format ([spec/page-format.md](../spec/page-format.md)). |
