@@ -1,8 +1,8 @@
 name: Release
 
 # Push a tag like v0.1.0 that matches app/Cargo.toml's version. CI runs again,
-# then a Mac builds the ad-hoc-signed app and attaches it to a GitHub release.
-# Server deploys stay manual (server/README.md, "Deploying").
+# then a Mac builds the ad-hoc-signed app and attaches it to a GitHub release,
+# and the server deploys (server/README.md, "Deploying from a tag").
 on:
   push:
     tags: ["v*"]
@@ -31,3 +31,42 @@ jobs:
           )"
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # The `production` environment admits only v* tags and holds the scoped
+  # Cloudflare API token and the deployment's values, as secrets so this public
+  # repo's logs mask them.
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: production
+    defaults:
+      run:
+        working-directory: server
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      NOTES_PUBLIC_URL: ${{ secrets.NOTES_PUBLIC_URL }}
+      NOTES_ACCESS_TEAM_DOMAIN: ${{ secrets.NOTES_ACCESS_TEAM_DOMAIN }}
+      NOTES_ACCESS_AUD: ${{ secrets.NOTES_ACCESS_AUD }}
+      NOTES_ACCESS_EMAILS: ${{ secrets.NOTES_ACCESS_EMAILS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # A patch to an older line must not roll the live server back.
+      - name: Only the newest release deploys
+        id: newest
+        run: |
+          newest=$(git tag -l 'v*' --sort=-v:refname | head -1)
+          if [ "$newest" = "$GITHUB_REF_NAME" ]; then echo deploy=true; else echo deploy=false; fi >> "$GITHUB_OUTPUT"
+      - if: steps.newest.outputs.deploy == 'true'
+        run: npm install -g "$(jq -r .packageManager package.json)"
+      - if: steps.newest.outputs.deploy == 'true'
+        run: bun install --frozen-lockfile
+      # Migrations only add tables and nullable columns, so they go first.
+      - if: steps.newest.outputs.deploy == 'true'
+        run: bunx cf d1 migrations apply "${{ secrets.NOTES_D1_DATABASE_ID }}"
+      # --quiet keeps binding values (such as the allowed emails) out of the log.
+      - if: steps.newest.outputs.deploy == 'true'
+        run: bun run deploy -- --quiet

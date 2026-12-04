@@ -36,8 +36,10 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   `bun check` and `bun test`, and the app's clippy and tests on Linux.
 - `.github/workflows/release.yml` runs on a `v*` tag pushed to `github`, which must match
   `app/Cargo.toml`'s version. It reruns CI, builds an ad-hoc-signed `Notes.app` on macOS
-  (`app/scripts/bundle-mac.sh`) and attaches the zip to a GitHub release. Tagging needs
-  Myles's approval. Server deploys stay manual (below).
+  (`app/scripts/bundle-mac.sh`) and attaches the zip to a GitHub release. If the tag is the
+  newest, it also applies D1 migrations and deploys the server with the scoped token in the
+  GitHub `production` environment (`server/README.md`, "Deploying from a tag"). Tagging is
+  deploying, so it needs Myles's approval.
 - Code is dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
 
 ## The app (`app/`, macOS only)
@@ -54,7 +56,9 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
 
 Adapted from portona-deploy and outlearn26.
 
-- No long-lived Cloudflare API tokens. Sign in with Myles's own scoped OAuth login:
+- No long-lived Cloudflare API tokens, with one exception: the release workflow's token, which
+  lives only as a secret in the GitHub `production` environment (v* tags only). Never copy it
+  anywhere else. Everything else signs in with Myles's own scoped OAuth login:
   `bun run cf-login`. Its scope sets are in `server/scripts/lib/cf.ts`: `deploy`, the default,
   covers Workers scripts, D1, R2, KV and Artifacts; `access` (`--scopes access`) adds Cloudflare
   Access, for setting up `/authorize`; `debug` (`--scopes debug`) adds Workers logs and tail.

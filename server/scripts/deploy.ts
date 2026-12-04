@@ -27,8 +27,12 @@ if (missing.length > 0) {
   process.exit(64)
 }
 
-await ensureCfLogin()
-const { CLOUDFLARE_API_TOKEN: _token, ...env } = process.env
+// The release workflow deploys with the scoped API token in its GitHub
+// `production` environment; everywhere else uses the login, never a token.
+const ci = process.env.GITHUB_ACTIONS === "true" && Boolean(process.env.CLOUDFLARE_API_TOKEN)
+if (!ci) await ensureCfLogin()
+const { CLOUDFLARE_API_TOKEN: token, ...env } = process.env
+if (ci) env.CLOUDFLARE_API_TOKEN = token
 const cf = fileURLToPath(new URL("../node_modules/.bin/cf", import.meta.url))
 const run = spawnSync(cf, ["deploy", ...process.argv.slice(2)], {
   cwd: fileURLToPath(new URL("..", import.meta.url)),

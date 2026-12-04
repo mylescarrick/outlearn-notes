@@ -82,7 +82,7 @@ environment variables on `mylescarrick/notes`, so every orb has them; never comm
 `cloudflare.config.ts` uses them only when `NOTES_DEPLOY=1`, which `bun run deploy` sets, so
 `cf dev` and the tests always get the local placeholders.
 
-To deploy a change:
+Normally a release deploys (below). To deploy a change by hand:
 
 1. `bun run cf-login`, and approve the link and code it prints (in an orb it exits 75; rerun it
    after approving).
@@ -96,6 +96,27 @@ copy; if it's ever needed again (a new deployment, or a rotation), generate 32 r
 base64, and pass it once with `bun run deploy -- --secrets-file <file>` or
 `env -u CLOUDFLARE_API_TOKEN bunx cf workers secrets update URL_SIGNING_KEY --worker notes`,
 then delete the file. Rotating it only breaks links issued in the last 15 minutes.
+
+### Deploying from a tag
+
+Pushing a `v*` tag to the GitHub mirror runs `.github/workflows/release.yml`. If the tag is the
+newest `v*` tag, its `deploy` job applies D1 migrations and runs `bun run deploy -- --quiet`
+with an API token instead of the login. An older tag (a patch to an older line) doesn't deploy.
+
+Its values are secrets in the repository's `production` environment (Settings → Environments),
+which admits only `v*` tags, so nothing else can read them, and the public logs mask them:
+
+| Secret | Value |
+| --- | --- |
+| `CLOUDFLARE_API_TOKEN` | A custom API token, below |
+| `CLOUDFLARE_ACCOUNT_ID` | The account Notes runs in |
+| `NOTES_D1_DATABASE_ID` | The `notes` D1 database's ID |
+| `NOTES_PUBLIC_URL`, `NOTES_ACCESS_TEAM_DOMAIN`, `NOTES_ACCESS_AUD`, `NOTES_ACCESS_EMAILS` | As in the Amp project |
+
+The token (My Profile → API Tokens → Create Custom Token) matches the `deploy` login's scopes:
+Account Settings Read, Workers Scripts Edit, D1 Edit, Workers R2 Storage Edit, Workers KV
+Storage Edit and Artifacts Edit, for this one account only. It can't touch Access, DNS or other
+accounts. Give it an expiry and replace it before then; if it leaks, roll it in the dashboard.
 
 ### A new deployment from scratch
 
