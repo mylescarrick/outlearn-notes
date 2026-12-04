@@ -580,7 +580,8 @@ export class Space extends DurableObject<Env> {
       )
       .one()
     let committed: string | null = null
-    if (pending.bytes >= this.policy.maxBytes || pending.blocks >= this.policy.maxBlocks) {
+    const big = pending.bytes >= this.policy.maxBytes || pending.blocks >= this.policy.maxBlocks
+    if (big && Date.now() >= this.retryAt) {
       committed = (await this.commitAuthor(actor.userId, "size")).commit
     }
     await this.schedule()
@@ -602,6 +603,11 @@ export class Space extends DurableObject<Env> {
   }
 
   private committing: Promise<unknown> = Promise.resolve()
+  // After failed commits: how many in a row, and when the next automatic
+  // try may run. Each failure doubles the wait, from the pause up to an hour,
+  // so a repo that keeps refusing pushes isn't retried in a loop.
+  private failures = 0
+  private retryAt = 0
 
   // Commits one author's pending changes and pushes them. Commits run one at
   // a time; edits that arrive during a push stay pending for the next one.
@@ -681,10 +687,14 @@ export class Space extends DurableObject<Env> {
         now(),
         String(error),
       )
-      // Try again after the pause.
-      await this.schedule(Date.now() + this.policy.pauseMs)
+      this.failures++
+      const wait = Math.min(this.policy.pauseMs * 2 ** (this.failures - 1), 3600_000)
+      this.retryAt = Date.now() + wait
+      await this.schedule()
       throw error
     }
+    this.failures = 0
+    this.retryAt = 0
     // Clear what was committed. If the author edited again during the push,
     // keep those files pending as a new batch.
     const latest = this.sql
@@ -724,8 +734,9 @@ export class Space extends DurableObject<Env> {
     return { commit: oid, files: files.size }
   }
 
-  // Sets the alarm for the next author whose changes come due.
-  private async schedule(at?: number) {
+  // Sets the alarm for the next author whose changes come due, but not
+  // before the retry time after a failed commit.
+  private async schedule() {
     const { pauseMs, maxAgeMs } = this.policy
     const due = this.sql
       .exec<{ due: number | null }>(
@@ -734,7 +745,7 @@ export class Space extends DurableObject<Env> {
         maxAgeMs,
       )
       .one().due
-    const next = at !== undefined ? Math.min(at, due ?? at) : due
+    const next = due === null ? null : Math.max(due, this.retryAt)
     if (next === null) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(next)
   }
