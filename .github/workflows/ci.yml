@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      # The Bun pinned in server/package.json.
+      - run: npm install -g "$(jq -r .packageManager package.json)"
+      - run: bun install --frozen-lockfile
+      - run: bun run types
+      - run: bun check
+      # The end-to-end tests run the Worker in Miniflare with local Artifacts,
+      # which needs only git.
+      - run: bun test
+
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Rune's Linux link libraries, as in Rune's own Linux CI.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+      # The toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo clippy --locked -p notes-app --all-targets
+      - run: cargo test --locked -p notes-app

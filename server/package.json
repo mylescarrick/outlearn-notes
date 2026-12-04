@@ -2,6 +2,8 @@
   "name": "notes-server",
   "private": true,
   "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "packageManager": "bun@1.4.4",
   "scripts": {
     "dev": "bun run ./scripts/dev.ts",
     "build": "cf build",

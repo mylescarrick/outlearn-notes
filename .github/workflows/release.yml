@@ -1,0 +1,33 @@
+name: Release
+
+# Push a tag like v0.1.0 that matches app/Cargo.toml's version. CI runs again,
+# then a Mac builds the ad-hoc-signed app and attaches it to a GitHub release.
+# Server deploys stay manual (server/README.md, "Deploying").
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches app/Cargo.toml
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)" = "$GITHUB_REF_NAME"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: app/scripts/bundle-mac.sh dist
+      - run: |
+          gh release create "$GITHUB_REF_NAME" dist/notes-*.zip --generate-notes --notes "$(cat <<'EOF'
+          Notes for macOS (Apple silicon), signed ad hoc and not notarized. After unzipping, clear the
+          quarantine flag before the first launch: `xattr -dr com.apple.quarantine Notes.app`.
+          EOF
+          )"
+        env:
+          GH_TOKEN: ${{ github.token }}

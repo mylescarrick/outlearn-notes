@@ -7,6 +7,9 @@ cd "$(dirname "$0")/../server"
 command -v git >/dev/null || { echo "git is required (local Artifacts runs a git server)" >&2; exit 1; }
 bun --revision
 
+# The public GitHub mirror (AGENTS.md, "GitHub mirror, CI and releases").
+git remote get-url github >/dev/null 2>&1 || git remote add github https://github.com/mylescarrick/outlearn-notes
+
 echo "Installing dependencies"
 time bun install --frozen-lockfile
 

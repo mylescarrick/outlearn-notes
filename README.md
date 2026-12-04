@@ -9,3 +9,8 @@ native macOS app in [Rune](https://github.com/anomalyco/rune).
   [app/README.md](app/README.md).
 - `spec/`: the page format ([spec/page-format.md](spec/page-format.md)) and the fixtures that
   every parser (the server's, and later the app's) is tested against.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option.

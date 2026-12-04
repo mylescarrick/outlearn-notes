@@ -26,6 +26,20 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   without them. Deploying needs Myles's approval and `bun run cf-login` first.
 - `bun run types` regenerates `.cloudflare/types` after changing `cloudflare.config.ts`.
 
+## GitHub mirror, CI and releases
+
+- `origin` (Amp) is the source of truth. The public mirror is
+  https://github.com/mylescarrick/outlearn-notes, the `github` remote (`.agents/setup` adds
+  it). After pushing `main` to `origin`, push it to `github` too: `git push github main`.
+  Pushing needs Myles's approval, as for `origin`.
+- `.github/workflows/ci.yml` runs on every push to `main` and every pull request: the server's
+  `bun check` and `bun test`, and the app's clippy and tests on Linux.
+- `.github/workflows/release.yml` runs on a `v*` tag pushed to `github`, which must match
+  `app/Cargo.toml`'s version. It reruns CI, builds an ad-hoc-signed `Notes.app` on macOS
+  (`app/scripts/bundle-mac.sh`) and attaches the zip to a GitHub release. Tagging needs
+  Myles's approval. Server deploys stay manual (below).
+- Code is dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
+
 ## The app (`app/`, macOS only)
 
 - Build and run it on a Mac satellite: `cargo build -p notes-app`, `cargo test -p notes-app`, and
