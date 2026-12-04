@@ -3,12 +3,29 @@
 A native app in [Rune](https://github.com/anomalyco/rune): sign in, list your Personal and Team
 Spaces, browse each Space's page tree, and read and edit pages.
 
-Editing works on blocks: click a block to edit its Markdown source in place. Clicking away saves
-it (a blank line splits it into more blocks; emptying it deletes it), Escape discards, and ⌘S also
-saves a version (a commit) now. **Add a block** adds one at the end, and **New page** creates a
-page. If someone else (a person, or an agent over MCP) changed the block since you opened it, the
-save is refused, the page reloads with their version, and your text is shown so you can copy it.
-Viewers can't edit.
+Pages edit in place in a rich editor (`src/rich.rs`) that offers only what Markdown can say:
+headings, paragraphs, bullet and numbered lists, quotes, code blocks, rules, bold, italic,
+strikethrough, inline code and links. The formatting bar, ⌘B and ⌘I, and Markdown typed at a
+line's start (`# `, `- `, `1. `, `> `, ` ``` `, `---`) apply them. Return starts a new paragraph
+and Shift-Return a line break. Pages stay plain Markdown on the server: each paragraph or list is
+one block, written in one canonical form, and an edit only touches the blocks whose Markdown
+changed. Emphasis Markdown can't express inside a word (`**~~a~~**bcd`) widens to the whole word
+rather than be lost.
+
+Blocks the editor can't show that way (images, tables, code with a language, a list item with two
+paragraphs) render as they are, and a click edits their Markdown source; Escape discards.
+
+Edits save a moment after typing stops and when the editor loses focus; ⌘S also saves a version
+(a commit) now. **New page** creates a page with its heading selected, and a heading at the top of
+a page renames it. If someone else (a person, or an agent over MCP) changed those blocks since
+you loaded them, the save is refused, the page reloads with their version, and your text is
+shown so you can copy it. Viewers can't edit.
+
+**Images**: drop image files on the page, paste a picture or image files, or use **Insert
+image**. Each uploads to the Space (`POST /mcp/api/spaces/<space>/attachments`, then the signed
+upload URL) and goes in as `![name](att:<id>)` after the block at the caret. Images on a page
+download through short-lived signed URLs and are cached in
+`~/Library/Caches/com.mylescarrick.notes/attachments`, since an attachment never changes.
 
 It reads through the server's JSON API (`server/src/api.ts`, under `/mcp/api/`), never from
 Artifacts directly, so every read goes through the same operations and role checks as the MCP
@@ -43,7 +60,7 @@ Debug builds have Rune's headless tooling. The scenes use sample data and stay o
 and the Keychain:
 
 ```sh
-cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also editing, conflict, signed-out, signing-in, loading
+cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, editing, uploading, conflict, signed-out, signing-in, loading
 cargo test -p notes-app
 ```
 

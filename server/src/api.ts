@@ -15,6 +15,8 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
 //   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?}
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
+//   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
+//   GET   /mcp/api/spaces/<space>/attachments/<id>     an attachment and a download URL
 //
 // Writes answer with the page as GET reads it, so the app has the new block
 // IDs. An edit whose `expect` no longer matches its block answers 409.
@@ -43,6 +45,11 @@ const createBody = z.object({
   message: z.string().max(500).optional(),
 })
 const versionBody = z.object({ message: z.string().max(500).optional() })
+const uploadBody = z.object({
+  filename: z.string().min(1).max(200),
+  contentType: z.string().min(1).max(200),
+  page: z.string().optional(),
+})
 
 export async function handleApi(request: Request, ops: Operations): Promise<Response> {
   const parts = new URL(request.url).pathname
@@ -60,7 +67,11 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
           : "page"
         : first === "spaces" && kind === "versions" && parts.length === 3
           ? "versions"
-          : "none"
+          : first === "spaces" && kind === "attachments" && parts.length <= 4
+            ? parts.length === 3
+              ? "attachments"
+              : "attachment"
+            : "none"
   // A page path's slashes may arrive encoded or not.
   const page = parts.slice(3).join("/")
   const body = async <T>(schema: z.ZodType<T>) => {
@@ -88,6 +99,14 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
       }
       case "POST versions":
         return Response.json(await ops.saveVersion(space, (await body(versionBody)).message))
+      case "POST attachments":
+        return Response.json(await ops.createUpload(space, strip(await body(uploadBody))), {
+          status: 201,
+        })
+      case "GET attachment": {
+        const { bytes: _bytes, ...att } = await ops.getAttachment(space, page, 0)
+        return Response.json(att)
+      }
     }
     return error(404, "No such endpoint.")
   } catch (e) {

@@ -90,6 +90,10 @@ pub enum Edit {
         after: Option<String>,
         text: String,
     },
+    Delete {
+        block: String,
+        expect: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -475,6 +479,104 @@ impl Api {
         )?;
         Ok(saved.commit)
     }
+
+    /// Uploads a file to the Space for this page and returns its attachment
+    /// ID: the server hands out a signed upload URL, then takes the bytes.
+    pub fn upload(
+        &self,
+        space: &str,
+        page: &str,
+        filename: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Upload {
+            id: String,
+            upload_url: String,
+        }
+        let body = serde_json::json!({
+            "filename": filename,
+            "contentType": content_type,
+            "page": page,
+        });
+        let upload: Upload =
+            self.call(&format!("spaces/{space}/attachments"), Some(("POST", body)))?;
+        let response = self
+            .http
+            .put(&upload.upload_url)
+            .header("content-type", content_type)
+            .send(&bytes[..])
+            .map_err(other)?;
+        match response.status().as_u16() {
+            201 => {
+                // Seed the cache, so the image shows without a download.
+                if let Some(path) = cache_path(space, &upload.id) {
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir).ok();
+                    }
+                    std::fs::write(&path, &bytes).ok();
+                }
+                Ok(upload.id)
+            }
+            413 => Err(Error::Other(
+                "That file is too large (the limit is 100 MB).".into(),
+            )),
+            status => Err(Error::Other(format!("The upload failed: {status}"))),
+        }
+    }
+
+    /// An attachment's bytes, from the disk cache or downloaded through a
+    /// short-lived signed URL. Attachments never change, so the cache never
+    /// goes stale.
+    pub fn attachment(&self, space: &str, id: &str) -> Result<Vec<u8>> {
+        let cached = cache_path(space, id);
+        if let Some(bytes) = cached.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            return Ok(bytes);
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Attachment {
+            download_url: String,
+        }
+        let att: Attachment = self.get(&format!("spaces/{space}/attachments/{id}"))?;
+        let mut response = self.http.get(&att.download_url).call().map_err(other)?;
+        if response.status().as_u16() != 200 {
+            return Err(Error::Other(format!(
+                "Downloading the attachment failed: {}",
+                response.status()
+            )));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(100 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(other)?;
+        if let Some(path) = cached {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            std::fs::write(&path, &bytes).ok();
+        }
+        Ok(bytes)
+    }
+}
+
+/// Where an attachment is cached: `~/Library/Caches/com.mylescarrick.notes/attachments/<space>/<id>`.
+fn cache_path(space: &str, id: &str) -> Option<std::path::PathBuf> {
+    let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !safe(space) || !safe(id) {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library/Caches/com.mylescarrick.notes/attachments")
+            .join(space)
+            .join(id),
+    )
 }
 
 fn random_token() -> String {

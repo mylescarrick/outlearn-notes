@@ -1,11 +1,14 @@
 //! The window: a sign-in screen, then a sidebar of Spaces and their page
-//! trees beside the page shown, rendered as Markdown.
+//! trees beside the page shown: rich editors for its text, with a
+//! formatting bar, and objects (images, tables…) rendered as Markdown.
 
-use rune::{Cx, El, Key, ScrollSpec, Tx, col, row, text};
+use rune::{
+    Block, Cx, El, FileDialogOptions, Key, Mark, ScrollSpec, TextEdit, Tx, col, el, row, text,
+};
 use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput, glyphs};
 
-use crate::{Editing, Load, Phase, State, Target};
+use crate::{Editing, Load, Phase, Run, Segment, Source, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
@@ -240,6 +243,12 @@ fn main(s: &State, k: &Kit) -> El {
                     .px(8.0)
                     .pb(8.0),
             );
+            if editable {
+                column = column.child(format_bar(s, k));
+                if let Some(link) = &s.link {
+                    column = column.child(link_field(link, k));
+                }
+            }
             if let Some(notice) = &s.notice {
                 column = column.child(
                     text(notice.clone())
@@ -254,41 +263,42 @@ fn main(s: &State, k: &Kit) -> El {
                         .fill(c.layer_02),
                 );
             }
-            for block in &page.blocks {
-                column = column.child(match &s.editing {
-                    Some(e) if e.target.key() == block.id => editor(e, k),
-                    _ => block_view(&block.id, &block.text, editable, k),
+            for segment in &s.segments {
+                column = column.child(match segment {
+                    Segment::Run(run) => run_view(run, editable, k),
+                    Segment::Object(block) => match &s.editing {
+                        Some(e) if e.id == block.id => editor(e, k),
+                        _ => block_view(&block.id, &block.text, editable, s, k),
+                    },
                 });
             }
-            match &s.editing {
-                Some(
-                    e @ Editing {
-                        target: Target::New { .. },
-                        ..
-                    },
-                ) => column = column.child(editor(e, k)),
-                _ if editable => {
-                    column = column.child(
-                        text("Add a block")
-                            .key("add-block")
-                            .font(k.ty.ui)
-                            .color(c.text_faint)
-                            .w_full()
-                            .px(8.0)
-                            .py(6.0)
-                            .radius(6.0)
-                            .hover_fill(c.layer_01)
-                            .on_press(|s: &mut State| s.add_block()),
-                    )
-                }
-                _ => {}
+            if !s.uploads.is_empty() {
+                column = column.child(
+                    text(format!("Uploading {}…", s.uploads.join(", ")))
+                        .key("uploading")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .padding(10.0)
+                        .radius(8.0)
+                        .border(1.0, c.border_base),
+                );
             }
-            col()
+            let page = col()
                 .key("page")
                 .w_full()
                 .padding(20.0)
                 .items_center()
-                .child(column)
+                .child(column);
+            if editable {
+                // Images dropped anywhere on the page go in after the caret's block.
+                page.on_drop_files(|s: &mut State, files, _| {
+                    s.upload(files.iter().cloned().map(Source::File).collect())
+                })
+            } else {
+                page
+            }
         }
     };
     col().key("main").w_full().h_full().min_h(0.0).child(
@@ -302,8 +312,171 @@ fn main(s: &State, k: &Kit) -> El {
     )
 }
 
-/// A rendered block; for an editor, clicking it opens its source.
-fn block_view(id: &str, source: &str, editable: bool, k: &Kit) -> El {
+/// Formatting for the run last focused, Markdown's worth of it, and
+/// Insert image. Its buttons leave the editor focused.
+fn format_bar(s: &State, k: &Kit) -> El {
+    let edit = s.active_run().map(|r| &r.edit);
+    let mark = |m: Mark| edit.is_some_and(|e| e.has_mark(&m));
+    let block = edit.map(|e| e.current_block());
+    let is = |b: Block| block == Some(b);
+    let mut bar = row()
+        .key("format")
+        .gap(2.0)
+        .center_y()
+        .px(4.0)
+        .pb(6.0)
+        .preserve_focus_on_press(true);
+    let marks: [(&str, &str, Mark); 4] = [
+        ("bold", "B", Mark::Bold),
+        ("italic", "I", Mark::Italic),
+        ("strike", "S", Mark::Strike),
+        ("code", "<>", Mark::Code),
+    ];
+    for (key, label, m) in marks {
+        let on = mark(m.clone());
+        bar = bar.child(format_button(k, key, label, on, move |e| {
+            e.toggle_mark(m.clone())
+        }));
+    }
+    let linked = edit.is_some_and(|e| e.active_link().is_some());
+    bar = bar
+        .child(
+            bar_button(k, "link", "Link", linked)
+                .on_press_tx(|s: &mut State, tx: &mut Tx| s.toggle_link(tx))
+                .build(k)
+                .key("fmt/link")
+                .focusable(false),
+        )
+        .child(el().w(8.0));
+    let blocks: [(&str, &str, Block); 7] = [
+        ("h1", "H1", Block::Heading(1)),
+        ("h2", "H2", Block::Heading(2)),
+        ("h3", "H3", Block::Heading(3)),
+        ("bullet", "• List", Block::Bullet(0)),
+        ("numbered", "1. List", Block::Numbered(0)),
+        ("quote", "Quote", Block::Quote),
+        ("codeblock", "Code", Block::Code),
+    ];
+    for (key, label, b) in blocks {
+        let on = match b {
+            Block::Bullet(_) => matches!(block, Some(Block::Bullet(_))),
+            Block::Numbered(_) => matches!(block, Some(Block::Numbered(_))),
+            b => is(b),
+        };
+        bar = bar.child(format_button(k, key, label, on, move |e| e.toggle_block(b)));
+    }
+    bar.child(format_button(k, "rule", "—", false, |e| e.insert_rule()))
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Insert image")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::GhostMuted)
+                .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "Insert image".into(),
+                        ..Default::default()
+                    }
+                    .filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg"]);
+                    tx.open_file(options, |s: &mut State, result, _| {
+                        if let Ok(Some(path)) = result {
+                            s.upload(vec![Source::File(path)]);
+                        }
+                    });
+                })
+                .build(k)
+                .key("insert-image"),
+        )
+}
+
+fn bar_button(_: &Kit, _key: &str, label: &str, active: bool) -> Button {
+    Button::new(label)
+        .control_size(ControlSize::Small)
+        .variant(if active {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Ghost
+        })
+}
+
+fn format_button(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    active: bool,
+    change: impl Fn(&mut TextEdit) + 'static,
+) -> El {
+    bar_button(k, key, label, active)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.format(tx, &change))
+        .build(k)
+        .key(format!("fmt/{key}"))
+        .focusable(false)
+}
+
+/// The URL for a link on the selection. Return applies it; Escape cancels.
+fn link_field(link: &TextEdit, k: &Kit) -> El {
+    TextInput::new(link)
+        .label("Link to")
+        .placeholder("https://…")
+        .on_edit(|s: &mut State| match &mut s.link {
+            Some(link) => link,
+            None => &mut s.scratch,
+        })
+        .on_submit(|s: &mut State, tx: &mut Tx| s.apply_link(tx))
+        .on_key(|s: &mut State, ev, tx| {
+            if matches!(ev.key, Key::Escape) {
+                s.link = None;
+                if let Some(key) = s.active {
+                    tx.focus(format!("run/{key}"), false);
+                }
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key("link-url")
+        .w_full()
+        .pb(6.0)
+}
+
+/// A run of text blocks in one rich editor; read-only for viewers.
+fn run_view(run: &Run, editable: bool, k: &Kit) -> El {
+    let key = run.key;
+    TextArea::new(&run.edit)
+        .plain()
+        .placeholder(if editable {
+            "Write here. Markdown shortcuts work: #, -, 1., >, ```"
+        } else {
+            ""
+        })
+        .auto_grow(1, 100_000)
+        .width(None)
+        .read_only(!editable)
+        .on_edit(move |s: &mut State| s.run_edit(key))
+        .on_change(move |s: &mut State, tx: &mut Tx| s.changed(key, tx.clock()))
+        .on_submit(move |s: &mut State, tx: &mut Tx| s.new_paragraph(key, tx.clock()))
+        .on_focus_change(move |s: &mut State, focused, _| {
+            if focused {
+                s.active = Some(key);
+            }
+        })
+        .on_blur(move |s: &mut State, _| s.leave(key))
+        .on_key(|s: &mut State, ev, _| {
+            if ev.is_command('s') {
+                s.save_now();
+                return true;
+            }
+            false
+        })
+        .on_input_paste(|s: &mut State, content, _| s.paste(content))
+        .build(k)
+        .key(format!("run/{key}"))
+        .w_full()
+}
+
+/// A block the rich editor can't show, as Markdown with its images; for an
+/// editor, clicking it opens its source.
+fn block_view(id: &str, source: &str, editable: bool, s: &State, k: &Kit) -> El {
+    let images = s.images.clone();
     let el = col()
         .key(format!("block/{id}"))
         .w_full()
@@ -313,6 +486,7 @@ fn block_view(id: &str, source: &str, editable: bool, k: &Kit) -> El {
         .child(
             Markdown::new(source.to_owned())
                 .selectable(!editable)
+                .images(move |src| images.get(src).cloned())
                 .build(k),
         );
     if !editable {
@@ -326,26 +500,26 @@ fn block_view(id: &str, source: &str, editable: bool, k: &Kit) -> El {
         })
 }
 
-/// The open block's Markdown source. Leaving it saves; Escape discards.
+/// An object's Markdown source. Leaving it saves; Escape discards.
 fn editor(e: &Editing, k: &Kit) -> El {
-    let key = e.target.key().to_owned();
+    let id = e.id.clone();
     TextArea::new(&e.edit)
         .label("Block source")
-        .placeholder("Write Markdown. A blank line starts another block.")
+        .placeholder("Markdown. A blank line starts another block.")
         .auto_grow(1, 40)
         .width(None)
         .on_edit(|s: &mut State| match &mut s.editing {
             Some(e) => &mut e.edit,
             None => &mut s.scratch,
         })
-        .on_blur(move |s: &mut State, _| s.finish_if(&key))
+        .on_blur(move |s: &mut State, _| s.finish_if(&id))
         .on_key(|s: &mut State, ev, _| {
             if matches!(ev.key, Key::Escape) {
                 s.cancel_edit();
                 return true;
             }
             if ev.is_command('s') {
-                s.finish_edit(true);
+                s.save_now();
                 return true;
             }
             false

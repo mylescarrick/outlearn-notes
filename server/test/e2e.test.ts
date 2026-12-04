@@ -439,6 +439,32 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
   })
   expect(refused.status).toBe(403)
 
+  // Images: an upload URL, the upload, then the attachment and its download
+  // URL. A viewer can read attachments but not add them.
+  const upload = await api(token, "POST", `spaces/${team.id}/attachments`, {
+    filename: "dot.png",
+    contentType: "image/png",
+    page: "plan",
+  })
+  expect(upload.status).toBe(201)
+  expect(upload.json.id).toMatch(/^at_[a-z0-9]{8}$/)
+  const bytes = Buffer.from("not really a png")
+  expect((await fetch(upload.json.uploadUrl, { method: "PUT", body: bytes })).status).toBe(201)
+  const att = await api(samToken, "GET", `spaces/${team.id}/attachments/${upload.json.id}`)
+  expect(att.json).toMatchObject({ filename: "dot.png", contentType: "image/png", size: 16 })
+  expect(att.json.bytes).toBeUndefined()
+  const download = await fetch(att.json.downloadUrl)
+  expect(Buffer.from(await download.arrayBuffer()).toString()).toBe("not really a png")
+  expect(
+    (
+      await api(samToken, "POST", `spaces/${team.id}/attachments`, {
+        filename: "x.png",
+        contentType: "image/png",
+      })
+    ).status,
+  ).toBe(403)
+  expect((await api(token, "GET", `spaces/${team.id}/attachments/at_nope0000`)).status).toBe(404)
+
   expect(
     (await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, { edits: "no" })).status,
   ).toBe(400)

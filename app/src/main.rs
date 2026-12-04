@@ -1,6 +1,12 @@
 //! Notes for macOS: your Spaces and pages, read and edited through the Notes
-//! server's JSON API. A click on a block edits its Markdown source in place;
-//! leaving the block saves it, Escape discards, and ⌘S saves a version.
+//! server's JSON API.
+//!
+//! A page edits in place in a rich editor that offers only what Markdown can
+//! say, so pages stay plain Markdown on the server. Blocks it can't show
+//! that way (images, tables, code with a language…) render as objects, and a
+//! click edits their Markdown source. Edits save a moment after typing stops
+//! and when the editor loses focus; ⌘S also saves a version. Images upload by
+//! drag and drop, paste or Insert image.
 //!
 //! `cargo run -p notes-app` opens the window. Headless, with sample data:
 //! `cargo run -p notes-app -- --snap out.png --scene page`.
@@ -8,16 +14,26 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod rich;
 mod view;
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use rune::{AppSpec, Chrome, KeyEvent, TextEdit, Tx, Waker};
+use rune::{
+    AppSpec, Block, Chrome, ClipboardContent, Image, ImageCache, KeyEvent, TextEdit, Tx, Waker,
+};
 use rune_kit::shell::PaneState;
 
 use api::{Api, Edit, Me, Page, PageSummary, Space};
+use rich::Base;
+
+/// Seconds after typing stops before a run saves.
+const SAVE_AFTER: f64 = 1.2;
+/// A `changed` time that is always due: save as soon as nothing else is saving.
+const NOW: f64 = -1e9;
 
 /// Something that loads, and what came of it.
 pub enum Load<T> {
@@ -47,40 +63,70 @@ enum Msg {
     Spaces(Result<(Me, Vec<Space>), api::Error>),
     Pages(String, Result<Vec<PageSummary>, api::Error>),
     Page(String, String, Result<Page, api::Error>),
-    /// An edit's result, the text it tried to save, and the version saved after it.
-    Edited {
+    /// A save's result: the run it came from (`None`: an object's source),
+    /// the block before that run, and the blocks it wrote.
+    Saved {
         space: String,
         page: String,
+        run: Option<usize>,
+        anchor: Option<String>,
+        sent: Vec<String>,
+        renamed: bool,
         result: Result<Page, api::Error>,
-        text: String,
-        saved: Option<Result<Option<String>, api::Error>>,
     },
-    Saved(Result<Option<String>, api::Error>),
+    Version(Result<Option<String>, api::Error>),
     Created(String, Result<Page, api::Error>),
+    /// An attachment's bytes, by its source as written (`att:<id>`).
+    Attachment(String, Result<Vec<u8>, api::Error>),
+    Uploaded {
+        space: String,
+        page: String,
+        names: Vec<String>,
+        failed: Option<String>,
+        result: Result<Page, api::Error>,
+    },
 }
 
-/// The block being edited, as Markdown source.
+/// A stretch of the page shown.
+pub enum Segment {
+    /// Blocks the rich editor can show, in one editor.
+    Run(Run),
+    /// A block it can't: drawn as Markdown; a click edits its source.
+    Object(api::Block),
+}
+
+/// Consecutive blocks in one rich editor.
+pub struct Run {
+    /// Its editor's key (`run/<key>`), stable while the run lives.
+    pub key: usize,
+    pub edit: TextEdit,
+    /// The blocks on the server it was loaded from, or last saved as.
+    base: Vec<Base>,
+    /// When it last changed without being sent since.
+    changed: Option<f64>,
+}
+
+impl Run {
+    /// Its content as canonical Markdown blocks.
+    fn written(&self) -> Vec<String> {
+        rich::groups(&rich::Doc::of(&self.edit))
+            .into_iter()
+            .map(|g| g.text)
+            .collect()
+    }
+}
+
+/// An object's Markdown source being edited.
 pub struct Editing {
-    pub target: Target,
+    pub id: String,
+    original: String,
     pub edit: TextEdit,
 }
 
-pub enum Target {
-    /// An existing block, and its text when editing started (the server
-    /// refuses the save if the block has changed since).
-    Block { id: String, original: String },
-    /// A new block after this one (`None`: at the top).
-    New { after: Option<String> },
-}
-
-impl Target {
-    /// The editor's key: the block's ID, or `new`.
-    pub fn key(&self) -> &str {
-        match self {
-            Target::Block { id, .. } => id,
-            Target::New { .. } => "new",
-        }
-    }
+/// A file to upload.
+pub enum Source {
+    File(PathBuf),
+    Png(Vec<u8>),
 }
 
 pub struct State {
@@ -93,12 +139,32 @@ pub struct State {
     /// The page shown: its Space and page ID.
     pub selected: Option<(String, String)>,
     pub page: Option<Load<Page>>,
+    pub segments: Vec<Segment>,
     pub editing: Option<Editing>,
-    /// Edits on their way to the server.
+    /// The run the formatting bar acts on: the one last focused.
+    pub active: Option<usize>,
+    /// The URL being typed for a link, while the link field is open.
+    pub link: Option<TextEdit>,
+    /// Saves on their way to the server.
     pub saving: usize,
+    /// ⌘S: save a version once every edit has landed.
+    version_due: bool,
+    /// The page changed on the server since the segments were built.
+    stale: bool,
     /// The last save's outcome, shown above the page.
     pub notice: Option<String>,
-    /// What the editor binds to while no block is being edited.
+    /// Files uploading.
+    pub uploads: Vec<String>,
+    /// Decoded images, by source as written (`att:<id>`).
+    pub images: HashMap<String, Image>,
+    requested: HashSet<String>,
+    /// Images still decoding.
+    decoding: HashSet<String>,
+    cache: Option<ImageCache>,
+    /// An element to focus on the next poll.
+    focus_due: Option<String>,
+    next_key: usize,
+    /// What an editor binds to when its target is gone.
     pub(crate) scratch: TextEdit,
     pub sidebar: PaneState,
     api: Option<Arc<Api>>,
@@ -125,9 +191,21 @@ fn init() -> State {
         collapsed: HashSet::new(),
         selected: None,
         page: None,
+        segments: Vec::new(),
         editing: None,
+        active: None,
+        link: None,
         saving: 0,
+        version_due: false,
+        stale: false,
         notice: None,
+        uploads: Vec::new(),
+        images: HashMap::new(),
+        requested: HashSet::new(),
+        decoding: HashSet::new(),
+        cache: None,
+        focus_due: None,
+        next_key: 0,
         scratch: TextEdit::default(),
         sidebar: PaneState::new(260.0).range(180.0, 480.0),
         api: None,
@@ -187,9 +265,11 @@ impl State {
             Api::sign_out();
             Msg::Restored(None)
         });
+        let cache = self.cache.take();
         *self = State {
             phase: Phase::SignedOut { error },
             server: TextEdit::new(self.server.text.clone()),
+            cache,
             ..self.fresh()
         };
     }
@@ -215,9 +295,20 @@ impl State {
     }
 
     pub fn select(&mut self, space: String, page: String) {
-        self.finish_edit(false);
+        self.finish_edit();
         self.notice = None;
-        self.selected = Some((space.clone(), page.clone()));
+        self.selected = Some((space, page));
+        self.segments.clear();
+        self.active = None;
+        self.link = None;
+        self.load_page();
+    }
+
+    /// Loads the page shown from the server.
+    fn load_page(&mut self) {
+        let Some((space, page)) = self.selected.clone() else {
+            return;
+        };
         self.page = Some(Load::Loading);
         self.call(move |api| {
             let result = api.page(&space, &page);
@@ -247,35 +338,281 @@ impl State {
                 .is_some_and(|(space, _)| self.can_edit_in(space))
     }
 
-    /// Starts editing a block's source, saving any block already open.
-    pub fn start_edit(&mut self, block: &str) {
-        self.finish_edit(false);
+    /// Splits the page shown into runs of richly editable blocks and objects,
+    /// keeping a run (its editor, caret and undo) whose content already
+    /// matches the server's.
+    pub fn rebuild(&mut self) {
+        self.stale = false;
         let Some(Load::Ready(page)) = &self.page else {
+            self.segments.clear();
             return;
         };
-        let Some(b) = page.blocks.iter().find(|b| b.id == block) else {
-            return;
-        };
-        let target = Target::Block {
-            id: b.id.clone(),
-            original: b.text.clone(),
-        };
-        self.editing = Some(Editing {
-            target,
-            edit: focused(&b.text),
-        });
+        let mut parts: Vec<Result<Vec<Base>, api::Block>> = Vec::new();
+        for block in &page.blocks {
+            let Some(canon) = rich::canonical(&block.text) else {
+                parts.push(Err(block.clone()));
+                continue;
+            };
+            let base = Base {
+                id: block.id.clone(),
+                text: block.text.clone(),
+                canon,
+            };
+            match parts.last_mut() {
+                // Two lists of one kind side by side would merge in one editor.
+                Some(Ok(run))
+                    if rich::stay_apart(&run.last().expect("not empty").canon, &base.canon) =>
+                {
+                    run.push(base)
+                }
+                _ => parts.push(Ok(vec![base])),
+            }
+        }
+        // Somewhere to type after the last object, or on an empty page.
+        if !matches!(parts.last(), Some(Ok(_))) {
+            parts.push(Ok(Vec::new()));
+        }
+        let mut old: Vec<Run> = std::mem::take(&mut self.segments)
+            .into_iter()
+            .filter_map(|s| match s {
+                Segment::Run(run) => Some(run),
+                Segment::Object(_) => None,
+            })
+            .collect();
+        let mut srcs = Vec::new();
+        for part in parts {
+            let segment = match part {
+                Err(block) => {
+                    srcs.extend(attachment_srcs(&block.text));
+                    Segment::Object(block)
+                }
+                Ok(base) => {
+                    let canon: Vec<String> = base.iter().map(|b| b.canon.clone()).collect();
+                    let run = match old.iter().position(|r| r.written() == canon) {
+                        Some(i) => Run {
+                            base,
+                            ..old.remove(i)
+                        },
+                        None => {
+                            self.next_key += 1;
+                            Run {
+                                key: self.next_key,
+                                edit: rich::doc_of(&canon).editor(),
+                                base,
+                                changed: None,
+                            }
+                        }
+                    };
+                    Segment::Run(run)
+                }
+            };
+            self.segments.push(segment);
+        }
+        if self.active.is_some_and(|key| self.run(key).is_none()) {
+            self.active = None;
+        }
+        for src in srcs {
+            self.fetch(src);
+        }
     }
 
-    /// Starts a new block at the end of the page.
-    pub fn add_block(&mut self) {
-        self.finish_edit(false);
-        let Some(Load::Ready(page)) = &self.page else {
+    fn run(&self, key: usize) -> Option<&Run> {
+        self.segments.iter().find_map(|s| match s {
+            Segment::Run(run) if run.key == key => Some(run),
+            _ => None,
+        })
+    }
+
+    fn run_mut(&mut self, key: usize) -> Option<&mut Run> {
+        self.segments.iter_mut().find_map(|s| match s {
+            Segment::Run(run) if run.key == key => Some(run),
+            _ => None,
+        })
+    }
+
+    /// The editor a run's field binds to.
+    pub fn run_edit(&mut self, key: usize) -> &mut TextEdit {
+        match self.segments.iter_mut().find_map(|s| match s {
+            Segment::Run(run) if run.key == key => Some(run),
+            _ => None,
+        }) {
+            Some(run) => &mut run.edit,
+            None => &mut self.scratch,
+        }
+    }
+
+    /// The run the formatting bar acts on.
+    pub fn active_run(&self) -> Option<&Run> {
+        self.active.and_then(|key| self.run(key))
+    }
+
+    /// The block before segment `i`: the last block of a segment above it.
+    fn anchor(&self, i: usize) -> Option<String> {
+        self.segments[..i].iter().rev().find_map(|s| match s {
+            Segment::Object(block) => Some(block.id.clone()),
+            Segment::Run(run) => run.base.last().map(|b| b.id.clone()),
+        })
+    }
+
+    /// A run changed: Markdown typed at a line's start becomes formatting,
+    /// and the run saves once typing pauses.
+    pub fn changed(&mut self, key: usize, clock: f64) {
+        if let Some(run) = self.run_mut(key) {
+            rich::shortcuts(&mut run.edit);
+            run.changed = Some(clock);
+        }
+    }
+
+    /// Return in a run's paragraph. Rune's rich fields submit there (a chat
+    /// composer sends); a page starts a new paragraph, as Option-Return does.
+    pub fn new_paragraph(&mut self, key: usize, clock: f64) {
+        if let Some(run) = self.run_mut(key) {
+            let alt = rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            };
+            run.edit.key(
+                &KeyEvent {
+                    key: rune::Key::Enter,
+                    mods: alt,
+                },
+                None,
+            );
+            run.changed = Some(clock);
+        }
+    }
+
+    /// A run lost focus: save it now if it has changes.
+    pub fn leave(&mut self, key: usize) {
+        if let Some(run) = self.run_mut(key)
+            && run.changed.is_some()
+        {
+            run.changed = Some(NOW);
+        }
+    }
+
+    /// ⌘S: save everything now, then a version.
+    pub fn save_now(&mut self) {
+        self.finish_edit();
+        for segment in &mut self.segments {
+            if let Segment::Run(run) = segment {
+                run.changed = Some(NOW);
+            }
+        }
+        self.version_due = true;
+    }
+
+    /// The first run due to save: its key, the block before it, its blocks
+    /// as written, and the edits from what the server has. Runs without a
+    /// difference are skipped.
+    fn due_edits(&mut self, clock: f64) -> Option<(usize, Option<String>, Vec<String>, Vec<Edit>)> {
+        while let Some(i) = self.segments.iter().position(
+            |s| matches!(s, Segment::Run(r) if r.changed.is_some_and(|t| clock - t >= SAVE_AFTER)),
+        ) {
+            let anchor = self.anchor(i);
+            let Segment::Run(run) = &mut self.segments[i] else {
+                unreachable!("found a run")
+            };
+            run.changed = None;
+            let written = run.written();
+            let edits = rich::diff(&run.base, &written, anchor.as_deref());
+            if !edits.is_empty() {
+                return Some((run.key, anchor, written, edits));
+            }
+        }
+        None
+    }
+
+    /// Sends the next due save, or the version ⌘S asked for once nothing is
+    /// left to save. One request at a time, so each builds on the last.
+    fn save_due(&mut self, clock: f64) -> bool {
+        let Some((space, page)) = self.selected.clone() else {
+            return false;
+        };
+        if let Some((key, anchor, sent, edits)) = self.due_edits(clock) {
+            // A run at the top whose first line is a heading names the page.
+            let title = match (&anchor, self.run(key), &self.page) {
+                (None, Some(run), Some(Load::Ready(shown))) => {
+                    let line = run.edit.line_range(0);
+                    let text = run.edit.text[line].trim().to_string();
+                    (run.edit.blocks().first() == Some(&Block::Heading(1))
+                        && !text.is_empty()
+                        && text != shown.title)
+                        .then_some(text)
+                }
+                _ => None,
+            };
+            let renamed = title.is_some();
+            self.saving += 1;
+            self.call(move |api| {
+                let result = api.edit(&space, &page, &edits, title.as_deref());
+                Msg::Saved {
+                    space,
+                    page,
+                    run: Some(key),
+                    anchor,
+                    sent,
+                    renamed,
+                    result,
+                }
+            });
+            return true;
+        }
+        let pending = self
+            .segments
+            .iter()
+            .any(|s| matches!(s, Segment::Run(r) if r.changed.is_some()));
+        if self.version_due && !pending {
+            self.version_due = false;
+            self.saving += 1;
+            self.call(move |api| Msg::Version(api.save_version(&space)));
+            return true;
+        }
+        false
+    }
+
+    /// After a run's save, its blocks on the server are the ones after its
+    /// anchor: they become its base, with their IDs.
+    fn rebase(&mut self, key: usize, anchor: Option<&str>, sent: &[String], page: &Page) {
+        let start = match anchor {
+            None => 0,
+            Some(a) => match page.blocks.iter().position(|b| b.id == a) {
+                Some(i) => i + 1,
+                None => return,
+            },
+        };
+        let Some(blocks) = page.blocks.get(start..start + sent.len()) else {
             return;
         };
-        let after = page.blocks.last().map(|b| b.id.clone());
+        let base: Option<Vec<Base>> = blocks
+            .iter()
+            .zip(sent)
+            .map(|(b, canon)| {
+                (rich::canonical(&b.text).as_ref() == Some(canon)).then(|| Base {
+                    id: b.id.clone(),
+                    text: b.text.clone(),
+                    canon: canon.clone(),
+                })
+            })
+            .collect();
+        if let (Some(base), Some(run)) = (base, self.run_mut(key)) {
+            run.base = base;
+        }
+    }
+
+    /// Starts editing an object's source, saving any open already.
+    pub fn start_edit(&mut self, block: &str) {
+        self.finish_edit();
+        let Some(text) = self.segments.iter().find_map(|s| match s {
+            Segment::Object(b) if b.id == block => Some(b.text.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
         self.editing = Some(Editing {
-            target: Target::New { after },
-            edit: focused(""),
+            id: block.to_string(),
+            original: text.clone(),
+            edit: focused(&text),
         });
     }
 
@@ -283,64 +620,222 @@ impl State {
         self.editing = None;
     }
 
-    /// Finishes the editor with this key, if it's still the one open: a
-    /// blur can arrive after a click has already opened another block.
-    pub fn finish_if(&mut self, key: &str) {
-        if self.editing.as_ref().is_some_and(|e| e.target.key() == key) {
-            self.finish_edit(false);
+    /// Finishes the source editor for this block, if it's still the one
+    /// open: a blur can arrive after a click has opened another.
+    pub fn finish_if(&mut self, id: &str) {
+        if self.editing.as_ref().is_some_and(|e| e.id == id) {
+            self.finish_edit();
         }
     }
 
-    /// Closes the editor and sends its change, if any; with `save`, then
-    /// commits a version (⌘S).
-    pub fn finish_edit(&mut self, save: bool) {
+    /// Closes the source editor and sends its change, if any.
+    pub fn finish_edit(&mut self) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
         let Some((space, page)) = self.selected.clone() else {
             return;
         };
-        let editing = self.editing.take();
-        let edit = editing.and_then(|e| {
-            let text = e.edit.text.clone();
-            match e.target {
-                Target::Block { id, original } if text != original => Some(Edit::Replace {
-                    block: id,
-                    text,
-                    expect: original,
-                }),
-                Target::New { after } if !text.trim().is_empty() => {
-                    Some(Edit::Insert { after, text })
-                }
-                _ => None,
-            }
-        });
-        let Some(edit) = edit else {
-            if save {
-                self.call(move |api| Msg::Saved(api.save_version(&space)));
-            }
+        let text = editing.edit.text.clone();
+        if text == editing.original {
             return;
-        };
-        // Show a changed block's new text at once; the server's answer replaces it.
-        if let (Edit::Replace { block, text, .. }, Some(Load::Ready(shown))) =
-            (&edit, &mut self.page)
-        {
-            if let Some(b) = shown.blocks.iter_mut().find(|b| &b.id == block) {
-                b.text = text.clone();
-            }
-            shown.blocks.retain(|b| !b.text.trim().is_empty());
         }
+        // Show the new text at once; the server's answer replaces it.
+        if let Some(Segment::Object(b)) = self
+            .segments
+            .iter_mut()
+            .find(|s| matches!(s, Segment::Object(b) if b.id == editing.id))
+        {
+            b.text = text.clone();
+        }
+        let edit = Edit::Replace {
+            block: editing.id,
+            text: text.clone(),
+            expect: editing.original,
+        };
         self.saving += 1;
         self.call(move |api| {
-            let text = match &edit {
-                Edit::Replace { text, .. } | Edit::Insert { text, .. } => text.clone(),
-            };
             let result = api.edit(&space, &page, &[edit], None);
-            let saved = (save && result.is_ok()).then(|| api.save_version(&space));
-            Msg::Edited {
+            Msg::Saved {
                 space,
                 page,
+                run: None,
+                anchor: None,
+                sent: vec![text],
+                renamed: false,
                 result,
-                text,
-                saved,
             }
+        });
+    }
+
+    /// Applies a formatting change to the active run and gives it focus back.
+    pub fn format(&mut self, tx: &mut Tx, change: &dyn Fn(&mut TextEdit)) {
+        let Some(key) = self.active else {
+            return;
+        };
+        if let Some(run) = self.run_mut(key) {
+            change(&mut run.edit);
+            run.changed = Some(tx.clock());
+        }
+        tx.focus(format!("run/{key}"), false);
+    }
+
+    /// Opens the link field, or removes the link at the caret.
+    pub fn toggle_link(&mut self, tx: &mut Tx) {
+        let Some(run) = self.active_run() else {
+            return;
+        };
+        if run.edit.active_link().is_some() {
+            self.format(tx, &|e| e.set_link(None));
+            return;
+        }
+        self.link = Some(focused("https://"));
+        tx.focus("link-url", false);
+    }
+
+    /// Links the active run's selection to the URL typed.
+    pub fn apply_link(&mut self, tx: &mut Tx) {
+        let Some(url) = self.link.take().map(|e| e.text.trim().to_string()) else {
+            return;
+        };
+        if url.is_empty() || url == "https://" {
+            if let Some(key) = self.active {
+                tx.focus(format!("run/{key}"), false);
+            }
+            return;
+        }
+        self.format(tx, &move |e| e.set_link(Some(&url)));
+    }
+
+    /// The block an image goes after: the one at the active run's caret,
+    /// else the page's last.
+    fn insert_after(&self) -> Option<String> {
+        let at = self.active.and_then(|key| {
+            self.segments
+                .iter()
+                .position(|s| matches!(s, Segment::Run(r) if r.key == key))
+        });
+        let Some(i) = at else {
+            return match &self.page {
+                Some(Load::Ready(page)) => page.blocks.last().map(|b| b.id.clone()),
+                _ => None,
+            };
+        };
+        let Segment::Run(run) = &self.segments[i] else {
+            unreachable!("found a run")
+        };
+        let line = run.edit.line_of_byte(run.edit.range().1);
+        let groups = rich::groups(&rich::Doc::of(&run.edit));
+        match groups.iter().rposition(|g| g.lines.start <= line) {
+            Some(g) => run
+                .base
+                .get(g)
+                .or(run.base.last())
+                .map(|b| b.id.clone())
+                .or_else(|| self.anchor(i)),
+            None => self.anchor(i),
+        }
+    }
+
+    /// Uploads images to the page's Space and inserts them, in order, after
+    /// the block at the caret.
+    pub fn upload(&mut self, sources: Vec<Source>) {
+        let Some((space, page)) = self.selected.clone() else {
+            return;
+        };
+        if !self.can_edit() || sources.is_empty() {
+            return;
+        }
+        let names: Vec<String> = sources
+            .iter()
+            .map(|s| match s {
+                Source::File(path) => path
+                    .file_name()
+                    .map_or("image".into(), |n| n.to_string_lossy().into_owned()),
+                Source::Png(_) => "Pasted image.png".into(),
+            })
+            .collect();
+        let after = self.insert_after();
+        self.uploads.extend(names.iter().cloned());
+        let named: Vec<(String, Source)> = names.iter().cloned().zip(sources).collect();
+        self.call(move |api| {
+            let mut lines = Vec::new();
+            let mut failed = None;
+            for (name, source) in named {
+                let read = match source {
+                    Source::File(path) => match image_type(&path) {
+                        None => Err(format!("{name} isn't an image Notes can show.")),
+                        Some(kind) => std::fs::read(&path)
+                            .map(|bytes| (kind, bytes))
+                            .map_err(|e| format!("Couldn't read {name}: {e}")),
+                    },
+                    Source::Png(bytes) => Ok(("image/png", bytes)),
+                };
+                let uploaded = read.and_then(|(kind, bytes)| {
+                    api.upload(&space, &page, &name, kind, bytes)
+                        .map_err(|e| format!("Couldn't upload {name}: {e}"))
+                });
+                match uploaded {
+                    Ok(id) => lines.push(format!("![{}](att:{id})", alt_text(&name))),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            let result = if lines.is_empty() {
+                Err(api::Error::Other(failed.clone().unwrap_or_default()))
+            } else {
+                let insert = Edit::Insert {
+                    after,
+                    text: lines.join("\n\n"),
+                };
+                api.edit(&space, &page, &[insert], None)
+            };
+            Msg::Uploaded {
+                space,
+                page,
+                names,
+                failed,
+                result,
+            }
+        });
+    }
+
+    /// A paste into a run: image files or a picture upload; anything else
+    /// pastes as text.
+    pub fn paste(&mut self, content: &ClipboardContent) -> bool {
+        let files: Vec<PathBuf> = content
+            .files()
+            .iter()
+            .filter(|p| image_type(p).is_some())
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            self.upload(files.into_iter().map(Source::File).collect());
+            return true;
+        }
+        if content.text().trim().is_empty()
+            && let Some(image) = content.image()
+        {
+            self.upload(vec![Source::Png(image.png().to_vec())]);
+            return true;
+        }
+        false
+    }
+
+    /// Downloads an attachment the page shows, once.
+    fn fetch(&mut self, src: String) {
+        let (Some(id), Some((space, _))) = (src.strip_prefix("att:"), &self.selected) else {
+            return;
+        };
+        if self.api.is_none()
+            || self.images.contains_key(&src)
+            || !self.requested.insert(src.clone())
+        {
+            return;
+        }
+        let (id, space) = (id.to_string(), space.clone());
+        self.call(move |api| {
+            let result = api.attachment(&space, &id);
+            Msg::Attachment(src, result)
         });
     }
 
@@ -357,7 +852,7 @@ impl State {
                 _ => return,
             },
         };
-        self.finish_edit(false);
+        self.finish_edit();
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -390,6 +885,12 @@ impl State {
         Some(error.to_string())
     }
 
+    fn shown(&self, space: &str, page: &str) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|(s, p)| s == space && p == page)
+    }
+
     fn receive(&mut self, msg: Msg) {
         match msg {
             Msg::Restored(Some(api)) if matches!(self.phase, Phase::Starting) => {
@@ -414,6 +915,8 @@ impl State {
                 }
                 self.me = Some(me);
                 self.spaces = Load::Ready(spaces);
+                // Editing depends on the role.
+                self.rebuild();
             }
             Msg::Spaces(Err(error)) => {
                 if let Some(message) = self.failed(error) {
@@ -431,47 +934,49 @@ impl State {
                 self.pages.insert(space, load);
             }
             Msg::Page(space, page, result) => {
-                // Only the page still selected.
-                if self.selected.as_ref() != Some(&(space, page)) {
+                if !self.shown(&space, &page) {
                     return;
                 }
                 self.page = match result {
                     Ok(page) => Some(Load::Ready(page)),
                     Err(error) => self.failed(error).map(Load::Failed),
                 };
+                self.rebuild();
             }
-            Msg::Edited {
+            Msg::Saved {
                 space,
                 page,
+                run,
+                anchor,
+                sent,
+                renamed,
                 result,
-                text,
-                saved,
             } => {
                 self.saving = self.saving.saturating_sub(1);
-                let shown = self.selected.as_ref() == Some(&(space.clone(), page.clone()));
+                if renamed && result.is_ok() {
+                    self.load_pages(space.clone());
+                }
+                if !self.shown(&space, &page) {
+                    return;
+                }
+                let text = sent.join("\n\n");
                 match result {
                     Ok(updated) => {
-                        if shown {
-                            self.page = Some(Load::Ready(updated));
+                        if let Some(key) = run {
+                            self.rebase(key, anchor.as_deref(), &sent, &updated);
                         }
-                        if let Some(saved) = saved {
-                            self.receive(Msg::Saved(saved));
-                        }
+                        self.page = Some(Load::Ready(updated));
+                        self.stale = true;
                     }
                     Err(api::Error::Conflict(_)) => {
                         // Keep the person's text where they can copy it, and
                         // show the page as it is now.
                         self.notice = Some(format!(
-                            "Not saved: someone else changed this block since you opened it. \
-                             The page now shows their version. Your text:\n\n{text}"
+                            "Not saved: someone else changed this part of the page since you \
+                             opened it. The page now shows their version. Your text:\n\n{text}"
                         ));
-                        if shown {
-                            self.page = Some(Load::Loading);
-                            self.call(move |api| {
-                                let result = api.page(&space, &page);
-                                Msg::Page(space, page, result)
-                            });
-                        }
+                        self.segments.clear();
+                        self.load_page();
                     }
                     Err(error) => {
                         if let Some(message) = self.failed(error) {
@@ -481,26 +986,36 @@ impl State {
                     }
                 }
             }
-            Msg::Saved(Ok(Some(commit))) => {
-                self.notice = Some(format!(
-                    "Saved a version ({}).",
-                    &commit[..7.min(commit.len())]
-                ))
-            }
-            Msg::Saved(Ok(None)) => self.notice = Some("No new changes to save.".into()),
-            Msg::Saved(Err(error)) => {
-                if let Some(message) = self.failed(error) {
-                    self.notice = Some(format!("Couldn't save a version: {message}"));
+            Msg::Version(result) => {
+                self.saving = self.saving.saturating_sub(1);
+                match result {
+                    Ok(Some(commit)) => {
+                        self.notice = Some(format!(
+                            "Saved a version ({}).",
+                            &commit[..7.min(commit.len())]
+                        ))
+                    }
+                    Ok(None) => self.notice = Some("No new changes to save.".into()),
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice = Some(format!("Couldn't save a version: {message}"));
+                        }
+                    }
                 }
             }
             Msg::Created(space, Ok(page)) => {
                 self.load_pages(space.clone());
                 self.notice = None;
-                let first = page.blocks.first().map(|b| b.id.clone());
                 self.selected = Some((space, page.id.clone()));
                 self.page = Some(Load::Ready(page));
-                if let Some(first) = first {
-                    self.start_edit(&first);
+                self.segments.clear();
+                self.rebuild();
+                // Select the heading, so typing names the page.
+                if let Some(Segment::Run(run)) = self.segments.first_mut() {
+                    let end = run.edit.line_range(0).end;
+                    run.edit.set_selection(0, end);
+                    self.active = Some(run.key);
+                    self.focus_due = Some(format!("run/{}", run.key));
                 }
             }
             Msg::Created(_, Err(error)) => {
@@ -508,11 +1023,88 @@ impl State {
                     self.notice = Some(format!("Couldn't create a page: {message}"));
                 }
             }
+            Msg::Attachment(src, Ok(bytes)) => {
+                if let Some(cache) = &self.cache {
+                    self.images.insert(src.clone(), cache.load(bytes));
+                    self.decoding.insert(src);
+                }
+            }
+            Msg::Attachment(src, Err(error)) => {
+                // It draws as a broken image; a later page load tries again.
+                self.requested.remove(&src);
+                eprintln!("notes: couldn't load {src}: {error}");
+            }
+            Msg::Uploaded {
+                space,
+                page,
+                names,
+                failed,
+                result,
+            } => {
+                for name in &names {
+                    if let Some(i) = self.uploads.iter().position(|n| n == name) {
+                        self.uploads.remove(i);
+                    }
+                }
+                if !self.shown(&space, &page) {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        self.page = Some(Load::Ready(updated));
+                        self.stale = true;
+                        self.notice = failed;
+                    }
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice = Some(message);
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
+/// The content type of an image file Notes can show, by its extension.
+fn image_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        _ => return None,
+    })
+}
+
+/// An image's alt text: its file name without the extension or brackets.
+fn alt_text(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .map_or(name.into(), |s| s.to_string_lossy().into_owned());
+    stem.chars()
+        .filter(|c| !matches!(c, '[' | ']' | '\n'))
+        .collect()
+}
+
+/// The attachment images a block shows, as written: `att:<id>`.
+pub fn attachment_srcs(markdown: &str) -> Vec<String> {
+    markdown
+        .match_indices("att:")
+        .filter_map(|(i, _)| {
+            let id: String = markdown[i + 4..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (!id.is_empty()).then(|| format!("att:{id}"))
+        })
+        .collect()
+}
+
 fn setup(s: &mut State, waker: Waker) {
+    s.cache = Some(ImageCache::new(waker.clone()));
     s.waker = Some(waker);
     // Headless runs (snapshots, scenes) stay off the network and Keychain.
     if rune::is_headless() {
@@ -530,22 +1122,71 @@ fn focused(text: &str) -> TextEdit {
     edit
 }
 
-/// ⌘S saves a version, after saving the block being edited.
+/// ⌘S saves everything, then a version.
 fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     if ev.is_command('s') && s.can_edit() {
-        s.finish_edit(true);
+        s.save_now();
         return true;
     }
     false
 }
 
-fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
+fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(msg) = s.receive.try_recv() {
         s.receive(msg);
         changed = true;
     }
+    // Markdown draws an image only once it has decoded; the cache's waker
+    // brings us here then.
+    let decoding = s.decoding.len();
+    s.decoding
+        .retain(|src| s.images.get(src).is_some_and(|image| !image.is_ready()));
+    changed |= s.decoding.len() != decoding;
+    if let Some(key) = s.focus_due.take() {
+        tx.focus(key, false);
+        changed = true;
+    }
+    if s.saving == 0 {
+        changed |= s.save_due(clock);
+    }
+    let next = s
+        .segments
+        .iter()
+        .filter_map(|seg| match seg {
+            Segment::Run(run) => run.changed,
+            Segment::Object(_) => None,
+        })
+        .reduce(f64::min);
+    match next {
+        Some(t) => tx.wake_at(t.max(clock - SAVE_AFTER) + SAVE_AFTER),
+        // Pick up what the server returned, once nothing is unsaved.
+        None if s.stale && s.saving == 0 => {
+            s.rebuild();
+            changed = true;
+        }
+        None => {}
+    }
     changed
+}
+
+/// A stand-in for the sample page's diagram.
+fn sample_png() -> Option<Vec<u8>> {
+    let (w, h) = (640u32, 240u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let boxed = (80..160).contains(&y)
+                && [40u32, 240, 440].iter().any(|&a| (a..a + 160).contains(&x));
+            let (r, g, b) = if boxed {
+                (236, 240, 248)
+            } else {
+                (40 + x * 60 / w, 70 + y * 40 / h, 140 + x * 80 / w)
+            };
+            rgba.extend([r as u8, g as u8, b as u8, 255]);
+        }
+    }
+    rune::ClipboardImage::from_rgba(w, h, &rgba).map(|image| image.png().to_vec())
 }
 
 /// Sample data for headless scenes, from the page-format fixtures.
@@ -600,6 +1241,24 @@ fn sample(s: &mut State) {
         updated_by: Some("Myles".into()),
         blocks: fixture.blocks,
     }));
+    s.rebuild();
+    if let Some(png) = sample_png() {
+        s.send
+            .send(Msg::Attachment("att:at_5h2k8d0w".into(), Ok(png)))
+            .ok();
+    }
+}
+
+/// The sample page with its first run focused and "first" selected.
+fn focused_sample(s: &mut State) {
+    sample(s);
+    if let Some(Segment::Run(run)) = s.segments.first_mut() {
+        let at = run.edit.text.find("first").unwrap_or(0);
+        run.edit.set_selection(at, at + "first".len());
+        run.edit.toggle_mark(rune::Mark::Bold);
+        s.active = Some(run.key);
+        s.focus_due = Some(format!("run/{}", run.key));
+    }
 }
 
 fn main() {
@@ -615,19 +1274,25 @@ fn main() {
                 }
             }),
             ("page", sample),
+            ("rich", focused_sample),
             ("editing", |s| {
                 sample(s);
-                s.start_edit("09c1");
+                s.start_edit("b2e4");
+            }),
+            ("uploading", |s| {
+                sample(s);
+                s.uploads.push("Screenshot 2026-12-04.png".into());
             }),
             ("conflict", |s| {
                 sample(s);
                 s.notice = Some(
-                    "Not saved: someone else changed this block since you opened it. The page now shows their version. Your text:\n\nThe first paragraph, as I rewrote it.".into(),
+                    "Not saved: someone else changed this part of the page since you opened it. The page now shows their version. Your text:\n\nThe first paragraph, as I rewrote it.".into(),
                 );
             }),
             ("loading", |s| {
                 sample(s);
                 s.page = Some(Load::Loading);
+                s.segments.clear();
             }),
         ],
         min_size: Some((640.0, 400.0)),
@@ -646,17 +1311,22 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
-    fn runtime(role: &str) -> Runtime<State> {
+    fn state(role: &str) -> State {
         let mut state = init();
         sample(&mut state);
         if let Load::Ready(spaces) = &mut state.spaces {
             spaces[0].role = role.into();
         }
+        state.rebuild();
+        state
+    }
+
+    fn runtime(role: &str) -> Runtime<State> {
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(state, view::view, (1040.0, 680.0), env);
+        let mut rt = Runtime::new(state(role), view::view, (1040.0, 680.0), env);
         rt.frame(0.0);
         rt
     }
@@ -670,29 +1340,134 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_click_opens_a_blocks_source_and_another_click_moves_the_editor() {
-        let mut rt = runtime("owner");
-        tap(&mut rt, "block/b2e4");
-        let editing = rt.state.editing.as_ref().expect("an editor opens");
-        assert_eq!(editing.target.key(), "b2e4");
-        assert_eq!(
-            editing.edit.text, "- one\n- two\n\n  still two\n- three",
-            "it edits the Markdown source"
-        );
-        assert!(rt.find("editor").is_some());
+    fn run_keys(s: &State) -> Vec<usize> {
+        s.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                Segment::Run(r) => Some(r.key),
+                Segment::Object(_) => None,
+            })
+            .collect()
+    }
 
-        tap(&mut rt, "block/7f3a");
+    #[test]
+    fn a_page_splits_into_rich_runs_and_objects() {
+        let s = state("owner");
+        let shape: Vec<String> = s
+            .segments
+            .iter()
+            .map(|seg| match seg {
+                Segment::Run(r) => format!("run {:?}", r.edit.text),
+                Segment::Object(b) => format!("object {}", b.id),
+            })
+            .collect();
         assert_eq!(
-            rt.state.editing.as_ref().map(|e| e.target.key()),
-            Some("7f3a")
+            shape,
+            [
+                "run \"Notes app\\nThe first paragraph,\\nwhich runs over two lines.\"",
+                "object b2e4",
+                "object c3d5",
+                "object d4e6",
+                // Somewhere to type after the last object.
+                "run \"\"",
+            ]
         );
     }
 
     #[test]
-    fn a_viewer_cant_open_the_editor() {
+    fn typing_in_a_run_becomes_block_edits_against_what_was_loaded() {
+        let mut s = state("owner");
+        let [first, last] = run_keys(&s)[..] else {
+            panic!("two runs")
+        };
+        let edit = s.run_edit(first);
+        edit.set_caret(edit.text.len());
+        edit.insert(" Really.");
+        s.changed(first, 0.0);
+        let edit = s.run_edit(last);
+        edit.insert("After the image.");
+        s.changed(last, 0.5);
+
+        // Not yet: typing hasn't paused long enough.
+        assert!(s.due_edits(1.0).is_none());
+        let (key, anchor, _, edits) = s.due_edits(1.3).expect("the first run is due");
+        assert_eq!((key, anchor), (first, None));
+        assert_eq!(
+            edits,
+            [Edit::Replace {
+                block: "09c1".into(),
+                text: "The first paragraph,\nwhich runs over two lines. Really.".into(),
+                expect: "The first paragraph,\nwhich runs over two lines.".into(),
+            }]
+        );
+        let (_, anchor, _, edits) = s.due_edits(2.0).expect("then the last");
+        assert_eq!(anchor.as_deref(), Some("d4e6"));
+        assert_eq!(
+            edits,
+            [Edit::Insert {
+                after: Some("d4e6".into()),
+                text: "After the image.".into(),
+            }]
+        );
+        assert!(s.due_edits(9.0).is_none(), "nothing left");
+    }
+
+    #[test]
+    fn typing_in_the_editor_starts_new_blocks_and_list_items() {
+        use rune::{Key, Mods};
+        let mut rt = runtime("owner");
+        let first = run_keys(&rt.state)[0];
+        tap(&mut rt, &format!("run/{first}"));
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        rt.state.run_edit(first).set_caret(usize::MAX);
+        for key in [Key::Enter, Key::Text("-".into()), Key::Text(" ".into())] {
+            press(&mut rt, key);
+        }
+        for c in "one".chars() {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        press(&mut rt, Key::Enter);
+        for c in "two".chars() {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        let run = rt.state.run(first).expect("the run");
+        assert_eq!(
+            run.written(),
+            [
+                "# Notes app",
+                "The first paragraph,\nwhich runs over two lines.",
+                "- one\n- two"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_click_opens_an_objects_source_and_another_click_moves_the_editor() {
+        let mut rt = runtime("owner");
+        tap(&mut rt, "block/b2e4");
+        let editing = rt.state.editing.as_ref().expect("an editor opens");
+        assert_eq!(editing.id, "b2e4");
+        assert_eq!(editing.edit.text, "- one\n- two\n\n  still two\n- three");
+        assert!(rt.find("editor").is_some());
+
+        tap(&mut rt, "block/c3d5");
+        assert_eq!(
+            rt.state.editing.as_ref().map(|e| e.id.as_str()),
+            Some("c3d5")
+        );
+    }
+
+    #[test]
+    fn a_viewer_gets_no_editors_or_formatting() {
         let mut rt = runtime("viewer");
         tap(&mut rt, "block/b2e4");
         assert!(rt.state.editing.is_none());
+        assert!(rt.find("format").is_none());
     }
 }
