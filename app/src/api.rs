@@ -154,8 +154,17 @@ impl Api {
 
     /// The session saved in the Keychain, if any. Doesn't touch the network.
     pub fn restore() -> Option<Api> {
-        let found = Credentials::system().read(KEYCHAIN_SERVICE).ok()??;
-        let saved: Saved = serde_json::from_slice(found.secret()).ok()?;
+        let found = match Credentials::system().read(KEYCHAIN_SERVICE) {
+            Ok(found) => found?,
+            Err(e) => {
+                eprintln!("notes: couldn't read the session from the Keychain: {e:?}");
+                return None;
+            }
+        };
+        let Ok(saved) = serde_json::from_slice::<Saved>(found.secret()) else {
+            eprintln!("notes: the saved session in the Keychain isn't readable; sign in again");
+            return None;
+        };
         let server = found.account().to_string();
         let tokens = Tokens {
             access: None,
