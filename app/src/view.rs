@@ -98,31 +98,65 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         Some(Load::Ready(page)) => page.title.clone(),
         _ => String::new(),
     };
-    let toolbar = Toolbar::new().title(title).trailing(
-        row()
-            .gap(4.0)
-            .child(
-                Button::new("New page")
+    let convert = match &s.page {
+        Some(Load::Ready(page)) if s.can_edit() => {
+            let (label, to) = if page.is_rich() {
+                ("Make simple", "simple")
+            } else {
+                ("Make rich", "rich")
+            };
+            Some(
+                Button::new(label)
                     .variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut State| s.new_page())
+                    .on_press(move |s: &mut State| s.convert(to, false))
                     .build(k)
-                    .key("new-page"),
+                    .key("convert"),
             )
-            .child(
-                Button::new("Reload")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut State| s.reload())
-                    .build(k)
-                    .key("reload"),
-            )
-            .child(
-                Button::new("Sign out")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut State| s.sign_out(None))
-                    .build(k)
-                    .key("sign-out"),
-            ),
-    );
+        }
+        _ => None,
+    };
+    let mut actions = row().gap(4.0);
+    if let Some(convert) = convert {
+        actions = actions.child(convert);
+    }
+    // Leading, not the centred title: the centre spans the whole bar, so a
+    // long title would run under the buttons, while leading gives way first.
+    let toolbar = Toolbar::new()
+        .leading(
+            text(title)
+                .key("title")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .trailing(
+            actions
+                .child(
+                    Button::new("New page")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.new_page())
+                        .build(k)
+                        .key("new-page")
+                        // Typing while the page is created mustn't press it again.
+                        .focusable(false),
+                )
+                .child(
+                    Button::new("Reload")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.reload())
+                        .build(k)
+                        .key("reload"),
+                )
+                .child(
+                    Button::new("Sign out")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.sign_out(None))
+                        .build(k)
+                        .key("sign-out"),
+                ),
+        );
     SplitView::new(main(s, k))
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
@@ -263,12 +297,69 @@ fn main(s: &State, k: &Kit) -> El {
                         .fill(c.layer_02),
                 );
             }
+            if let Some(refused) = &s.convert_refused {
+                column = column.child(
+                    col()
+                        .key("convert-refused")
+                        .w_full()
+                        .gap(8.0)
+                        .padding(10.0)
+                        .radius(8.0)
+                        .fill(c.layer_02)
+                        .child(
+                            // The server's last sentence is for agents; the buttons say it here.
+                            text(
+                                refused
+                                    .split(" Convert with force")
+                                    .next()
+                                    .unwrap_or(refused)
+                                    .to_owned(),
+                            )
+                            .font(k.ty.small)
+                            .color(c.text_base)
+                            .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(
+                                    Button::new("Make simple anyway")
+                                        .control_size(ControlSize::Small)
+                                        .variant(ButtonVariant::Contrast)
+                                        .on_press(|s: &mut State| s.convert("simple", true))
+                                        .build(k)
+                                        .key("convert-anyway"),
+                                )
+                                .child(
+                                    Button::new("Keep it rich")
+                                        .control_size(ControlSize::Small)
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_press(|s: &mut State| s.convert_refused = None)
+                                        .build(k)
+                                        .key("convert-cancel"),
+                                ),
+                        ),
+                );
+            }
             for segment in &s.segments {
                 column = column.child(match segment {
                     Segment::Run(run) => run_view(run, editable, k),
+                    Segment::Object(block) if block.kind() == "image" => {
+                        image_view(block, editable, s, k)
+                    }
                     Segment::Object(block) => match &s.editing {
                         Some(e) if e.id == block.id => editor(e, k),
-                        _ => block_view(&block.id, &block.text, editable, s, k),
+                        _ if block.kind().is_empty() || block.kind() == "markdown" => {
+                            block_view(&block.id, &block.text, editable, s, k)
+                        }
+                        // Code with a language edits as its Markdown source.
+                        _ if block.kind() == "code" => {
+                            block_view(&block.id, &crate::object_source(block), editable, s, k)
+                        }
+                        _ => note(
+                            &format!("A {} block this app can't show yet.", block.kind()),
+                            k,
+                        ),
                     },
                 });
             }
@@ -337,6 +428,43 @@ fn format_bar(s: &State, k: &Kit) -> El {
         bar = bar.child(format_button(k, key, label, on, move |e| {
             e.toggle_mark(m.clone())
         }));
+    }
+    if s.active_run().is_some_and(|r| r.rich) {
+        bar = bar.child(format_button(
+            k,
+            "underline",
+            "U",
+            mark(Mark::Underline),
+            |e| e.toggle_mark(Mark::Underline),
+        ));
+        let active = edit.and_then(|e| e.active_color().map(str::to_string));
+        for (key, code) in [
+            ("red", "#e05252"),
+            ("green", "#3fb950"),
+            ("blue", "#3b82f6"),
+        ] {
+            let on = active.as_deref() == Some(code);
+            let swatch = el()
+                .size(10.0, 10.0)
+                .radius(2.0)
+                .fill(rune::color::hex(code).unwrap_or(k.c.text_base));
+            bar = bar.child(
+                row()
+                    .key(format!("fmt/{key}"))
+                    .role("button")
+                    .label(format!("{key} text"))
+                    .center()
+                    .size(24.0, 24.0)
+                    .radius(k.radius.sm)
+                    .fill(if on { k.c.layer_03 } else { k.c.layer_01 })
+                    .child(swatch)
+                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.format(tx, &move |e| {
+                            e.set_color(if on { None } else { Some(code) })
+                        })
+                    }),
+            );
+        }
     }
     let linked = edit.is_some_and(|e| e.active_link().is_some());
     bar = bar
@@ -498,6 +626,78 @@ fn block_view(id: &str, source: &str, editable: bool, s: &State, k: &Kit) -> El 
             s.start_edit(&id);
             tx.focus("editor", false);
         })
+}
+
+/// A rich image block: the picture at its width, its caption, and for an
+/// editor, size and remove buttons.
+fn image_view(block: &crate::api::Block, editable: bool, s: &State, k: &Kit) -> El {
+    let att = block
+        .rest
+        .get("attachment")
+        .and_then(|a| a.as_str())
+        .unwrap_or("");
+    let caption = block
+        .rest
+        .get("caption")
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    let width = block.rest.get("width").and_then(|w| w.as_f64());
+    let images = s.images.clone();
+    let picture = Markdown::new(format!("![{caption}](att:{att})"))
+        .images(move |src| images.get(src).cloned())
+        .build(k);
+    let mut el = col()
+        .key(format!("block/{}", block.id))
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(4.0)
+        .child(
+            col()
+                .w_full()
+                .max_w(720.0 * width.unwrap_or(1.0) as f32)
+                .child(picture),
+        );
+    if !caption.is_empty() {
+        el = el.child(
+            text(caption.to_owned())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    if !editable {
+        return el;
+    }
+    let mut controls = row().key(format!("image-controls/{}", block.id)).gap(2.0);
+    let content = crate::doc::content(block);
+    for (label, w) in [("Small", Some(0.33)), ("Medium", Some(0.6)), ("Full", None)] {
+        let mut value = content.clone();
+        match w {
+            Some(w) => value["width"] = w.into(),
+            None => {
+                value.as_object_mut().map(|m| m.remove("width"));
+            }
+        }
+        let id = block.id.clone();
+        controls = controls.child(
+            bar_button(k, label, label, width == w)
+                .on_press(move |s: &mut State| s.change_object(&id, Some(value.clone())))
+                .build(k)
+                .key(format!("image-{}/{}", label.to_lowercase(), block.id)),
+        );
+    }
+    let id = block.id.clone();
+    el.child(
+        controls.child(
+            Button::new("Remove")
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(move |s: &mut State| s.change_object(&id, None))
+                .build(k)
+                .key(format!("image-remove/{}", block.id)),
+        ),
+    )
 }
 
 /// An object's Markdown source. Leaving it saves; Escape discards.

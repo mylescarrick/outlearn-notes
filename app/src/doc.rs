@@ -1,0 +1,470 @@
+//! Rich pages in the editor (`spec/rich-format.md`). Each rich block is one
+//! editor paragraph (a code block one per line, a paragraph's line breaks
+//! soft breaks), so blocks map to and from a `TextEdit`'s lines directly.
+//! Marks count code points in a block's text; the editor counts bytes in
+//! its whole text.
+//!
+//! A block's content is its JSON without `id` and `rev`, normalized as the
+//! server writes it, so comparing contents tells whether a block changed.
+
+use std::ops::Range;
+
+use rune::{Block, Mark, MarkRange, TextEdit};
+use serde_json::{Map, Value, json};
+
+use crate::api;
+use crate::rich::{Base, Doc};
+
+/// Whether the rich editor edits this block; the rest are objects (images,
+/// Markdown blocks, code with a language, kinds it doesn't know).
+pub fn editable(b: &api::Block) -> bool {
+    match b.kind() {
+        "paragraph" | "heading" | "bullet" | "numbered" | "quote" | "rule" => true,
+        "code" => !b.rest.contains_key("lang"),
+        _ => false,
+    }
+}
+
+/// A block's content: its fields but `id` and `rev`, with its text.
+pub fn content(b: &api::Block) -> Value {
+    let mut map = b.rest.clone();
+    map.remove("rev");
+    let texty = matches!(
+        b.kind(),
+        "paragraph" | "heading" | "bullet" | "numbered" | "quote" | "code" | "markdown"
+    );
+    if texty || !b.text.is_empty() {
+        map.insert("text".into(), b.text.clone().into());
+    }
+    Value::Object(map)
+}
+
+/// Content as a comparable string (serde_json sorts the keys).
+pub fn canon(v: &Value) -> String {
+    v.to_string()
+}
+
+pub fn base_of(b: &api::Block) -> Base {
+    Base {
+        id: b.id.clone(),
+        text: b.text.clone(),
+        canon: canon(&content(b)),
+        rev: b.rev(),
+    }
+}
+
+fn block_kind(v: &Value) -> Block {
+    let level = |d: u64| v.get("level").and_then(Value::as_u64).unwrap_or(d) as u8;
+    match v.get("type").and_then(Value::as_str).unwrap_or("paragraph") {
+        "heading" => Block::Heading(level(1)),
+        "bullet" => Block::Bullet(level(0)),
+        "numbered" => Block::Numbered(level(0)),
+        "quote" => Block::Quote,
+        "code" => Block::Code,
+        "rule" => Block::Rule,
+        _ => Block::Paragraph,
+    }
+}
+
+/// Byte offset of code point `cp` in `text`.
+fn byte_at(text: &str, cp: usize) -> usize {
+    text.char_indices().nth(cp).map_or(text.len(), |(i, _)| i)
+}
+
+/// Code point index of byte offset `byte` in `text`.
+fn cp_at(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+fn mark_of(m: &Value) -> Option<Mark> {
+    Some(match m.get("type")?.as_str()? {
+        "bold" => Mark::Bold,
+        "italic" => Mark::Italic,
+        "strike" => Mark::Strike,
+        "code" => Mark::Code,
+        "underline" => Mark::Underline,
+        "link" => Mark::Link(m.get("url")?.as_str()?.into()),
+        "page" => Mark::Link(format!("notes:{}", m.get("page")?.as_str()?)),
+        "color" => Mark::Color(m.get("color")?.as_str()?.into()),
+        _ => return None,
+    })
+}
+
+fn json_of(m: &Mark) -> Option<Map<String, Value>> {
+    let mut out = Map::new();
+    let (kind, extra) = match m {
+        Mark::Bold => ("bold", None),
+        Mark::Italic => ("italic", None),
+        Mark::Strike => ("strike", None),
+        Mark::Code => ("code", None),
+        Mark::Underline => ("underline", None),
+        Mark::Link(url) => match url.strip_prefix("notes:") {
+            Some(page) => ("page", Some(("page", page.to_string()))),
+            None => ("link", Some(("url", url.clone()))),
+        },
+        Mark::Color(c) => ("color", Some(("color", c.to_lowercase()))),
+        _ => return None,
+    };
+    out.insert("type".into(), kind.into());
+    if let Some((k, v)) = extra {
+        out.insert(k.into(), v.into());
+    }
+    Some(out)
+}
+
+/// A run's blocks (contents, as from [`content`]) as editor lines.
+pub fn doc_of(blocks: &[Value]) -> Doc {
+    let mut doc = Doc::default();
+    for v in blocks {
+        let kind = block_kind(v);
+        let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+        let start = if doc.blocks.is_empty() {
+            0
+        } else {
+            doc.text.push('\n');
+            doc.text.len()
+        };
+        for (i, _) in text.split('\n').enumerate() {
+            if i > 0 && kind != Block::Code {
+                doc.soft.push((doc.blocks.len()) as u32);
+            }
+            doc.blocks.push(kind);
+        }
+        doc.text.push_str(text);
+        for m in v
+            .get("marks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(from), Some(to), Some(mark)) = (
+                m.get("from").and_then(Value::as_u64),
+                m.get("to").and_then(Value::as_u64),
+                mark_of(m),
+            ) else {
+                continue;
+            };
+            let range = start + byte_at(text, from as usize)..start + byte_at(text, to as usize);
+            doc.marks.push(MarkRange::new(range, mark));
+        }
+    }
+    doc
+}
+
+/// An editor for a rich run: Markdown's formatting plus underline and colour.
+pub fn editor(doc: &Doc) -> TextEdit {
+    // The allow-lists drop marks they don't allow, so the marks go in last.
+    let mut edit = TextEdit::from_parts(doc.text.clone(), vec![], doc.blocks.clone())
+        .with_soft_breaks(doc.soft.clone())
+        .allow_marks([
+            Mark::Bold,
+            Mark::Italic,
+            Mark::Underline,
+            Mark::Strike,
+            Mark::Code,
+            Mark::Link(String::new()),
+        ])
+        .allow_color(true)
+        .allow_blocks(crate::rich::ALLOWED_BLOCKS);
+    edit.set_marks(doc.marks.clone());
+    edit
+}
+
+/// The editor's lines as rich block contents, each with the lines it came
+/// from. Empty paragraphs separate nothing and are dropped.
+pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
+    let mut out: Vec<(Value, Range<usize>, Range<usize>)> = Vec::new();
+    let mut start = 0;
+    for (i, line) in doc.text.split('\n').enumerate() {
+        let range = start..start + line.len();
+        start = range.end + 1;
+        let kind = doc.blocks.get(i).copied().unwrap_or(Block::Paragraph);
+        let soft = doc.soft.contains(&(i as u32));
+        let last_kind = out.last().map(|(v, _, _)| block_kind(v));
+        let joins = matches!(out.last(), Some((_, lines, _)) if lines.end == i)
+            && ((kind == Block::Code && last_kind == Some(Block::Code))
+                || (soft && last_kind == Some(kind) && kind != Block::Rule));
+        if joins {
+            let (v, lines, bytes) = out.last_mut().expect("joins one");
+            let text = v["text"].as_str().unwrap_or("").to_string();
+            v["text"] = format!("{text}\n{line}").into();
+            lines.end = i + 1;
+            bytes.end = range.end;
+            continue;
+        }
+        let mut v = Map::new();
+        let (kind_name, level) = match kind {
+            Block::Heading(l) => ("heading", Some(l.clamp(1, 6))),
+            Block::Bullet(l) => ("bullet", (l > 0).then_some(l)),
+            Block::Numbered(l) => ("numbered", (l > 0).then_some(l)),
+            Block::Quote => ("quote", None),
+            Block::Code => ("code", None),
+            Block::Rule => ("rule", None),
+            _ => ("paragraph", None),
+        };
+        if kind == Block::Paragraph && line.trim().is_empty() {
+            continue;
+        }
+        v.insert("type".into(), kind_name.into());
+        if let Some(l) = level {
+            v.insert("level".into(), l.into());
+        }
+        if kind != Block::Rule {
+            v.insert("text".into(), line.into());
+        }
+        out.push((Value::Object(v), i..i + 1, range));
+    }
+    out.into_iter()
+        .map(|(mut v, lines, bytes)| {
+            if v.get("type").and_then(Value::as_str) != Some("code")
+                && v.get("type").and_then(Value::as_str) != Some("rule")
+            {
+                let marks = marks_in(doc, &bytes);
+                if !marks.is_empty() {
+                    v["marks"] = Value::Array(marks);
+                }
+            }
+            (v, lines)
+        })
+        .collect()
+}
+
+/// The marks over `bytes` of the doc's text, as code points of that block,
+/// merged and sorted as the server writes them.
+fn marks_in(doc: &Doc, bytes: &Range<usize>) -> Vec<Value> {
+    let text = &doc.text[bytes.clone()];
+    let mut marks: Vec<(String, u64, u64, Map<String, Value>)> = doc
+        .marks
+        .iter()
+        .filter_map(|m| {
+            let from = m.start.max(bytes.start);
+            let to = m.end.min(bytes.end);
+            if from >= to {
+                return None;
+            }
+            let json = json_of(&m.mark)?;
+            let key = format!("{json:?}");
+            let from = cp_at(text, from - bytes.start) as u64;
+            let to = cp_at(text, to - bytes.start) as u64;
+            Some((key, from, to, json))
+        })
+        .collect();
+    marks.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut merged: Vec<(String, u64, u64, Map<String, Value>)> = Vec::new();
+    for m in marks {
+        match merged.last_mut() {
+            Some(last) if last.0 == m.0 && m.1 <= last.2 => last.2 = last.2.max(m.2),
+            _ => merged.push(m),
+        }
+    }
+    let kind = |m: &Map<String, Value>| m["type"].as_str().unwrap_or("").to_string();
+    merged.sort_by(|a, b| a.1.cmp(&b.1).then(kind(&a.3).cmp(&kind(&b.3))));
+    merged
+        .into_iter()
+        .map(|(_, from, to, json)| {
+            let mut m = Map::new();
+            m.insert("from".into(), from.into());
+            m.insert("to".into(), to.into());
+            m.extend(json);
+            Value::Object(m)
+        })
+        .collect()
+}
+
+/// A run's blocks as comparable contents.
+pub fn written(edit: &TextEdit) -> Vec<String> {
+    blocks_of(&Doc::of(edit))
+        .iter()
+        .map(|(v, _)| canon(v))
+        .collect()
+}
+
+/// Whether two blocks side by side in one editor still read back as two:
+/// adjacent code blocks would merge.
+pub fn stay_apart(a: &api::Block, b: &api::Block) -> bool {
+    !(a.kind() == "code" && b.kind() == "code")
+}
+
+/// The edits that turn `base` into `new` (contents from [`written`]).
+/// Blocks that read the same keep their IDs, matched by longest common
+/// subsequence so an edit in one place never rewrites blocks elsewhere.
+/// Between matches, changed blocks are replaced in place and the rest
+/// deleted or inserted; replacements and deletions name the revision they
+/// were based on, so the server refuses them if the block changed since.
+pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edit> {
+    let (n, m) = (base.len(), new.len());
+    // lcs[i][j]: the longest match of base[i..] and new[j..].
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if base[i].canon == new[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let value = |s: &String| serde_json::from_str(s).unwrap_or(json!({}));
+    let mut edits = Vec::new();
+    // The block new ones go after: the last kept or replaced block.
+    let mut after: Option<String> = anchor.map(String::from);
+    let (mut i, mut j) = (0, 0);
+    loop {
+        // The gap up to the next matched pair (or the end).
+        let (gi, gj) = (i, j);
+        while i < n && j < m && base[i].canon != new[j] {
+            if lcs[i + 1][j] >= lcs[i][j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if i == n || j == m {
+            (i, j) = (n, m);
+        }
+        let (old, added) = (&base[gi..i], &new[gj..j]);
+        for (b, v) in old.iter().zip(added) {
+            edits.push(api::Edit::ReplaceBlock {
+                block: b.id.clone(),
+                value: value(v),
+                rev: b.rev,
+            });
+            after = Some(b.id.clone());
+        }
+        for b in old.iter().skip(added.len()) {
+            edits.push(api::Edit::DeleteBlock {
+                block: b.id.clone(),
+                rev: b.rev,
+            });
+        }
+        if added.len() > old.len() {
+            edits.push(api::Edit::InsertBlocks {
+                after: after.clone(),
+                values: added[old.len()..].iter().map(value).collect(),
+            });
+        }
+        if i == n {
+            return edits;
+        }
+        // A matched pair: kept as it is.
+        after = Some(base[i].id.clone());
+        i += 1;
+        j += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Vec<api::Block> {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            blocks: Vec<api::Block>,
+        }
+        let f: Fixture =
+            serde_json::from_str(include_str!("../../spec/fixtures/rich/basic.json")).unwrap();
+        f.blocks
+    }
+
+    #[test]
+    fn the_shared_fixtures_text_blocks_round_trip_through_the_editor() {
+        let blocks = fixture();
+        let editable: Vec<&api::Block> = blocks.iter().filter(|b| editable(b)).collect();
+        assert_eq!(
+            editable.iter().map(|b| b.kind()).collect::<Vec<_>>(),
+            [
+                "heading",
+                "paragraph",
+                "paragraph",
+                "bullet",
+                "bullet",
+                "bullet"
+            ],
+            "the image, the table and code with a language stay objects"
+        );
+        let contents: Vec<Value> = editable.iter().map(|b| content(b)).collect();
+        let doc = doc_of(&contents);
+        // The editor holds the marks where the text is: \"✓\" is 3 bytes, 1 code point.
+        let red = doc
+            .marks
+            .iter()
+            .find(|m| matches!(&m.mark, Mark::Color(_)))
+            .unwrap();
+        assert_eq!(&doc.text[red.start..red.end], "red");
+        // Through the editor itself, which drops marks a field doesn't allow.
+        let back: Vec<Value> = blocks_of(&Doc::of(&editor(&doc)))
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(back, contents);
+    }
+
+    #[test]
+    fn line_breaks_code_lines_and_empty_paragraphs() {
+        let contents = vec![
+            json!({"type": "paragraph", "text": "two\nlines"}),
+            json!({"type": "code", "text": "a\n\nb"}),
+            json!({"type": "quote", "text": "q"}),
+            json!({"type": "rule"}),
+        ];
+        let mut doc = doc_of(&contents);
+        assert_eq!(doc.text, "two\nlines\na\n\nb\nq\n");
+        assert_eq!(doc.soft, [1]);
+        let back: Vec<Value> = blocks_of(&doc).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(back, contents);
+        // An empty paragraph between blocks is dropped.
+        doc.text.push_str("\n");
+        doc.blocks.push(Block::Paragraph);
+        assert_eq!(blocks_of(&doc).len(), 4);
+    }
+
+    #[test]
+    fn edits_name_the_revisions_they_replace() {
+        let base: Vec<Base> = fixture()
+            .iter()
+            .filter(|b| editable(b))
+            .map(base_of)
+            .collect();
+        let mut new: Vec<String> = base.iter().map(|b| b.canon.clone()).collect();
+        assert!(diff(&base, &new, None).is_empty());
+        // Removing one block and adding one elsewhere touches only those two.
+        let mut moved = new.clone();
+        moved.remove(3);
+        moved.insert(0, canon(&json!({"type": "paragraph", "text": "Top"})));
+        assert_eq!(
+            diff(&base, &moved, Some("zz")),
+            [
+                api::Edit::InsertBlocks {
+                    after: Some("zz".into()),
+                    values: vec![json!({"type": "paragraph", "text": "Top"})],
+                },
+                api::Edit::DeleteBlock {
+                    block: "b2e4".into(),
+                    rev: 1,
+                },
+            ]
+        );
+        new[1] = canon(&json!({"type": "paragraph", "text": "Changed"}));
+        new.push(canon(&json!({"type": "paragraph", "text": "Added"})));
+        let edits = diff(&base, &new, None);
+        assert_eq!(
+            edits,
+            [
+                api::Edit::ReplaceBlock {
+                    block: "09c1".into(),
+                    value: json!({"type": "paragraph", "text": "Changed"}),
+                    rev: 4,
+                },
+                api::Edit::InsertBlocks {
+                    after: Some("b2e6".into()),
+                    values: vec![json!({"type": "paragraph", "text": "Added"})],
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&edits[0]).unwrap(),
+            json!({"op": "replace", "block": "09c1", "value": {"type": "paragraph", "text": "Changed"}, "rev": 4})
+        );
+    }
+}

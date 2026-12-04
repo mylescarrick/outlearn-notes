@@ -12,6 +12,14 @@ one block, written in one canonical form, and an edit only touches the blocks wh
 changed. Emphasis Markdown can't express inside a word (`**~~a~~**bcd`) widens to the whole word
 rather than be lost.
 
+**Rich pages** are the default for pages made in the app (**New page**); pages an agent makes over
+MCP stay simple unless it asks. The server stores a rich page as block JSON
+(`spec/rich-format.md`) and writes Markdown beside it as an output. On a rich page the editor also
+offers underline and red, green and blue text, and an image block has a caption and Small, Medium
+and Full widths. Edits go back as the blocks that changed, each checked against its `rev`.
+**Make simple** in the toolbar converts a page to Markdown, but first says what it would lose
+(colour, underline, image widths) and asks; **Make rich** converts back.
+
 Blocks the editor can't show that way (images, tables, code with a language, a list item with two
 paragraphs) render as they are, and a click edits their Markdown source; Escape discards.
 
@@ -23,7 +31,7 @@ shown so you can copy it. Viewers can't edit.
 
 **Images**: drop image files on the page, paste a picture or image files, or use **Insert
 image**. Each uploads to the Space (`POST /mcp/api/spaces/<space>/attachments`, then the signed
-upload URL) and goes in as `![name](att:<id>)` after the block at the caret. Images on a page
+upload URL) and goes in as `![name](att:<id>)` after the block at the caret (an image block on a rich page). Images on a page
 download through short-lived signed URLs and are cached in
 `~/Library/Caches/com.mylescarrick.notes/attachments`, since an attachment never changes.
 
@@ -60,14 +68,14 @@ Debug builds have Rune's headless tooling. The scenes use sample data and stay o
 and the Keychain:
 
 ```sh
-cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, editing, uploading, conflict, signed-out, signing-in, loading
+cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, rich-page, convert-refused, editing, uploading, conflict, signed-out, signing-in, loading
 cargo test -p notes-app
 ```
 
 ## Not yet
 
-- Rich (WYSIWYG) editing. Source editing is a stepping stone; the plan is a real rich editor, with
-  Markdown as an output format or an optional "simple" page format (see the plan document).
+- Page links as chips, to-dos, tables, a `/` menu and dragging blocks to reorder (see the plan
+  document). Tables and code with a language still edit as Markdown source.
 - A Rust page-format parser: the server returns pages as blocks with IDs and splits new text
   itself. It's needed once the app edits offline or richly.
 - Moving blocks, renaming pages, and attachments (`att:` images show as a missing image).

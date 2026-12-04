@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod doc;
 mod rich;
 mod view;
 
@@ -75,6 +76,13 @@ enum Msg {
         result: Result<Page, api::Error>,
     },
     Version(Result<Option<String>, api::Error>),
+    /// A conversion's result: the page and the format asked for.
+    Converted {
+        space: String,
+        page: String,
+        to: String,
+        result: Result<Page, api::Error>,
+    },
     Created(String, Result<Page, api::Error>),
     /// An attachment's bytes, by its source as written (`att:<id>`).
     Attachment(String, Result<Vec<u8>, api::Error>),
@@ -100,6 +108,8 @@ pub struct Run {
     /// Its editor's key (`run/<key>`), stable while the run lives.
     pub key: usize,
     pub edit: TextEdit,
+    /// Whether it holds rich blocks (JSON) rather than Markdown ones.
+    rich: bool,
     /// The blocks on the server it was loaded from, or last saved as.
     base: Vec<Base>,
     /// When it last changed without being sent since.
@@ -107,12 +117,25 @@ pub struct Run {
 }
 
 impl Run {
-    /// Its content as canonical Markdown blocks.
+    /// Its blocks as written: canonical Markdown, or rich block contents.
     fn written(&self) -> Vec<String> {
+        if self.rich {
+            return doc::written(&self.edit);
+        }
         rich::groups(&rich::Doc::of(&self.edit))
             .into_iter()
             .map(|g| g.text)
             .collect()
+    }
+
+    /// The lines each of its blocks covers, in order.
+    fn block_lines(&self) -> Vec<std::ops::Range<usize>> {
+        let lines = rich::Doc::of(&self.edit);
+        if self.rich {
+            doc::blocks_of(&lines).into_iter().map(|(_, l)| l).collect()
+        } else {
+            rich::groups(&lines).into_iter().map(|g| g.lines).collect()
+        }
     }
 }
 
@@ -149,8 +172,15 @@ pub struct State {
     pub saving: usize,
     /// ⌘S: save a version once every edit has landed.
     version_due: bool,
+    /// Convert the page shown to this format (and whether to force it)
+    /// once every edit has landed.
+    convert_due: Option<(String, bool)>,
+    /// Why converting to simple was refused: what it would lose.
+    pub convert_refused: Option<String>,
     /// The page changed on the server since the segments were built.
     stale: bool,
+    /// A new page is being created; another press waits for it.
+    creating: bool,
     /// The last save's outcome, shown above the page.
     pub notice: Option<String>,
     /// Files uploading.
@@ -197,7 +227,10 @@ fn init() -> State {
         link: None,
         saving: 0,
         version_due: false,
+        convert_due: None,
+        convert_refused: None,
         stale: false,
+        creating: false,
         notice: None,
         uploads: Vec::new(),
         images: HashMap::new(),
@@ -301,6 +334,8 @@ impl State {
         self.segments.clear();
         self.active = None;
         self.link = None;
+        self.convert_due = None;
+        self.convert_refused = None;
         self.load_page();
     }
 
@@ -347,26 +382,36 @@ impl State {
             self.segments.clear();
             return;
         };
+        let rich_page = page.is_rich();
         let mut parts: Vec<Result<Vec<Base>, api::Block>> = Vec::new();
+        let mut last: Option<&api::Block> = None;
         for block in &page.blocks {
-            let Some(canon) = rich::canonical(&block.text) else {
+            let base = if rich_page {
+                doc::editable(block).then(|| doc::base_of(block))
+            } else {
+                rich::canonical(&block.text).map(|canon| Base {
+                    id: block.id.clone(),
+                    text: block.text.clone(),
+                    canon,
+                    rev: 0,
+                })
+            };
+            let Some(base) = base else {
                 parts.push(Err(block.clone()));
+                last = Some(block);
                 continue;
             };
-            let base = Base {
-                id: block.id.clone(),
-                text: block.text.clone(),
-                canon,
+            // Blocks side by side that would merge in one editor (two lists of
+            // one kind, two code blocks) go in separate ones.
+            let apart = |run: &Vec<Base>| match (rich_page, last) {
+                (true, Some(prev)) => doc::stay_apart(prev, block),
+                _ => rich::stay_apart(&run.last().expect("not empty").canon, &base.canon),
             };
             match parts.last_mut() {
-                // Two lists of one kind side by side would merge in one editor.
-                Some(Ok(run))
-                    if rich::stay_apart(&run.last().expect("not empty").canon, &base.canon) =>
-                {
-                    run.push(base)
-                }
+                Some(Ok(run)) if apart(run) => run.push(base),
                 _ => parts.push(Ok(vec![base])),
             }
+            last = Some(block);
         }
         // Somewhere to type after the last object, or on an empty page.
         if !matches!(parts.last(), Some(Ok(_))) {
@@ -384,20 +429,36 @@ impl State {
             let segment = match part {
                 Err(block) => {
                     srcs.extend(attachment_srcs(&block.text));
+                    if let Some(att) = block.rest.get("attachment").and_then(|a| a.as_str()) {
+                        srcs.push(format!("att:{att}"));
+                    }
                     Segment::Object(block)
                 }
                 Ok(base) => {
                     let canon: Vec<String> = base.iter().map(|b| b.canon.clone()).collect();
-                    let run = match old.iter().position(|r| r.written() == canon) {
+                    let run = match old
+                        .iter()
+                        .position(|r| r.rich == rich_page && r.written() == canon)
+                    {
                         Some(i) => Run {
                             base,
                             ..old.remove(i)
                         },
                         None => {
                             self.next_key += 1;
+                            let edit = if rich_page {
+                                let contents: Vec<serde_json::Value> = canon
+                                    .iter()
+                                    .map(|c| serde_json::from_str(c).unwrap_or_default())
+                                    .collect();
+                                doc::editor(&doc::doc_of(&contents))
+                            } else {
+                                rich::doc_of(&canon).editor()
+                            };
                             Run {
                                 key: self.next_key,
-                                edit: rich::doc_of(&canon).editor(),
+                                edit,
+                                rich: rich_page,
                                 base,
                                 changed: None,
                             }
@@ -515,7 +576,11 @@ impl State {
             };
             run.changed = None;
             let written = run.written();
-            let edits = rich::diff(&run.base, &written, anchor.as_deref());
+            let edits = if run.rich {
+                doc::diff(&run.base, &written, anchor.as_deref())
+            } else {
+                rich::diff(&run.base, &written, anchor.as_deref())
+            };
             if !edits.is_empty() {
                 return Some((run.key, anchor, written, edits));
             }
@@ -562,6 +627,19 @@ impl State {
             .segments
             .iter()
             .any(|s| matches!(s, Segment::Run(r) if r.changed.is_some()));
+        if !pending && let Some((to, force)) = self.convert_due.take() {
+            self.saving += 1;
+            self.call(move |api| {
+                let result = api.convert(&space, &page, &to, force);
+                Msg::Converted {
+                    space,
+                    page,
+                    to,
+                    result,
+                }
+            });
+            return true;
+        }
         if self.version_due && !pending {
             self.version_due = false;
             self.saving += 1;
@@ -588,10 +666,15 @@ impl State {
             .iter()
             .zip(sent)
             .map(|(b, canon)| {
+                if page.is_rich() {
+                    let base = doc::base_of(b);
+                    return (&base.canon == canon).then_some(base);
+                }
                 (rich::canonical(&b.text).as_ref() == Some(canon)).then(|| Base {
                     id: b.id.clone(),
                     text: b.text.clone(),
                     canon: canon.clone(),
+                    rev: 0,
                 })
             })
             .collect();
@@ -600,11 +683,83 @@ impl State {
         }
     }
 
+    /// Converts the page shown to `simple` or `rich`, after saving what's
+    /// unsaved. Converting to simple without `force` stops to say what it
+    /// would lose.
+    pub fn convert(&mut self, to: &str, force: bool) {
+        if !self.can_edit() {
+            return;
+        }
+        self.finish_edit();
+        for segment in &mut self.segments {
+            if let Segment::Run(run) = segment
+                && run.changed.is_some()
+            {
+                run.changed = Some(NOW);
+            }
+        }
+        self.convert_refused = None;
+        self.convert_due = Some((to.to_string(), force));
+    }
+
+    /// Changes a rich object block to `value` (its content), or removes it
+    /// with `None`.
+    pub fn change_object(&mut self, id: &str, value: Option<serde_json::Value>) {
+        let Some((space, page)) = self.selected.clone() else {
+            return;
+        };
+        let Some(i) = self
+            .segments
+            .iter()
+            .position(|s| matches!(s, Segment::Object(b) if b.id == id))
+        else {
+            return;
+        };
+        let Segment::Object(block) = &mut self.segments[i] else {
+            unreachable!("found an object")
+        };
+        let rev = block.rev();
+        let edit = match value {
+            Some(value) => {
+                // Show the change at once; the server's answer replaces it.
+                if let Some(map) = value.as_object() {
+                    let rest = map.clone().into_iter().filter(|(k, _)| k != "text");
+                    block.rest = rest.chain([("rev".into(), rev.into())]).collect();
+                }
+                Edit::ReplaceBlock {
+                    block: id.to_string(),
+                    value,
+                    rev,
+                }
+            }
+            None => {
+                self.segments.remove(i);
+                Edit::DeleteBlock {
+                    block: id.to_string(),
+                    rev,
+                }
+            }
+        };
+        self.saving += 1;
+        self.call(move |api| {
+            let result = api.edit(&space, &page, &[edit], None);
+            Msg::Saved {
+                space,
+                page,
+                run: None,
+                anchor: None,
+                sent: vec![],
+                renamed: false,
+                result,
+            }
+        });
+    }
+
     /// Starts editing an object's source, saving any open already.
     pub fn start_edit(&mut self, block: &str) {
         self.finish_edit();
         let Some(text) = self.segments.iter().find_map(|s| match s {
-            Segment::Object(b) if b.id == block => Some(b.text.clone()),
+            Segment::Object(b) if b.id == block => Some(object_source(b)),
             _ => None,
         }) else {
             return;
@@ -725,8 +880,11 @@ impl State {
             unreachable!("found a run")
         };
         let line = run.edit.line_of_byte(run.edit.range().1);
-        let groups = rich::groups(&rich::Doc::of(&run.edit));
-        match groups.iter().rposition(|g| g.lines.start <= line) {
+        match run
+            .block_lines()
+            .iter()
+            .rposition(|lines| lines.start <= line)
+        {
             Some(g) => run
                 .base
                 .get(g)
@@ -852,6 +1010,10 @@ impl State {
                 _ => return,
             },
         };
+        if self.creating {
+            return;
+        }
+        self.creating = true;
         self.finish_edit();
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1003,7 +1165,42 @@ impl State {
                     }
                 }
             }
+            Msg::Converted {
+                space,
+                page,
+                to,
+                result,
+            } => {
+                self.saving = self.saving.saturating_sub(1);
+                if !self.shown(&space, &page) {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        self.notice = Some(format!(
+                            "This page is {} now.",
+                            if to == "rich" {
+                                "rich"
+                            } else {
+                                "simple Markdown"
+                            }
+                        ));
+                        self.page = Some(Load::Ready(updated));
+                        self.segments.clear();
+                        self.rebuild();
+                    }
+                    Err(api::Error::Other(message)) if message.contains("loses") => {
+                        self.convert_refused = Some(message);
+                    }
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice = Some(format!("Couldn't convert the page: {message}"));
+                        }
+                    }
+                }
+            }
             Msg::Created(space, Ok(page)) => {
+                self.creating = false;
                 self.load_pages(space.clone());
                 self.notice = None;
                 self.selected = Some((space, page.id.clone()));
@@ -1019,6 +1216,7 @@ impl State {
                 }
             }
             Msg::Created(_, Err(error)) => {
+                self.creating = false;
                 if let Some(message) = self.failed(error) {
                     self.notice = Some(format!("Couldn't create a page: {message}"));
                 }
@@ -1064,6 +1262,19 @@ impl State {
             }
         }
     }
+}
+
+/// An object block's Markdown source, for editing: a simple block's text,
+/// or a rich code block with a language as a fenced block, as the server
+/// derives it.
+pub fn object_source(b: &api::Block) -> String {
+    if b.kind() != "code" {
+        return b.text.clone();
+    }
+    let lang = b.rest.get("lang").and_then(|l| l.as_str()).unwrap_or("");
+    let longest = b.text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}{lang}\n{}\n{fence}", b.text)
 }
 
 /// The content type of an image file Notes can show, by its extension.
@@ -1239,6 +1450,7 @@ fn sample(s: &mut State) {
         tags: fixture.tags,
         updated_at: "2026-12-04T07:59:06.541Z".into(),
         updated_by: Some("Myles".into()),
+        format: "simple".into(),
         blocks: fixture.blocks,
     }));
     s.rebuild();
@@ -1247,6 +1459,31 @@ fn sample(s: &mut State) {
             .send(Msg::Attachment("att:at_5h2k8d0w".into(), Ok(png)))
             .ok();
     }
+}
+
+/// The sample page as a rich page, from the shared rich fixture.
+fn rich_sample(s: &mut State) {
+    sample(s);
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        title: String,
+        tags: Vec<String>,
+        blocks: Vec<api::Block>,
+    }
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("../../spec/fixtures/rich/basic.json")).expect("fixture");
+    s.page = Some(Load::Ready(Page {
+        id: "pg_3k9x2m7q".into(),
+        path: "notes-app".into(),
+        title: fixture.title,
+        tags: fixture.tags,
+        updated_at: "2026-12-04T07:59:06.541Z".into(),
+        updated_by: Some("Myles".into()),
+        format: "rich".into(),
+        blocks: fixture.blocks,
+    }));
+    s.segments.clear();
+    s.rebuild();
 }
 
 /// The sample page with its first run focused and "first" selected.
@@ -1274,6 +1511,21 @@ fn main() {
                 }
             }),
             ("page", sample),
+            ("rich-page", |s| {
+                rich_sample(s);
+                if let Some(Segment::Run(run)) = s.segments.first_mut() {
+                    let at = run.edit.text.find("red").unwrap_or(0);
+                    run.edit.set_selection(at, at + 3);
+                    s.active = Some(run.key);
+                    s.focus_due = Some(format!("run/{}", run.key));
+                }
+            }),
+            ("convert-refused", |s| {
+                rich_sample(s);
+                s.convert_refused = Some(
+                    "Converting to simple loses underline, text colour, image widths. Convert with force to go ahead.".into(),
+                );
+            }),
             ("rich", focused_sample),
             ("editing", |s| {
                 sample(s);

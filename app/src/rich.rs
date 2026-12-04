@@ -102,7 +102,7 @@ impl Doc {
     }
 }
 
-const ALLOWED_BLOCKS: [Block; 11] = [
+pub const ALLOWED_BLOCKS: [Block; 11] = [
     Block::Heading(1),
     Block::Heading(2),
     Block::Heading(3),
@@ -716,6 +716,8 @@ pub struct Base {
     pub id: String,
     pub text: String,
     pub canon: String,
+    /// The block's revision on a rich page; 0 on a simple one.
+    pub rev: u64,
 }
 
 /// The edits that turn `base` into `new`: blocks that read the same keep
@@ -1062,6 +1064,7 @@ mod tests {
                 id: id.to_string(),
                 text: text.to_string(),
                 canon: canonical(text).unwrap(),
+                rev: 0,
             })
             .collect();
         let new = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

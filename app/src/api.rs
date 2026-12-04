@@ -65,14 +65,43 @@ pub struct Page {
     pub updated_at: String,
     #[serde(default)]
     pub updated_by: Option<String>,
+    /// `simple` (Markdown blocks) or `rich` (blocks as JSON).
+    #[serde(default = "simple")]
+    pub format: String,
     pub blocks: Vec<Block>,
 }
 
-/// A top-level block: its stable ID and its Markdown.
+fn simple() -> String {
+    "simple".into()
+}
+
+impl Page {
+    pub fn is_rich(&self) -> bool {
+        self.format == "rich"
+    }
+}
+
+/// A block: its stable ID and, on a simple page, its Markdown. On a rich
+/// page, `text` is the block's own text and `rest` its other fields (`rev`,
+/// `type`, `marks`…; `spec/rich-format.md`).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Block {
     pub id: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Block {
+    /// A rich block's type (`paragraph`, `image`…); empty on a simple page.
+    pub fn kind(&self) -> &str {
+        self.rest.get("type").and_then(|t| t.as_str()).unwrap_or("")
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rest.get("rev").and_then(|r| r.as_u64()).unwrap_or(0)
+    }
 }
 
 /// A change to one block, as the server takes it. `expect` is the block's
@@ -93,6 +122,23 @@ pub enum Edit {
     Delete {
         block: String,
         expect: String,
+    },
+    /// Rich pages: a block as JSON, based on its revision `rev`.
+    #[serde(rename = "replace")]
+    ReplaceBlock {
+        block: String,
+        value: serde_json::Value,
+        rev: u64,
+    },
+    #[serde(rename = "insert")]
+    InsertBlocks {
+        after: Option<String>,
+        values: Vec<serde_json::Value>,
+    },
+    #[serde(rename = "delete")]
+    DeleteBlock {
+        block: String,
+        rev: u64,
     },
 }
 
@@ -460,10 +506,24 @@ impl Api {
         )
     }
 
+    /// Creates a rich page headed by its title.
     pub fn create_page(&self, space: &str, path: &str, title: &str) -> Result<Page> {
-        let body =
-            serde_json::json!({ "path": path, "title": title, "markdown": format!("# {title}") });
+        let body = serde_json::json!({
+            "path": path,
+            "title": title,
+            "format": "rich",
+            "markdown": format!("# {title}"),
+        });
         self.call(&format!("spaces/{space}/pages"), Some(("POST", body)))
+    }
+
+    /// Converts a page to `simple` or `rich`. Without `force`, the server
+    /// refuses a conversion to simple that would lose formatting.
+    pub fn convert(&self, space: &str, page: &str, to: &str, force: bool) -> Result<Page> {
+        self.call(
+            &format!("spaces/{space}/pages/{page}"),
+            Some(("PATCH", serde_json::json!({ "format": to, "force": force }))),
+        )
     }
 
     /// Commits this person's pending edits in the Space now. Returns the
