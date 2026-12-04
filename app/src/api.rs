@@ -65,13 +65,39 @@ pub struct Page {
     pub updated_at: String,
     #[serde(default)]
     pub updated_by: Option<String>,
-    pub markdown: String,
+    pub blocks: Vec<Block>,
+}
+
+/// A top-level block: its stable ID and its Markdown.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Block {
+    pub id: String,
+    pub text: String,
+}
+
+/// A change to one block, as the server takes it. `expect` is the block's
+/// text the change was based on: if the block has changed since, the server
+/// refuses the edit ([`Error::Conflict`]) rather than overwrite it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum Edit {
+    Replace {
+        block: String,
+        text: String,
+        expect: String,
+    },
+    Insert {
+        after: Option<String>,
+        text: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
     /// The session is gone (revoked or expired): sign in again.
     SignedOut,
+    /// Someone else changed the block since it was loaded; nothing was saved.
+    Conflict(String),
     Other(String),
 }
 
@@ -79,7 +105,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::SignedOut => f.write_str("Your session ended. Sign in again."),
-            Error::Other(message) => f.write_str(message),
+            Error::Conflict(message) | Error::Other(message) => f.write_str(message),
         }
     }
 }
@@ -333,18 +359,32 @@ impl Api {
         }
     }
 
-    /// GETs `/mcp/api/<path>`, refreshing the access token once if the
+    /// Calls `/mcp/api/<path>`: a GET, or with a body a `method` (POST or
+    /// PATCH) sending it as JSON. Refreshes the access token once if the
     /// server turns it down.
-    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    fn call<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<(&str, serde_json::Value)>,
+    ) -> Result<T> {
         let url = format!("{}/mcp/api/{path}", self.server);
         let mut token = self.access_token()?;
         for attempt in 0..2 {
-            let mut response = self
-                .http
-                .get(&url)
-                .header("authorization", format!("Bearer {token}"))
-                .call()
-                .map_err(other)?;
+            let auth = format!("Bearer {token}");
+            let sent = match &body {
+                None => self.http.get(&url).header("authorization", &auth).call(),
+                Some(("PATCH", json)) => self
+                    .http
+                    .patch(&url)
+                    .header("authorization", &auth)
+                    .send_json(json),
+                Some((_, json)) => self
+                    .http
+                    .post(&url)
+                    .header("authorization", &auth)
+                    .send_json(json),
+            };
+            let mut response = sent.map_err(other)?;
             let status = response.status().as_u16();
             if status == 401 && attempt == 0 {
                 token = self.refresh()?;
@@ -358,14 +398,24 @@ impl Api {
                 struct Failure {
                     error: String,
                 }
-                let message = response.body_mut().read_json::<Failure>().map(|f| f.error);
-                return Err(Error::Other(
-                    message.unwrap_or_else(|_| format!("The server answered {status}.")),
-                ));
+                let message = response
+                    .body_mut()
+                    .read_json::<Failure>()
+                    .map(|f| f.error)
+                    .unwrap_or_else(|_| format!("The server answered {status}."));
+                return Err(if status == 409 {
+                    Error::Conflict(message)
+                } else {
+                    Error::Other(message)
+                });
             }
             return response.body_mut().read_json().map_err(other);
         }
         unreachable!("the loop returns")
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.call(path, None)
     }
 
     pub fn me(&self) -> Result<Me> {
@@ -385,6 +435,45 @@ impl Api {
     /// Page IDs and Space IDs are URL-safe, so they go in the path as is.
     pub fn page(&self, space: &str, page: &str) -> Result<Page> {
         self.get(&format!("spaces/{space}/pages/{page}"))
+    }
+
+    /// Applies block edits, all or none, and returns the page as it is now.
+    /// `title`, when given, renames the page too.
+    pub fn edit(
+        &self,
+        space: &str,
+        page: &str,
+        edits: &[Edit],
+        title: Option<&str>,
+    ) -> Result<Page> {
+        let mut body = serde_json::json!({ "edits": edits });
+        if let Some(title) = title {
+            body["title"] = title.into();
+        }
+        self.call(
+            &format!("spaces/{space}/pages/{page}"),
+            Some(("PATCH", body)),
+        )
+    }
+
+    pub fn create_page(&self, space: &str, path: &str, title: &str) -> Result<Page> {
+        let body =
+            serde_json::json!({ "path": path, "title": title, "markdown": format!("# {title}") });
+        self.call(&format!("spaces/{space}/pages"), Some(("POST", body)))
+    }
+
+    /// Commits this person's pending edits in the Space now. Returns the
+    /// commit, or `None` when there was nothing to commit.
+    pub fn save_version(&self, space: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            commit: Option<String>,
+        }
+        let saved: Saved = self.call(
+            &format!("spaces/{space}/versions"),
+            Some(("POST", serde_json::json!({}))),
+        )?;
+        Ok(saved.commit)
     }
 }
 

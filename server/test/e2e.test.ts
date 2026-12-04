@@ -363,6 +363,91 @@ test("the app's JSON API reads Spaces and pages with the same token as /mcp", as
   // Sam's personal Space isn't Myles's to read.
   const samsSpace = (await sam.call("list_spaces")).json[0].id
   expect((await get(`spaces/${samsSpace}/pages`)).status).toBe(404)
-  expect((await get("spaces", { method: "POST" })).status).toBe(405)
+  expect((await get("spaces", { method: "POST" })).status).toBe(404)
   expect((await fetch(`${origin}/mcp/api/spaces`)).status).toBe(401)
+})
+
+test("the app's JSON API writes: block edits, conflicts, roles and versions", async () => {
+  const api = async (token: string, method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${origin}/mcp/api/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? null : JSON.stringify(body),
+    })
+    return { status: res.status, json: (await res.json()) as any }
+  }
+  const token = await signIn(origin)
+  const created = await api(token, "POST", "spaces/personal/pages", {
+    path: "drafts/app-edit",
+    title: "App edit",
+    markdown: "# App edit\n\nFirst.\n\nSecond.",
+  })
+  expect(created.status).toBe(201)
+  const [heading, first, second] = created.json.blocks
+  expect(heading.text).toBe("# App edit")
+
+  // An edit based on the text the app saw lands, keeping the block's ID.
+  const edited = await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, {
+    edits: [
+      { op: "replace", block: first.id, text: "First, edited.", expect: "First." },
+      { op: "insert", after: first.id, text: "Inserted." },
+    ],
+  })
+  expect(edited.status).toBe(200)
+  expect(edited.json.blocks.map((b: { text: string }) => b.text)).toEqual([
+    "# App edit",
+    "First, edited.",
+    "Inserted.",
+    "Second.",
+  ])
+  expect(edited.json.blocks[1].id).toBe(first.id)
+
+  // Someone else (an agent over MCP) changes a block; the app's stale edit
+  // and stale delete are refused, and nothing in the batch is applied.
+  await myles.call("update_page", {
+    space: "personal",
+    page: created.json.id,
+    edits: [{ op: "replace", block: second.id, text: "Second, by an agent." }],
+  })
+  const stale = await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, {
+    edits: [
+      { op: "replace", block: first.id, text: "Lost?", expect: "First, edited." },
+      { op: "replace", block: second.id, text: "Overwrite", expect: "Second." },
+    ],
+  })
+  expect(stale.status).toBe(409)
+  expect(stale.json.error).toContain(`block "${second.id}" changed`)
+  const gone = await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, {
+    edits: [{ op: "delete", block: "zzzz", expect: "x" }],
+  })
+  expect(gone.status).toBe(409)
+  const after = await api(token, "GET", `spaces/personal/pages/${created.json.id}`)
+  expect(after.json.markdown).toBe(
+    "# App edit\n\nFirst, edited.\n\nInserted.\n\nSecond, by an agent.",
+  )
+
+  // A viewer can read a Team Space but not write to it.
+  const team = (await api(token, "GET", "spaces")).json.find(
+    (s: { kind: string }) => s.kind === "team",
+  )
+  await myles.call("add_member", { space: team.id, email: "sam@example.com", role: "viewer" })
+  const samToken = await signIn(origin, "sam@example.com")
+  const plan = await api(samToken, "GET", `spaces/${team.id}/pages/plan`)
+  expect(plan.status).toBe(200)
+  const refused = await api(samToken, "PATCH", `spaces/${team.id}/pages/plan`, {
+    edits: [{ op: "insert", after: null, text: "Sam was here." }],
+  })
+  expect(refused.status).toBe(403)
+
+  expect(
+    (await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, { edits: "no" })).status,
+  ).toBe(400)
+  expect(
+    (await api(token, "POST", "spaces/personal/pages", { path: "drafts/app-edit", title: "Again" }))
+      .status,
+  ).toBe(400)
+
+  const version = await api(token, "POST", "spaces/personal/versions", { message: "From the app" })
+  expect(version.status).toBe(200)
+  expect(version.json.commit).toMatch(/^[0-9a-f]{40}$/)
 })

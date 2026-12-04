@@ -1,34 +1,93 @@
+import { z } from "zod"
 import { BadInput, Forbidden, Missing, type Operations } from "./ops"
+import { strip } from "./mcp"
+import { CONFLICT } from "./space"
 
-// The app's HTTP JSON API: read-only for now, and as thin as the MCP tools.
-// It lives under /mcp/api/ because OAuth access tokens are bound to the /mcp
-// resource, which covers the paths below it; the app signs in exactly as an
-// MCP client does.
+// The app's HTTP JSON API, as thin as the MCP tools. It lives under
+// /mcp/api/ because OAuth access tokens are bound to the /mcp resource,
+// which covers the paths below it; the app signs in exactly as an MCP client
+// does.
 //
-//   GET /mcp/api/me                                  the signed-in user
-//   GET /mcp/api/spaces                              Spaces, with the caller's role
-//   GET /mcp/api/spaces/<space>/pages                the Space's page list
-//   GET /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
+//   GET   /mcp/api/me                                  the signed-in user
+//   GET   /mcp/api/spaces                              Spaces, with the caller's role
+//   GET   /mcp/api/spaces/<space>/pages                the Space's page list
+//   POST  /mcp/api/spaces/<space>/pages                create a page {path, title, markdown?}
+//   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
+//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?}
+//   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
+//
+// Writes answer with the page as GET reads it, so the app has the new block
+// IDs. An edit whose `expect` no longer matches its block answers 409.
 
 export const API_PREFIX = "/mcp/api/"
 
+const expect = z.string().optional()
+const editsBody = z.object({
+  title: z.string().min(1).max(200).optional(),
+  edits: z
+    .array(
+      z.discriminatedUnion("op", [
+        z.object({ op: z.literal("replace"), block: z.string(), text: z.string(), expect }),
+        z.object({ op: z.literal("insert"), after: z.string().nullable(), text: z.string() }),
+        z.object({ op: z.literal("delete"), block: z.string(), expect }),
+        z.object({ op: z.literal("move"), block: z.string(), after: z.string().nullable() }),
+      ]),
+    )
+    .default([]),
+  message: z.string().max(500).optional(),
+})
+const createBody = z.object({
+  path: z.string(),
+  title: z.string().min(1).max(200),
+  markdown: z.string().default(""),
+  message: z.string().max(500).optional(),
+})
+const versionBody = z.object({ message: z.string().max(500).optional() })
+
 export async function handleApi(request: Request, ops: Operations): Promise<Response> {
-  if (request.method !== "GET") return error(405, "Only GET is supported.")
   const parts = new URL(request.url).pathname
     .slice(API_PREFIX.length)
     .split("/")
     .filter(Boolean)
     .map(decodeURIComponent)
+  const [first, space = "", kind] = parts
+  const key =
+    parts.length === 1 && (first === "me" || first === "spaces")
+      ? first
+      : first === "spaces" && kind === "pages"
+        ? parts.length === 3
+          ? "pages"
+          : "page"
+        : first === "spaces" && kind === "versions" && parts.length === 3
+          ? "versions"
+          : "none"
+  // A page path's slashes may arrive encoded or not.
+  const page = parts.slice(3).join("/")
+  const body = async <T>(schema: z.ZodType<T>) => {
+    const parsed = schema.safeParse(await request.json().catch(() => undefined))
+    if (!parsed.success) throw new BadInput(`Invalid body: ${z.prettifyError(parsed.error)}`)
+    return parsed.data
+  }
   try {
-    if (parts.length === 1 && parts[0] === "me") return Response.json(ops.user)
-    if (parts[0] !== "spaces") return error(404, "No such endpoint.")
-    if (parts.length === 1) return Response.json(await ops.listSpaces())
-    if (parts[2] === "pages" && parts.length === 3) {
-      return Response.json(await ops.listPages(parts[1]!))
-    }
-    // A page path's slashes may arrive encoded or not.
-    if (parts[2] === "pages" && parts.length > 3) {
-      return Response.json(await ops.readPage(parts[1]!, parts.slice(3).join("/")))
+    switch (`${request.method} ${key}`) {
+      case "GET me":
+        return Response.json(ops.user)
+      case "GET spaces":
+        return Response.json(await ops.listSpaces())
+      case "GET pages":
+        return Response.json(await ops.listPages(space))
+      case "POST pages": {
+        const created = await ops.createPage(space, strip(await body(createBody)))
+        return Response.json(await ops.readPage(space, created.page.id), { status: 201 })
+      }
+      case "GET page":
+        return Response.json(await ops.readPage(space, page))
+      case "PATCH page": {
+        const updated = await ops.updatePage(space, page, strip(await body(editsBody)))
+        return Response.json(await ops.readPage(space, updated.page.id))
+      }
+      case "POST versions":
+        return Response.json(await ops.saveVersion(space, (await body(versionBody)).message))
     }
     return error(404, "No such endpoint.")
   } catch (e) {
@@ -36,9 +95,11 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     if (e instanceof Missing) return error(404, message)
     if (e instanceof Forbidden) return error(403, message)
     if (e instanceof BadInput) return error(400, message)
-    // A Space's Durable Object throws its NotFound across RPC, which keeps
+    // A Space's Durable Object throws its errors across RPC, which keeps
     // only the message.
-    if (/^No (page|attachment) /.test(message)) return error(404, message)
+    if (message.startsWith(CONFLICT)) return error(409, message)
+    if (/^No (page|block|attachment) /.test(message)) return error(404, message)
+    if (/^(A page already exists|Invalid page path)/.test(message)) return error(400, message)
     console.error(JSON.stringify({ event: "api_error", error: message }))
     return error(500, message)
   }

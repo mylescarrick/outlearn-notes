@@ -15,14 +15,20 @@ const message = z
   .optional()
   .describe("Optional note for the version history, such as why you made the change.")
 
+const expect = z
+  .string()
+  .optional()
+  .describe(
+    "The block's text as you last read it. If the block has changed since, the edit is refused rather than overwriting someone else's change.",
+  )
 const blockEdit = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("replace"), block: z.string(), text: z.string() }),
+  z.object({ op: z.literal("replace"), block: z.string(), text: z.string(), expect }),
   z.object({
     op: z.literal("insert"),
     after: z.string().nullable().describe("Block ID to insert after; null inserts at the top."),
     text: z.string(),
   }),
-  z.object({ op: z.literal("delete"), block: z.string() }),
+  z.object({ op: z.literal("delete"), block: z.string(), expect }),
   z.object({ op: z.literal("move"), block: z.string(), after: z.string().nullable() }),
 ])
 
@@ -365,7 +371,7 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
 
 // Drops undefined fields, which exactOptionalPropertyTypes keeps out of
 // optional properties.
-function strip<T extends Record<string, unknown>>(value: T) {
+export function strip<T extends Record<string, unknown>>(value: T) {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as {
     [K in keyof T]: Exclude<T[K], undefined>
   }

@@ -1,5 +1,6 @@
-//! Notes for macOS: a read-only view of your Spaces and pages, read through
-//! the Notes server's JSON API.
+//! Notes for macOS: your Spaces and pages, read and edited through the Notes
+//! server's JSON API. A click on a block edits its Markdown source in place;
+//! leaving the block saves it, Escape discards, and ⌘S saves a version.
 //!
 //! `cargo run -p notes-app` opens the window. Headless, with sample data:
 //! `cargo run -p notes-app -- --snap out.png --scene page`.
@@ -13,10 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use rune::{AppSpec, Chrome, TextEdit, Tx, Waker};
+use rune::{AppSpec, Chrome, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
-use api::{Api, Me, Page, PageSummary, Space};
+use api::{Api, Edit, Me, Page, PageSummary, Space};
 
 /// Something that loads, and what came of it.
 pub enum Load<T> {
@@ -46,6 +47,40 @@ enum Msg {
     Spaces(Result<(Me, Vec<Space>), api::Error>),
     Pages(String, Result<Vec<PageSummary>, api::Error>),
     Page(String, String, Result<Page, api::Error>),
+    /// An edit's result, the text it tried to save, and the version saved after it.
+    Edited {
+        space: String,
+        page: String,
+        result: Result<Page, api::Error>,
+        text: String,
+        saved: Option<Result<Option<String>, api::Error>>,
+    },
+    Saved(Result<Option<String>, api::Error>),
+    Created(String, Result<Page, api::Error>),
+}
+
+/// The block being edited, as Markdown source.
+pub struct Editing {
+    pub target: Target,
+    pub edit: TextEdit,
+}
+
+pub enum Target {
+    /// An existing block, and its text when editing started (the server
+    /// refuses the save if the block has changed since).
+    Block { id: String, original: String },
+    /// A new block after this one (`None`: at the top).
+    New { after: Option<String> },
+}
+
+impl Target {
+    /// The editor's key: the block's ID, or `new`.
+    pub fn key(&self) -> &str {
+        match self {
+            Target::Block { id, .. } => id,
+            Target::New { .. } => "new",
+        }
+    }
 }
 
 pub struct State {
@@ -58,6 +93,13 @@ pub struct State {
     /// The page shown: its Space and page ID.
     pub selected: Option<(String, String)>,
     pub page: Option<Load<Page>>,
+    pub editing: Option<Editing>,
+    /// Edits on their way to the server.
+    pub saving: usize,
+    /// The last save's outcome, shown above the page.
+    pub notice: Option<String>,
+    /// What the editor binds to while no block is being edited.
+    pub(crate) scratch: TextEdit,
     pub sidebar: PaneState,
     api: Option<Arc<Api>>,
     send: Sender<Msg>,
@@ -83,6 +125,10 @@ fn init() -> State {
         collapsed: HashSet::new(),
         selected: None,
         page: None,
+        editing: None,
+        saving: 0,
+        notice: None,
+        scratch: TextEdit::default(),
         sidebar: PaneState::new(260.0).range(180.0, 480.0),
         api: None,
         send,
@@ -169,11 +215,156 @@ impl State {
     }
 
     pub fn select(&mut self, space: String, page: String) {
+        self.finish_edit(false);
+        self.notice = None;
         self.selected = Some((space.clone(), page.clone()));
         self.page = Some(Load::Loading);
         self.call(move |api| {
             let result = api.page(&space, &page);
             Msg::Page(space, page, result)
+        });
+    }
+
+    fn load_pages(&self, space: String) {
+        self.call(move |api| {
+            let result = api.pages(&space);
+            Msg::Pages(space, result)
+        });
+    }
+
+    /// Whether the caller may edit in this Space (owner or editor).
+    pub fn can_edit_in(&self, space: &str) -> bool {
+        matches!(&self.spaces, Load::Ready(spaces)
+            if spaces.iter().any(|s| s.id == space && s.role != "viewer"))
+    }
+
+    /// Whether the page shown can be edited.
+    pub fn can_edit(&self) -> bool {
+        matches!(self.page, Some(Load::Ready(_)))
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|(space, _)| self.can_edit_in(space))
+    }
+
+    /// Starts editing a block's source, saving any block already open.
+    pub fn start_edit(&mut self, block: &str) {
+        self.finish_edit(false);
+        let Some(Load::Ready(page)) = &self.page else {
+            return;
+        };
+        let Some(b) = page.blocks.iter().find(|b| b.id == block) else {
+            return;
+        };
+        let target = Target::Block {
+            id: b.id.clone(),
+            original: b.text.clone(),
+        };
+        self.editing = Some(Editing {
+            target,
+            edit: focused(&b.text),
+        });
+    }
+
+    /// Starts a new block at the end of the page.
+    pub fn add_block(&mut self) {
+        self.finish_edit(false);
+        let Some(Load::Ready(page)) = &self.page else {
+            return;
+        };
+        let after = page.blocks.last().map(|b| b.id.clone());
+        self.editing = Some(Editing {
+            target: Target::New { after },
+            edit: focused(""),
+        });
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+    }
+
+    /// Finishes the editor with this key, if it's still the one open: a
+    /// blur can arrive after a click has already opened another block.
+    pub fn finish_if(&mut self, key: &str) {
+        if self.editing.as_ref().is_some_and(|e| e.target.key() == key) {
+            self.finish_edit(false);
+        }
+    }
+
+    /// Closes the editor and sends its change, if any; with `save`, then
+    /// commits a version (⌘S).
+    pub fn finish_edit(&mut self, save: bool) {
+        let Some((space, page)) = self.selected.clone() else {
+            return;
+        };
+        let editing = self.editing.take();
+        let edit = editing.and_then(|e| {
+            let text = e.edit.text.clone();
+            match e.target {
+                Target::Block { id, original } if text != original => Some(Edit::Replace {
+                    block: id,
+                    text,
+                    expect: original,
+                }),
+                Target::New { after } if !text.trim().is_empty() => {
+                    Some(Edit::Insert { after, text })
+                }
+                _ => None,
+            }
+        });
+        let Some(edit) = edit else {
+            if save {
+                self.call(move |api| Msg::Saved(api.save_version(&space)));
+            }
+            return;
+        };
+        // Show a changed block's new text at once; the server's answer replaces it.
+        if let (Edit::Replace { block, text, .. }, Some(Load::Ready(shown))) =
+            (&edit, &mut self.page)
+        {
+            if let Some(b) = shown.blocks.iter_mut().find(|b| &b.id == block) {
+                b.text = text.clone();
+            }
+            shown.blocks.retain(|b| !b.text.trim().is_empty());
+        }
+        self.saving += 1;
+        self.call(move |api| {
+            let text = match &edit {
+                Edit::Replace { text, .. } | Edit::Insert { text, .. } => text.clone(),
+            };
+            let result = api.edit(&space, &page, &[edit], None);
+            let saved = (save && result.is_ok()).then(|| api.save_version(&space));
+            Msg::Edited {
+                space,
+                page,
+                result,
+                text,
+                saved,
+            }
+        });
+    }
+
+    /// Creates an untitled page in the Space shown (or the first one the
+    /// caller can edit) and opens it.
+    pub fn new_page(&mut self) {
+        let space = match &self.selected {
+            Some((space, _)) if self.can_edit_in(space) => space.clone(),
+            _ => match &self.spaces {
+                Load::Ready(spaces) => match spaces.iter().find(|s| s.role != "viewer") {
+                    Some(s) => s.id.clone(),
+                    None => return,
+                },
+                _ => return,
+            },
+        };
+        self.finish_edit(false);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = format!("untitled-{secs}");
+        self.call(move |api| {
+            let result = api.create_page(&space, &path, "Untitled");
+            Msg::Created(space, result)
         });
     }
 
@@ -218,12 +409,8 @@ impl State {
             Msg::SignedIn(Err(error)) => self.phase = Phase::SignedOut { error: Some(error) },
             Msg::Spaces(Ok((me, spaces))) => {
                 for space in &spaces {
-                    let id = space.id.clone();
-                    self.pages.entry(id.clone()).or_insert(Load::Loading);
-                    self.call(move |api| {
-                        let result = api.pages(&id);
-                        Msg::Pages(id, result)
-                    });
+                    self.pages.entry(space.id.clone()).or_insert(Load::Loading);
+                    self.load_pages(space.id.clone());
                 }
                 self.me = Some(me);
                 self.spaces = Load::Ready(spaces);
@@ -253,6 +440,74 @@ impl State {
                     Err(error) => self.failed(error).map(Load::Failed),
                 };
             }
+            Msg::Edited {
+                space,
+                page,
+                result,
+                text,
+                saved,
+            } => {
+                self.saving = self.saving.saturating_sub(1);
+                let shown = self.selected.as_ref() == Some(&(space.clone(), page.clone()));
+                match result {
+                    Ok(updated) => {
+                        if shown {
+                            self.page = Some(Load::Ready(updated));
+                        }
+                        if let Some(saved) = saved {
+                            self.receive(Msg::Saved(saved));
+                        }
+                    }
+                    Err(api::Error::Conflict(_)) => {
+                        // Keep the person's text where they can copy it, and
+                        // show the page as it is now.
+                        self.notice = Some(format!(
+                            "Not saved: someone else changed this block since you opened it. \
+                             The page now shows their version. Your text:\n\n{text}"
+                        ));
+                        if shown {
+                            self.page = Some(Load::Loading);
+                            self.call(move |api| {
+                                let result = api.page(&space, &page);
+                                Msg::Page(space, page, result)
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice =
+                                Some(format!("Not saved: {message} Your text:\n\n{text}"));
+                        }
+                    }
+                }
+            }
+            Msg::Saved(Ok(Some(commit))) => {
+                self.notice = Some(format!(
+                    "Saved a version ({}).",
+                    &commit[..7.min(commit.len())]
+                ))
+            }
+            Msg::Saved(Ok(None)) => self.notice = Some("No new changes to save.".into()),
+            Msg::Saved(Err(error)) => {
+                if let Some(message) = self.failed(error) {
+                    self.notice = Some(format!("Couldn't save a version: {message}"));
+                }
+            }
+            Msg::Created(space, Ok(page)) => {
+                self.load_pages(space.clone());
+                self.notice = None;
+                let first = page.blocks.first().map(|b| b.id.clone());
+                self.selected = Some((space, page.id.clone()));
+                self.page = Some(Load::Ready(page));
+                if let Some(first) = first {
+                    self.start_edit(&first);
+                }
+            }
+            Msg::Created(_, Err(error)) => {
+                if let Some(message) = self.failed(error) {
+                    self.notice = Some(format!("Couldn't create a page: {message}"));
+                }
+            }
         }
     }
 }
@@ -264,6 +519,24 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     }
     s.spawn(|| Msg::Restored(Api::restore().map(Arc::new)));
+}
+
+/// A focused editor holding `text`, with the caret at its end.
+fn focused(text: &str) -> TextEdit {
+    let mut edit = TextEdit::new(text);
+    edit.anchor = edit.text.len();
+    edit.focus = edit.text.len();
+    edit.focused = true;
+    edit
+}
+
+/// ⌘S saves a version, after saving the block being edited.
+fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ev.is_command('s') && s.can_edit() {
+        s.finish_edit(true);
+        return true;
+    }
+    false
 }
 
 fn poll(s: &mut State, _: f64, _: &mut Tx) -> bool {
@@ -314,13 +587,7 @@ fn sample(s: &mut State) {
     struct Fixture {
         title: String,
         tags: Vec<String>,
-        blocks: Vec<api_block::Block>,
-    }
-    mod api_block {
-        #[derive(serde::Deserialize)]
-        pub struct Block {
-            pub text: String,
-        }
+        blocks: Vec<api::Block>,
     }
     let fixture: Fixture =
         serde_json::from_str(include_str!("../../spec/fixtures/canonical.json")).expect("fixture");
@@ -331,12 +598,7 @@ fn sample(s: &mut State) {
         tags: fixture.tags,
         updated_at: "2026-12-04T07:59:06.541Z".into(),
         updated_by: Some("Myles".into()),
-        markdown: fixture
-            .blocks
-            .iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
+        blocks: fixture.blocks,
     }));
 }
 
@@ -344,6 +606,7 @@ fn main() {
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         scenes: &[
             ("signed-out", |s| s.phase = Phase::SignedOut { error: None }),
             ("signing-in", |s| {
@@ -352,6 +615,16 @@ fn main() {
                 }
             }),
             ("page", sample),
+            ("editing", |s| {
+                sample(s);
+                s.start_edit("09c1");
+            }),
+            ("conflict", |s| {
+                sample(s);
+                s.notice = Some(
+                    "Not saved: someone else changed this block since you opened it. The page now shows their version. Your text:\n\nThe first paragraph, as I rewrote it.".into(),
+                );
+            }),
             ("loading", |s| {
                 sample(s);
                 s.page = Some(Load::Loading);
@@ -366,4 +639,60 @@ fn main() {
         drag_regions: true,
     };
     rune::App::new(spec).chrome(chrome).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn runtime(role: &str) -> Runtime<State> {
+        let mut state = init();
+        sample(&mut state);
+        if let Load::Ready(spaces) = &mut state.spaces {
+            spaces[0].role = role.into();
+        }
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (1040.0, 680.0), env);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn a_click_opens_a_blocks_source_and_another_click_moves_the_editor() {
+        let mut rt = runtime("owner");
+        tap(&mut rt, "block/b2e4");
+        let editing = rt.state.editing.as_ref().expect("an editor opens");
+        assert_eq!(editing.target.key(), "b2e4");
+        assert_eq!(
+            editing.edit.text, "- one\n- two\n\n  still two\n- three",
+            "it edits the Markdown source"
+        );
+        assert!(rt.find("editor").is_some());
+
+        tap(&mut rt, "block/7f3a");
+        assert_eq!(
+            rt.state.editing.as_ref().map(|e| e.target.key()),
+            Some("7f3a")
+        );
+    }
+
+    #[test]
+    fn a_viewer_cant_open_the_editor() {
+        let mut rt = runtime("viewer");
+        tap(&mut rt, "block/b2e4");
+        assert!(rt.state.editing.is_none());
+    }
 }

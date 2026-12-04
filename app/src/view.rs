@@ -1,11 +1,11 @@
 //! The window: a sign-in screen, then a sidebar of Spaces and their page
 //! trees beside the page shown, rendered as Markdown.
 
-use rune::{Cx, El, ScrollSpec, col, row, text};
+use rune::{Cx, El, Key, ScrollSpec, Tx, col, row, text};
 use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextInput, glyphs};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput, glyphs};
 
-use crate::{Load, Phase, State};
+use crate::{Editing, Load, Phase, State, Target};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
@@ -23,7 +23,7 @@ fn sign_in(s: &State, phase: &Phase, k: &Kit) -> El {
         .gap(14.0)
         .child(text("Notes").font(k.ty.body_medium).color(c.text_base))
         .child(
-            text("Sign in to read your Spaces and pages.")
+            text("Sign in to your Spaces and pages.")
                 .font(k.ty.ui)
                 .color(c.text_muted)
                 .wrap(),
@@ -98,6 +98,13 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
     let toolbar = Toolbar::new().title(title).trailing(
         row()
             .gap(4.0)
+            .child(
+                Button::new("New page")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.new_page())
+                    .build(k)
+                    .key("new-page"),
+            )
             .child(
                 Button::new("Reload")
                     .variant(ButtonVariant::GhostMuted)
@@ -220,31 +227,68 @@ fn main(s: &State, k: &Kit) -> El {
             if !page.tags.is_empty() {
                 meta.push_str(&format!(" · {}", page.tags.join(", ")));
             }
+            if s.saving > 0 {
+                meta.push_str(" · saving…");
+            }
+            let editable = s.can_edit();
+            let mut column = col().w_full().max_w(736.0).gap(4.0).child(
+                text(meta)
+                    .key("meta")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap()
+                    .px(8.0)
+                    .pb(8.0),
+            );
+            if let Some(notice) = &s.notice {
+                column = column.child(
+                    text(notice.clone())
+                        .key("notice")
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .wrap()
+                        .selectable(true)
+                        .w_full()
+                        .padding(10.0)
+                        .radius(8.0)
+                        .fill(c.layer_02),
+                );
+            }
+            for block in &page.blocks {
+                column = column.child(match &s.editing {
+                    Some(e) if e.target.key() == block.id => editor(e, k),
+                    _ => block_view(&block.id, &block.text, editable, k),
+                });
+            }
+            match &s.editing {
+                Some(
+                    e @ Editing {
+                        target: Target::New { .. },
+                        ..
+                    },
+                ) => column = column.child(editor(e, k)),
+                _ if editable => {
+                    column = column.child(
+                        text("Add a block")
+                            .key("add-block")
+                            .font(k.ty.ui)
+                            .color(c.text_faint)
+                            .w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .hover_fill(c.layer_01)
+                            .on_press(|s: &mut State| s.add_block()),
+                    )
+                }
+                _ => {}
+            }
             col()
                 .key("page")
                 .w_full()
-                .padding(28.0)
-                .gap(16.0)
+                .padding(20.0)
                 .items_center()
-                .child(
-                    col()
-                        .w_full()
-                        .max_w(720.0)
-                        .gap(16.0)
-                        .child(
-                            text(meta)
-                                .key("meta")
-                                .font(k.ty.small)
-                                .color(c.text_faint)
-                                .wrap(),
-                        )
-                        .child(
-                            Markdown::new(page.markdown.clone())
-                                .selectable(true)
-                                .build(k)
-                                .key("markdown"),
-                        ),
-                )
+                .child(column)
         }
     };
     col().key("main").w_full().h_full().min_h(0.0).child(
@@ -256,6 +300,59 @@ fn main(s: &State, k: &Kit) -> El {
             .scroll(ScrollSpec::default())
             .child(body),
     )
+}
+
+/// A rendered block; for an editor, clicking it opens its source.
+fn block_view(id: &str, source: &str, editable: bool, k: &Kit) -> El {
+    let el = col()
+        .key(format!("block/{id}"))
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .radius(6.0)
+        .child(
+            Markdown::new(source.to_owned())
+                .selectable(!editable)
+                .build(k),
+        );
+    if !editable {
+        return el;
+    }
+    let id = id.to_owned();
+    el.hover_fill(k.c.layer_01)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.start_edit(&id);
+            tx.focus("editor", false);
+        })
+}
+
+/// The open block's Markdown source. Leaving it saves; Escape discards.
+fn editor(e: &Editing, k: &Kit) -> El {
+    let key = e.target.key().to_owned();
+    TextArea::new(&e.edit)
+        .label("Block source")
+        .placeholder("Write Markdown. A blank line starts another block.")
+        .auto_grow(1, 40)
+        .width(None)
+        .on_edit(|s: &mut State| match &mut s.editing {
+            Some(e) => &mut e.edit,
+            None => &mut s.scratch,
+        })
+        .on_blur(move |s: &mut State, _| s.finish_if(&key))
+        .on_key(|s: &mut State, ev, _| {
+            if matches!(ev.key, Key::Escape) {
+                s.cancel_edit();
+                return true;
+            }
+            if ev.is_command('s') {
+                s.finish_edit(true);
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key("editor")
+        .w_full()
 }
 
 fn centered(message: &str, k: &Kit) -> El {

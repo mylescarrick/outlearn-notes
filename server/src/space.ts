@@ -21,11 +21,18 @@ import { type Author, SpaceRepo } from "./git"
 export type SpaceRef = { id: string; repo: string }
 export type Actor = { userId: string; name: string; email: string }
 
+// `expect`, when given, is the block's text the edit was based on: if the
+// block has changed since, the edit is refused (CONFLICT) instead of
+// overwriting someone else's change.
 export type BlockEdit =
-  | { op: "replace"; block: string; text: string }
+  | { op: "replace"; block: string; text: string; expect?: string | undefined }
   | { op: "insert"; after: string | null; text: string }
-  | { op: "delete"; block: string }
+  | { op: "delete"; block: string; expect?: string | undefined }
   | { op: "move"; block: string; after: string | null }
+
+// Starts the message of an edit refused because its block changed. It's the
+// message, not the class, that survives a Durable Object RPC.
+export const CONFLICT = "Conflict:"
 
 export type PageSummary = {
   id: string
@@ -789,7 +796,7 @@ function applyEdit(page: Page, edit: BlockEdit) {
     )
   switch (edit.op) {
     case "replace": {
-      const i = index(edit.block)
+      const i = expected(page, edit.block, edit.expect) ?? index(edit.block)
       const parts = splitBlocks(edit.text)
       if (parts.length === 0) {
         page.blocks.splice(i, 1)
@@ -806,7 +813,7 @@ function applyEdit(page: Page, edit: BlockEdit) {
       return
     }
     case "delete":
-      page.blocks.splice(index(edit.block), 1)
+      page.blocks.splice(expected(page, edit.block, edit.expect) ?? index(edit.block), 1)
       return
     case "move": {
       const [block] = page.blocks.splice(index(edit.block), 1)
@@ -815,4 +822,17 @@ function applyEdit(page: Page, edit: BlockEdit) {
       return
     }
   }
+}
+
+// With `expect`, the block's index, or a conflict when the block has changed
+// or gone since the edit's author loaded it. Without, undefined.
+function expected(page: Page, id: string, expect: string | undefined) {
+  if (expect === undefined) return undefined
+  const i = page.blocks.findIndex((b) => b.id === id)
+  if (i < 0 || page.blocks[i]!.text !== expect) {
+    throw new Invalid(
+      `${CONFLICT} block "${id}" ${i < 0 ? "was deleted" : "changed"} since you loaded the page.`,
+    )
+  }
+  return i
 }
