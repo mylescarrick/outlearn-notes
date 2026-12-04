@@ -1,0 +1,324 @@
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parsePage } from "../src/format"
+import { mcpClient, signIn, startWorker } from "./worker"
+
+// End to end, as a client sees it: OAuth sign-in, MCP tools over HTTP, and
+// the commits that land in each Space's (local) Artifacts repo. A short
+// pause makes the batching observable.
+
+setDefaultTimeout(30_000)
+const PAUSE = 1500
+const { mf, db, origin } = await startWorker({
+  policy: { pauseMs: PAUSE, maxAgeMs: 60_000, maxBytes: 2048 },
+})
+const myles = await mcpClient(origin, await signIn(origin))
+const sam = await mcpClient(origin, await signIn(origin, "sam@example.com"))
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+// A fresh clone of a Space's repo with a read token, as a person would make one.
+async function clone(spaceId: string) {
+  const { repo } = (await db
+    .prepare("SELECT repo FROM spaces WHERE id = ?")
+    .bind(spaceId)
+    .first<{ repo: string }>())!
+  const bindings = await mf.getBindings<{ ARTIFACTS: Artifacts }>()
+  const handle = await bindings.ARTIFACTS.get(repo)
+  const info = await handle.info()
+  const token = await handle.createToken("read", 600)
+  const dir = mkdtempSync(join(tmpdir(), "notes-clone-"))
+  // Async: the local git server runs in this process.
+  const git = async (...args: Array<string>) => {
+    const run = Bun.spawn(
+      ["git", "-c", `http.extraHeader=Authorization: Bearer ${token.plaintext}`, ...args],
+      {
+        cwd: dir,
+        stderr: "pipe",
+      },
+    )
+    const stdout = await new Response(run.stdout).text()
+    if ((await run.exited) !== 0)
+      throw new Error(`git ${args.join(" ")}: ${await new Response(run.stderr).text()}`)
+    return stdout
+  }
+  await git("clone", "-q", info.remote, ".")
+  const log = await git(
+    "log",
+    "--format=@@%H%x09%ae%x09%s%x09%(trailers:key=Notes-Trigger,valueonly,separator=)",
+    "--name-only",
+  )
+  return {
+    log: () =>
+      log
+        .split("@@")
+        .filter(Boolean)
+        .map((entry) => {
+          const [head, ...files] = entry.trim().split("\n").filter(Boolean)
+          const [oid, email, subject, trigger] = head!.split("\t")
+          return { oid, email, subject, trigger, files }
+        }),
+    file: (path: string) => Bun.file(join(dir, path)).text(),
+  }
+}
+
+test("first sign-in creates a personal Space; /mcp needs a token", async () => {
+  const spaces = (await myles.call("list_spaces")).json
+  expect(spaces).toEqual([expect.objectContaining({ kind: "personal", role: "owner", members: 1 })])
+  const anonymous = await fetch(`${origin}/mcp`, { method: "POST", body: "{}" })
+  expect(anonymous.status).toBe(401)
+  expect(anonymous.headers.get("www-authenticate")).toContain("resource_metadata")
+})
+
+test("pages: blocks keep their IDs through edits, moves, archive and search", async () => {
+  const created = (
+    await myles.call("create_page", {
+      space: "personal",
+      path: "projects",
+      title: "Projects",
+      markdown: "Intro paragraph.\n\n- one\n- two\n\n```\ncode\n```",
+      tags: ["work"],
+    })
+  ).json
+  expect(created.committed).toBeNull()
+  await myles.call("create_page", {
+    space: "personal",
+    path: "projects/notes-app",
+    title: "Notes app",
+    markdown: "Child page about rune.",
+  })
+
+  const read = (await myles.call("read_page", { space: "personal", page: "projects" })).json
+  expect(read.blocks.map((b: { text: string }) => b.text)).toEqual([
+    "Intro paragraph.",
+    "- one\n- two",
+    "```\ncode\n```",
+  ])
+  const [intro, list, code] = read.blocks.map((b: { id: string }) => b.id)
+
+  await myles.call("update_page", {
+    space: "personal",
+    page: created.page.id,
+    edits: [
+      { op: "replace", block: intro, text: "New intro." },
+      { op: "insert", after: list, text: "Inserted after the list." },
+      { op: "move", block: code, after: null },
+      { op: "delete", block: list },
+    ],
+  })
+  const after = (await myles.call("read_page", { space: "personal", page: "projects" })).json
+  expect(after.blocks.map((b: { text: string }) => b.text)).toEqual([
+    "```\ncode\n```",
+    "New intro.",
+    "Inserted after the list.",
+  ])
+  expect(after.blocks[0].id).toBe(code)
+  expect(after.blocks[1].id).toBe(intro)
+  expect([intro, list, code]).not.toContain(after.blocks[2].id)
+
+  const bad = await myles
+    .call("update_page", {
+      space: "personal",
+      page: "projects",
+      edits: [{ op: "delete", block: "zzzz" }],
+    })
+    .catch((e: Error) => e.message)
+  expect(bad).toContain('No block "zzzz"')
+
+  // Moving a page moves the pages under it.
+  await myles.call("move_page", { space: "personal", page: "projects", to: "work" })
+  const paths = (await myles.call("list_pages", { space: "personal" })).json.pages.map(
+    (p: { path: string }) => p.path,
+  )
+  expect(paths).toEqual(["work", "work/notes-app"])
+
+  expect((await myles.call("search", { query: "rune" })).json).toEqual([
+    expect.objectContaining({
+      path: "work/notes-app",
+      title: "Notes app",
+      snippet: expect.stringContaining("**rune**"),
+    }),
+  ])
+  await myles.call("archive_page", { space: "personal", page: "work/notes-app" })
+  expect((await myles.call("search", { query: "rune" })).json).toEqual([])
+  expect((await myles.call("list_pages", { space: "personal" })).json.pages).toHaveLength(1)
+  await myles.call("archive_page", { space: "personal", page: "work/notes-app", archived: false })
+  expect((await myles.call("list_pages", { space: "personal" })).json.pages).toHaveLength(2)
+})
+
+test("edits commit after a pause, as one commit per author, with the real files", async () => {
+  // Everything above is still pending: the pause hasn't passed between calls.
+  const personal = (await myles.call("list_spaces")).json[0].id
+  await sleep(PAUSE + 1500)
+  const history = (await myles.call("page_history", { space: "personal", page: "work" })).json
+  expect(history.pendingChanges).toEqual([])
+  expect(history.commits).toHaveLength(1)
+  expect(history.commits[0].message).toContain("Notes-Trigger: pause")
+
+  const repo = await clone(personal)
+  const log = repo.log()
+  expect(log).toHaveLength(1)
+  expect(log[0]!.email).toBe("myles@example.com")
+  // The moved and unarchived pages are where they are now, and nowhere else.
+  expect(log[0]!.files.sort()).toEqual(["pages/work.md", "pages/work/notes-app.md"])
+  const page = parsePage(await repo.file("pages/work.md"))
+  expect(page.title).toBe("Projects")
+  expect(page.tags).toEqual(["work"])
+  expect(page.blocks.map((b) => b.text)).toEqual([
+    "```\ncode\n```",
+    "New intro.",
+    "Inserted after the list.",
+  ])
+})
+
+test("a large edit commits at once; save_version commits with its message", async () => {
+  const big = Array.from(
+    { length: 30 },
+    (_, i) => `Paragraph ${i} ${"lorem ipsum ".repeat(8)}`,
+  ).join("\n\n")
+  const created = (
+    await myles.call("create_page", { space: "personal", path: "big", title: "Big", markdown: big })
+  ).json
+  expect(created.committed).toMatch(/^[0-9a-f]{40}$/)
+
+  await myles.call("update_page", { space: "personal", page: "big", title: "Big page" })
+  const saved = (
+    await myles.call("save_version", { space: "personal", message: "Rename the big page" })
+  ).json
+  expect(saved.commit).toMatch(/^[0-9a-f]{40}$/)
+  const commits = (await myles.call("page_history", { space: "personal", page: "big" })).json
+    .commits
+  expect(commits.map((c: { message: string }) => c.message.split("\n")[0])).toEqual([
+    "Rename the big page",
+    "Create big",
+  ])
+  expect(commits[0].message).toContain("Notes-Trigger: explicit")
+  expect(commits[1].message).toContain("Notes-Trigger: size")
+
+  // restore_page puts the old title back as a new edit.
+  await myles.call("restore_page", { space: "personal", page: "big", commit: commits[1].commit })
+  expect((await myles.call("read_page", { space: "personal", page: "big" })).json.title).toBe("Big")
+})
+
+test("team Spaces: roles are enforced, and authors never share a commit", async () => {
+  const team = (await myles.call("create_team_space", { name: "Notes team" })).json
+  expect(await sam.call("list_pages", { space: team.id }).catch((e: Error) => e.message)).toContain(
+    "No Space",
+  )
+
+  await myles.call("add_member", { space: team.id, email: "Sam@Example.com", role: "viewer" })
+  expect((await sam.call("list_spaces")).json.map((s: { name: string }) => s.name)).toContain(
+    "Notes team",
+  )
+  await myles.call("create_page", {
+    space: team.id,
+    path: "plan",
+    title: "Plan",
+    markdown: "Myles wrote this.",
+  })
+  expect((await sam.call("read_page", { space: team.id, page: "plan" })).json.markdown).toBe(
+    "Myles wrote this.",
+  )
+  expect(
+    await sam
+      .call("update_page", { space: team.id, page: "plan", markdown: "nope" })
+      .catch((e: Error) => e.message),
+  ).toContain("viewer")
+  expect(
+    await sam
+      .call("add_member", { space: team.id, email: "x@example.com" })
+      .catch((e: Error) => e.message),
+  ).toContain("needs owner")
+  expect(
+    await myles
+      .call("add_member", { space: "personal", email: "sam@example.com" })
+      .catch((e: Error) => e.message),
+  ).toContain("Personal Spaces")
+  expect(
+    await myles
+      .call("remove_member", { space: team.id, email: "myles@example.com" })
+      .catch((e: Error) => e.message),
+  ).toContain("at least one owner")
+
+  // Sam edits the page Myles has pending: Myles's change is committed first.
+  await myles.call("add_member", { space: team.id, email: "sam@example.com", role: "editor" })
+  await sam.call("update_page", {
+    space: team.id,
+    page: "plan",
+    markdown: "Myles wrote this.\n\nSam added this.",
+  })
+  await sam.call("save_version", { space: team.id })
+  const log = (await clone(team.id)).log()
+  expect(log.map((c) => [c.email, c.trigger])).toEqual([
+    ["sam@example.com", "explicit"],
+    ["myles@example.com", "handoff"],
+  ])
+  const members = (await sam.call("list_members", { space: team.id })).json
+  expect(members).toEqual([
+    expect.objectContaining({ email: "myles@example.com", role: "owner" }),
+    expect.objectContaining({ email: "sam@example.com", role: "editor" }),
+  ])
+  await myles.call("remove_member", { space: team.id, email: "sam@example.com" })
+  expect(
+    await sam.call("read_page", { space: team.id, page: "plan" }).catch((e: Error) => e.message),
+  ).toContain("No Space")
+})
+
+test("attachments: inline, upload URL and download URL", async () => {
+  const png =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  const att = (
+    await myles.call("attach_file", {
+      space: "personal",
+      filename: "dot.png",
+      content_type: "image/png",
+      base64: png,
+      page: "big",
+    })
+  ).json
+  expect(att.markdown).toBe(`![dot.png](att:${att.id})`)
+  const got = await myles.call("get_attachment", { space: "personal", id: att.id })
+  expect(got.content[1]).toEqual({ type: "image", data: png, mimeType: "image/png" })
+  const download = await fetch(got.json.downloadUrl)
+  expect(Buffer.from(await download.arrayBuffer()).toString("base64")).toBe(png)
+
+  const upload = (
+    await myles.call("create_upload", {
+      space: "personal",
+      filename: "notes.txt",
+      content_type: "text/plain",
+    })
+  ).json
+  const put = await fetch(upload.uploadUrl, { method: "PUT", body: "hello from an upload" })
+  expect(put.status).toBe(201)
+  expect((await fetch(upload.uploadUrl, { method: "PUT", body: "again" })).status).toBe(409)
+  const text = await myles.call("get_attachment", { space: "personal", id: upload.id })
+  expect(text.content[1]).toEqual({ type: "text", text: "hello from an upload" })
+  expect(
+    (await myles.call("list_attachments", { space: "personal", page: "big" })).json,
+  ).toHaveLength(1)
+
+  // Tampered or other people's links don't work; Sam can't read Myles's Space.
+  const url = new URL(got.json.downloadUrl)
+  const [body, sig] = url.searchParams.get("t")!.split(".")
+  url.searchParams.set(
+    "t",
+    `${body}.${sig!.slice(0, 10)}${sig![10] === "A" ? "B" : "A"}${sig!.slice(11)}`,
+  )
+  const forged = url.href
+  expect((await fetch(forged)).status).toBe(403)
+  expect(
+    await sam
+      .call("get_attachment", { space: (await myles.call("list_spaces")).json[0].id, id: att.id })
+      .catch((e: Error) => e.message),
+  ).toContain("No Space")
+})
+
+test("pages are MCP resources", async () => {
+  const { resources } = await myles.client.listResources()
+  const big = resources.find((r) => r.name.endsWith(": Big"))!
+  expect(big.uri).toMatch(/^notes:\/\/sp_[a-z0-9]+\/pg_[a-z0-9]+$/)
+  const { contents } = await myles.client.readResource({ uri: big.uri })
+  expect((contents[0] as { text: string }).text).toStartWith("# Big\n\nParagraph 0")
+})

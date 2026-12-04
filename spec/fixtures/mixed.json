@@ -1,0 +1,12 @@
+{
+  "id": "pg_zz99yy88",
+  "title": "Plans: 2027",
+  "tags": ["a, b", "plain"],
+  "extra": { "status": "draft" },
+  "blocks": [
+    { "id": null, "text": "Text before any marker." },
+    { "id": "1111", "text": "First marked block, blank lines trimmed." },
+    { "id": null, "text": "Duplicate ID, gets a new one." },
+    { "id": "3333", "text": "After an empty block, which is dropped." }
+  ]
+}

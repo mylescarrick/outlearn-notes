@@ -1,0 +1,110 @@
+# Notes server
+
+A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
+
+## How it fits together
+
+| Piece | Role |
+| --- | --- |
+| `src/server.ts` | The Worker entry. `@cloudflare/workers-oauth-provider` serves `/token`, `/register` and the `.well-known` metadata, checks the access token on `/mcp`, and passes the signed-in user to it. |
+| `src/auth.ts` | `/authorize`: Cloudflare Access signs the user in (Google or one-time PIN); this page checks Access's JWT, asks the user to approve the client, and completes the grant. |
+| `src/mcp.ts` | The MCP tools and the `notes://<space>/<page>` resources, on the Agents SDK's `createMcpHandler` (MCP SDK v2). Thin: each tool calls one operation. |
+| `src/ops.ts` | Every operation, with the role check in D1 before it touches a Space. A future HTTP JSON API for the app calls the same functions. |
+| `src/space.ts` | The `Space` Durable Object, one per Space: the single writer. Pages live in its SQLite (with FTS5 search), and it commits them to the Space's Artifacts repo in batches. |
+| `src/git.ts`, `src/memory-fs.ts` | isomorphic-git on an in-memory filesystem, because the Artifacts binding can't write files. The clone stays warm in the Durable Object. |
+| `src/format.ts` | The page format ([spec/page-format.md](../spec/page-format.md)). |
+| D1 (`migrations/`) | Users, Spaces and memberships (`owner`, `editor`, `viewer`). |
+| R2 | Attachments, at `spaces/<spaceId>/att/<attId>/<filename>`. |
+| Artifacts | One repo per Space: `u-<id>` for a personal Space, `t-<id>` for a Team Space. Pages are `pages/<path>.md`; archived pages move to `archive/<path>.md`. |
+
+### Commit batching
+
+Edits apply to the Space at once, so every reader sees them. Each author's edits stay pending
+until one of these commits them (thresholds are in `COMMIT_POLICY` in `cloudflare.config.ts`):
+
+- **pause**: no edits from that author for 2 minutes;
+- **size**: the author's pending changes reach 2 KB of changed block text or 20 changed blocks;
+- **age**: the oldest pending change is 10 minutes old;
+- **explicit**: the `save_version` tool, whose message becomes the commit subject;
+- **handoff**: another author edits a file this author has pending. This author's changes are
+  committed first, so a commit never mixes authors.
+
+Every commit carries `Notes-Trigger` and `Notes-Size` trailers and is logged
+(`{"event":"commit",…}`), and the Space keeps a table of recent commits, to tune the thresholds.
+
+### MCP tools
+
+Spaces: `list_spaces`, `create_team_space`, `list_members`, `add_member`, `remove_member`.
+Pages: `list_pages`, `read_page`, `create_page`, `update_page` (whole Markdown, or block edits by
+ID: replace, insert, delete, move), `move_page` (with the pages under it), `archive_page`.
+Search and history: `search` (one Space or all), `page_history`, `restore_page`, `save_version`.
+Attachments: `attach_file` (base64, up to 5 MB), `create_upload` (a signed PUT URL, up to
+100 MB), `list_attachments`, `get_attachment` (returns small images and text inline, plus a
+signed download URL). Pass `"personal"` as the Space for your own.
+
+## Developing
+
+In an orb, `.agents/setup` installs dependencies, generates the binding types and writes
+`.dev.vars`, and `.amp/services.yaml` runs the dev server (`amp orb services ensure`). Elsewhere:
+
+```sh
+bun install
+bun run types
+cp .dev.vars.example .dev.vars   # then fill in URL_SIGNING_KEY (any 32 random bytes, base64)
+bun run dev                      # cf dev on http://localhost:5173, then applies migrations/ to local D1
+```
+
+`bun run dev` is `cf dev` with local D1, R2, KV, Durable Objects and Artifacts, plus one step:
+once it answers, `scripts/migrate-local.ts` applies new migrations to the local D1, because
+`cf d1 migrations apply --local` only accepts a real database UUID.
+
+Locally there's no Access: `DEV_LOGIN_EMAIL` in `.dev.vars` signs you in on `/authorize`. To try it
+from Amp or Claude Code in the same machine, add `http://localhost:5173/mcp` as an HTTP MCP server.
+
+- `bun check` typechecks (run `bun run types` after changing `cloudflare.config.ts`).
+- `bun test` runs the format fixtures and the end-to-end tests, which build the Worker and run it
+  in Miniflare with local Artifacts (a real git server, so it needs `git`): OAuth sign-in, every
+  tool over MCP, commit batching, two authors, and a `git clone` of the result.
+
+## Deploying
+
+The live deployment is `https://notes.mylescarrick.workers.dev`. Its values are Amp project
+environment variables on `mylescarrick/notes`, so every orb has them; never commit them:
+
+| Variable | Value |
+| --- | --- |
+| `NOTES_PUBLIC_URL` | The Worker's origin |
+| `NOTES_ACCESS_TEAM_DOMAIN` | `https://<team>.cloudflareaccess.com` |
+| `NOTES_ACCESS_AUD` | The Access application's audience (AUD) tag |
+| `NOTES_ACCESS_EMAILS` | Who may sign in, comma-separated |
+
+`cloudflare.config.ts` uses them only when `NOTES_DEPLOY=1`, which `bun run deploy` sets, so
+`cf dev` and the tests always get the local placeholders.
+
+To deploy a change:
+
+1. `bun run cf-login`, and approve the link and code it prints (in an orb it exits 75; rerun it
+   after approving).
+2. Apply new migrations, if any: `env -u CLOUDFLARE_API_TOKEN bunx cf d1 list`, then
+   `env -u CLOUDFLARE_API_TOKEN bunx cf d1 migrations apply <database-id>`.
+3. `bun run deploy`. It refuses to deploy unless all four variables are set.
+4. `bun run cf-login -- --logout`.
+
+`URL_SIGNING_KEY` is a Worker secret that only signs 15-minute attachment links. Nobody keeps a
+copy; if it's ever needed again (a new deployment, or a rotation), generate 32 random bytes,
+base64, and pass it once with `bun run deploy -- --secrets-file <file>` or
+`env -u CLOUDFLARE_API_TOKEN bunx cf workers secrets update URL_SIGNING_KEY --worker notes`,
+then delete the file. Rotating it only breaks links issued in the last 15 minutes.
+
+### A new deployment from scratch
+
+1. `bun run cf-login -- --scopes access` (deploying plus Cloudflare Access).
+2. `bun run deploy -- --secrets-file <file with URL_SIGNING_KEY>`, which creates D1, R2, KV and
+   the Artifacts namespace `notes` (unrestricted location), then apply the migrations as above.
+3. In Zero Trust, add a self-hosted Access application for `<host>/authorize` only (every other
+   path must stay public: `/mcp` checks its own tokens), with the account's login methods (one-time
+   PIN, Cloudflare and Passkeys today; Google needs a Google OAuth client first) and a policy that
+   allows the people in `NOTES_ACCESS_EMAILS`. Set the variables above, then deploy again.
+4. Connect clients to `<NOTES_PUBLIC_URL>/mcp`: a custom connector in Claude.ai, `claude mcp add
+   --transport http notes <url>` in Claude Code, or a remote MCP server in Amp settings. Each
+   registers itself (dynamic client registration) and opens `/authorize` to sign in.

@@ -1,0 +1,171 @@
+import { afterAll } from "bun:test"
+import { Glob } from "bun"
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client"
+import { Miniflare } from "miniflare"
+import { statSync } from "node:fs"
+import { join } from "node:path"
+import type { CommitPolicy } from "../src/env"
+
+// The built Worker in workerd, with local D1, R2, KV, Durable Objects and
+// Artifacts (which runs a real git server), driven over HTTP like a client.
+
+const pkg = join(import.meta.dir, "..")
+const out = join(pkg, ".cloudflare/output/v1/workers/default")
+
+const mtime = (path: string) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0
+const newestSource = Math.max(
+  ...[...new Glob("src/**/*").scanSync({ cwd: pkg, absolute: true })].map(mtime),
+  ...["cloudflare.config.ts", "vite.config.ts", "package.json"].map((f) => mtime(join(pkg, f))),
+)
+if (mtime(`${out}/bundle/index.js`) < newestSource) {
+  const build = Bun.spawnSync(["bunx", "cf", "build"], {
+    cwd: pkg,
+    env: { ...process.env, CF_QUIET: "1" },
+  })
+  if (build.exitCode !== 0) throw new Error(`cf build failed\n${build.stderr.toString()}`)
+}
+
+type Binding = { type: string; value?: unknown }
+const built = (await Bun.file(`${out}/worker.config.json`).json()) as {
+  env: Record<string, Binding>
+  manifest: { mainModule: string }
+} & Record<string, unknown>
+const modules: Record<string, { type: "esm"; contents: string }> = {}
+for (const file of new Glob("**/*.js").scanSync(`${out}/bundle`)) {
+  modules[file] = { type: "esm", contents: await Bun.file(`${out}/bundle/${file}`).text() }
+}
+
+export async function startWorker(options: { policy?: Partial<CommitPolicy> } = {}) {
+  const port = 20000 + Math.floor(Math.random() * 20000)
+  const origin = `http://127.0.0.1:${port}`
+  const env: Record<string, Binding> = {
+    ...built.env,
+    PUBLIC_URL: { type: "text", value: origin },
+    URL_SIGNING_KEY: {
+      type: "text",
+      value: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),
+    },
+    DEV_LOGIN_EMAIL: { type: "text", value: "myles@example.com,sam@example.com" },
+    COMMIT_POLICY: {
+      type: "json",
+      value: { ...(built.env.COMMIT_POLICY!.value as CommitPolicy), ...options.policy },
+    },
+  }
+  const mf = new Miniflare({
+    host: "127.0.0.1",
+    port,
+    workers: [
+      {
+        config: { ...built, env, manifest: { mainModule: built.manifest.mainModule, modules } },
+      } as never,
+    ],
+  })
+  afterAll(() => mf.dispose())
+  const db = await mf.getD1Database("DB")
+  for (const file of [...new Glob("migrations/*.sql").scanSync({ cwd: pkg })].sort()) {
+    const sql = (await Bun.file(join(pkg, file)).text()).replace(/--.*$/gm, "")
+    await db.batch(
+      sql
+        .split(";")
+        .filter((s) => s.trim())
+        .map((s) => db.prepare(s)),
+    )
+  }
+  await mf.ready
+  const fetch = (input: string | URL | Request, init?: RequestInit) => globalThis.fetch(input, init)
+  return { mf, db, fetch, origin }
+}
+
+const b64url = (bytes: Uint8Array) =>
+  btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "")
+
+// The whole OAuth flow a client runs: register, authorize (as the dev login),
+// approve, and exchange the code. Returns the access token.
+export async function signIn(origin: string, email?: string) {
+  const redirect = "http://127.0.0.1:9999/callback"
+  const reg = await fetch(`${origin}/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Test client",
+      redirect_uris: [redirect],
+      token_endpoint_auth_method: "none",
+    }),
+  })
+  if (!reg.ok) throw new Error(`register: ${reg.status} ${await reg.text()}`)
+  const { client_id } = (await reg.json()) as { client_id: string }
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)))
+  const challenge = b64url(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))),
+  )
+  const query = new URLSearchParams({
+    response_type: "code",
+    client_id,
+    redirect_uri: redirect,
+    state: "s1",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    resource: `${origin}/mcp`,
+    ...(email ? { login_hint: email } : {}),
+  })
+  const authorize = `${origin}/authorize?${query}`
+  const consent = await fetch(authorize)
+  if (consent.status !== 200)
+    throw new Error(`authorize: ${consent.status} ${await consent.text()}`)
+  // Browsers apply form-action to the redirect after Allow, so the client's
+  // origin must be in it.
+  const csp = consent.headers.get("content-security-policy") ?? ""
+  if (!csp.includes(`form-action 'self' ${new URL(redirect).origin};`)) {
+    throw new Error(`consent page form-action blocks the redirect: ${csp}`)
+  }
+  const approved = await fetch(authorize, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin },
+    body: "decision=allow",
+    redirect: "manual",
+  })
+  const location = approved.headers.get("location")
+  if (approved.status !== 302 || !location)
+    throw new Error(`approve: ${approved.status} ${await approved.text()}`)
+  const code = new URL(location).searchParams.get("code")!
+  const token = await fetch(`${origin}/token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirect,
+      client_id,
+      code_verifier: verifier,
+      resource: `${origin}/mcp`,
+    }).toString(),
+  })
+  if (!token.ok) throw new Error(`token: ${token.status} ${await token.text()}`)
+  return ((await token.json()) as { access_token: string }).access_token
+}
+
+// An MCP client signed in with the token.
+export async function mcpClient(origin: string, token: string) {
+  const client = new Client({ name: "test", version: "0" })
+  const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
+    fetch: (input, init) => {
+      const headers = new Headers(init?.headers as Record<string, string> | undefined)
+      headers.set("authorization", `Bearer ${token}`)
+      return globalThis.fetch(input, { ...init, headers })
+    },
+  })
+  await client.connect(transport)
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const result = (await client.callTool({ name, arguments: args })) as {
+      content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>
+      isError?: boolean
+    }
+    const text = result.content.find((c) => c.type === "text")?.text ?? ""
+    if (result.isError) throw new Error(text)
+    return { json: JSON.parse(text) as any, content: result.content }
+  }
+  return { client, call }
+}

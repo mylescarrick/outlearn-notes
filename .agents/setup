@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Prepares a fresh orb: dependencies, generated binding types, and local dev
+# vars. Never signs in to anything; `bun run cf-login` does that per task.
+set -euo pipefail
+cd "$(dirname "$0")/../server"
+
+command -v git >/dev/null || { echo "git is required (local Artifacts runs a git server)" >&2; exit 1; }
+bun --revision
+
+echo "Installing dependencies"
+time bun install --frozen-lockfile
+
+echo "Generating binding types"
+time bun run types >/dev/null
+
+# Local-only values for cf dev. The signing key is random per orb; it only
+# signs 15-minute attachment links.
+if [[ ! -f .dev.vars ]]; then
+  echo "Writing .dev.vars"
+  umask 077
+  printf 'URL_SIGNING_KEY=%s\nDEV_LOGIN_EMAIL=dev@example.com\n' "$(head -c 32 /dev/urandom | base64)" > .dev.vars
+fi

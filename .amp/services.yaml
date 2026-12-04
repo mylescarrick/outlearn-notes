@@ -1,0 +1,8 @@
+services:
+  # cf dev with local D1, R2, KV, Durable Objects and Artifacts, on a fixed
+  # port: PUBLIC_URL in cloudflare.config.ts and the dev login both expect
+  # localhost:5173. Add http://localhost:5173/mcp as an MCP server to try it.
+  notes-dev:
+    command: bun run dev
+    cwd: server
+    port: 5173

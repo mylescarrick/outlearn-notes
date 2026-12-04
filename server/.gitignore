@@ -1,0 +1,8 @@
+node_modules
+.cloudflare
+.dev.vars
+.wrangler
+dist
+*.local
+.secrets.deploy
+.env*

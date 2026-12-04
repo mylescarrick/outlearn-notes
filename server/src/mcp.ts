@@ -1,0 +1,379 @@
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server"
+import { z } from "zod"
+import { INLINE_LIMIT, type Operations } from "./ops"
+
+// The MCP server for one request: tools and resources over the caller's
+// operations (src/ops.ts). It holds no logic of its own.
+
+const space = z
+  .string()
+  .describe('Space ID from list_spaces, such as "sp_k2j4h5g6f7", or "personal" for your own Space.')
+const page = z.string().describe('Page ID ("pg_…") or path ("projects/notes-app").')
+const message = z
+  .string()
+  .max(500)
+  .optional()
+  .describe("Optional note for the version history, such as why you made the change.")
+
+const blockEdit = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("replace"), block: z.string(), text: z.string() }),
+  z.object({
+    op: z.literal("insert"),
+    after: z.string().nullable().describe("Block ID to insert after; null inserts at the top."),
+    text: z.string(),
+  }),
+  z.object({ op: z.literal("delete"), block: z.string() }),
+  z.object({ op: z.literal("move"), block: z.string(), after: z.string().nullable() }),
+])
+
+const json = (value: unknown) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
+})
+
+// Runs a tool and turns a thrown error into a tool error the model can read.
+const run = async (fn: () => Promise<unknown>) => {
+  try {
+    return json(await fn())
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    console.error(JSON.stringify({ event: "tool_error", error: text }))
+    return { content: [{ type: "text" as const, text }], isError: true }
+  }
+}
+
+const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: false }
+const writes = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+
+export function notesServer(ops: Operations) {
+  const server = new McpServer(
+    { name: "notes", version: "0.1.0" },
+    {
+      instructions: `Notes in Spaces: a personal Space for each user, and shared Team Spaces.
+Pages are Markdown. read_page returns each top-level block with an ID; update_page can change
+single blocks by ID, which is safer than rewriting a long page. Edits are saved at once and
+committed to the Space's git history in batches; call save_version to commit now with a message.
+Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
+    },
+  )
+
+  // ── Spaces ──
+
+  server.registerTool(
+    "list_spaces",
+    { description: "List the Spaces you can use, with your role in each.", annotations: readOnly },
+    () => run(() => ops.listSpaces()),
+  )
+
+  server.registerTool(
+    "create_team_space",
+    {
+      description: "Create a Team Space. You become its owner and can add members.",
+      inputSchema: z.object({ name: z.string().min(1).max(100) }),
+      annotations: writes,
+    },
+    ({ name }) => run(() => ops.createTeamSpace(name)),
+  )
+
+  server.registerTool(
+    "list_members",
+    {
+      description: "List a Space's members and roles.",
+      inputSchema: z.object({ space }),
+      annotations: readOnly,
+    },
+    ({ space }) => run(() => ops.listMembers(space)),
+  )
+
+  server.registerTool(
+    "add_member",
+    {
+      description:
+        "Add someone to a Team Space by email, or change their role. Owners only. They see the Space when they next sign in.",
+      inputSchema: z.object({
+        space,
+        email: z.string(),
+        role: z.enum(["owner", "editor", "viewer"]).default("editor"),
+      }),
+      annotations: writes,
+    },
+    ({ space, email, role }) => run(() => ops.addMember(space, email, role)),
+  )
+
+  server.registerTool(
+    "remove_member",
+    {
+      description: "Remove someone from a Team Space. Owners only.",
+      inputSchema: z.object({ space, email: z.string() }),
+      annotations: { ...writes, destructiveHint: true },
+    },
+    ({ space, email }) => run(() => ops.removeMember(space, email)),
+  )
+
+  // ── Pages ──
+
+  server.registerTool(
+    "list_pages",
+    {
+      description:
+        'List a Space\'s pages, sorted by path. Paths form the tree: "projects/notes-app" is under "projects".',
+      inputSchema: z.object({ space, include_archived: z.boolean().default(false) }),
+      annotations: readOnly,
+    },
+    ({ space, include_archived }) => run(() => ops.listPages(space, include_archived)),
+  )
+
+  server.registerTool(
+    "read_page",
+    {
+      description: "Read a page: its title, tags, Markdown, and its blocks with their IDs.",
+      inputSchema: z.object({ space, page }),
+      annotations: readOnly,
+    },
+    ({ space, page }) =>
+      run(async () => {
+        const { source: _source, ...rest } = await ops.readPage(space, page)
+        return rest
+      }),
+  )
+
+  server.registerTool(
+    "create_page",
+    {
+      description:
+        "Create a page. The path is lowercase slugs joined by '/', such as 'projects/notes-app'. Write the body as Markdown without a title heading; the title is separate.",
+      inputSchema: z.object({
+        space,
+        path: z.string(),
+        title: z.string().min(1).max(200),
+        markdown: z.string().default(""),
+        tags: z.array(z.string()).optional(),
+        message,
+      }),
+      annotations: writes,
+    },
+    ({ space, ...input }) => run(() => ops.createPage(space, strip(input))),
+  )
+
+  server.registerTool(
+    "update_page",
+    {
+      description:
+        "Change a page. Either replace the whole body with `markdown`, or change blocks by ID with `edits` (replace, insert, delete, move), using IDs from read_page. Title and tags can change with either.",
+      inputSchema: z.object({
+        space,
+        page,
+        title: z.string().min(1).max(200).optional(),
+        tags: z.array(z.string()).optional(),
+        markdown: z.string().optional(),
+        edits: z.array(blockEdit).optional(),
+        message,
+      }),
+      annotations: writes,
+    },
+    ({ space, page, ...input }) => run(() => ops.updatePage(space, page, strip(input))),
+  )
+
+  server.registerTool(
+    "move_page",
+    {
+      description: "Move or rename a page, with the pages under it, to a new path.",
+      inputSchema: z.object({ space, page, to: z.string(), message }),
+      annotations: writes,
+    },
+    ({ space, page, to, message }) => run(() => ops.movePage(space, page, to, message)),
+  )
+
+  server.registerTool(
+    "archive_page",
+    {
+      description:
+        "Archive a page (hide it from list_pages and search), or unarchive it with archived: false. History is kept.",
+      inputSchema: z.object({ space, page, archived: z.boolean().default(true), message }),
+      annotations: writes,
+    },
+    ({ space, page, archived, message }) =>
+      run(() => ops.archivePage(space, page, archived, message)),
+  )
+
+  server.registerTool(
+    "search",
+    {
+      description:
+        "Full-text search of page titles and text, in one Space or every Space you can use.",
+      inputSchema: z.object({
+        query: z.string().min(1),
+        space: space.optional(),
+        limit: z.number().int().min(1).max(50).default(20),
+      }),
+      annotations: readOnly,
+    },
+    ({ query, space, limit }) => run(() => ops.search(query, space, limit)),
+  )
+
+  // ── History ──
+
+  server.registerTool(
+    "page_history",
+    {
+      description:
+        "A page's commits in its Space's git history, newest first, plus who has edits not committed yet.",
+      inputSchema: z.object({ space, page, limit: z.number().int().min(1).max(100).default(20) }),
+      annotations: readOnly,
+    },
+    ({ space, page, limit }) => run(() => ops.pageHistory(space, page, limit)),
+  )
+
+  server.registerTool(
+    "restore_page",
+    {
+      description:
+        "Set a page's title, tags and text back to how they were at a commit from page_history.",
+      inputSchema: z.object({
+        space,
+        page,
+        commit: z.string().describe("Full commit hash."),
+        message,
+      }),
+      annotations: writes,
+    },
+    ({ space, page, commit, message }) => run(() => ops.restorePage(space, page, commit, message)),
+  )
+
+  server.registerTool(
+    "save_version",
+    {
+      description: "Commit your edits in a Space to its history now, with an optional message.",
+      inputSchema: z.object({ space, message }),
+      annotations: writes,
+    },
+    ({ space, message }) => run(() => ops.saveVersion(space, message)),
+  )
+
+  // ── Attachments ──
+
+  server.registerTool(
+    "attach_file",
+    {
+      description: `Store a file (base64, up to ${INLINE_LIMIT / 1024 / 1024} MB) in a Space, optionally linked to a page. Returns Markdown to put in a page.`,
+      inputSchema: z.object({
+        space,
+        filename: z.string().min(1),
+        content_type: z.string().default("application/octet-stream"),
+        base64: z.string(),
+        page: page.optional(),
+      }),
+      annotations: writes,
+    },
+    ({ space, filename, content_type, base64, page }) =>
+      run(() =>
+        ops.attachFile(space, strip({ filename, contentType: content_type, base64, page })),
+      ),
+  )
+
+  server.registerTool(
+    "create_upload",
+    {
+      description:
+        "Get a URL to PUT a large file to (up to 100 MB, valid 15 minutes), for files you can't send inline.",
+      inputSchema: z.object({
+        space,
+        filename: z.string().min(1),
+        content_type: z.string().default("application/octet-stream"),
+        page: page.optional(),
+      }),
+      annotations: writes,
+    },
+    ({ space, filename, content_type, page }) =>
+      run(() => ops.createUpload(space, strip({ filename, contentType: content_type, page }))),
+  )
+
+  server.registerTool(
+    "list_attachments",
+    {
+      description: "List a Space's attachments, or one page's.",
+      inputSchema: z.object({ space, page: page.optional() }),
+      annotations: readOnly,
+    },
+    ({ space, page }) => run(() => ops.listAttachments(space, page)),
+  )
+
+  server.registerTool(
+    "get_attachment",
+    {
+      description:
+        "An attachment's details and a download URL valid for 15 minutes. Images under 1 MB come back as images, text files under 256 KB as text.",
+      inputSchema: z.object({ space, id: z.string() }),
+      annotations: readOnly,
+    },
+    async ({ space, id }) => {
+      try {
+        const { bytes, ...att } = await ops.getAttachment(space, id, 1024 * 1024)
+        const content: Array<
+          { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+        > = [{ type: "text", text: JSON.stringify(att, null, 2) }]
+        if (bytes && att.contentType.startsWith("image/")) {
+          content.push({ type: "image", data: base64(bytes), mimeType: att.contentType })
+        } else if (
+          bytes &&
+          bytes.byteLength <= 256 * 1024 &&
+          /^text\/|json|xml|markdown/.test(att.contentType)
+        ) {
+          content.push({ type: "text", text: new TextDecoder().decode(bytes) })
+        }
+        return { content }
+      } catch (error) {
+        return {
+          content: [{ type: "text" as const, text: String((error as Error).message ?? error) }],
+          isError: true,
+        }
+      }
+    },
+  )
+
+  // ── Resources: pages as notes://<space>/<page id> ──
+
+  server.registerResource(
+    "page",
+    new ResourceTemplate("notes://{space}/{page}", {
+      list: async () => {
+        const resources = []
+        for (const s of (await ops.listSpaces()) as Array<{ id: string; name: string }>) {
+          for (const p of (await ops.listPages(s.id)).pages) {
+            resources.push({
+              uri: `notes://${s.id}/${p.id}`,
+              name: `${s.name}: ${p.title}`,
+              mimeType: "text/markdown",
+            })
+          }
+        }
+        return { resources }
+      },
+    }),
+    { description: "A page as Markdown, with its title as a heading.", mimeType: "text/markdown" },
+    async (uri, { space, page }) => {
+      const p = await ops.readPage(String(space), String(page))
+      return {
+        contents: [
+          { uri: uri.href, mimeType: "text/markdown", text: `# ${p.title}\n\n${p.markdown}\n` },
+        ],
+      }
+    },
+  )
+
+  return server
+}
+
+// Drops undefined fields, which exactOptionalPropertyTypes keeps out of
+// optional properties.
+function strip<T extends Record<string, unknown>>(value: T) {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as {
+    [K in keyof T]: Exclude<T[K], undefined>
+  }
+}
+
+const base64 = (bytes: Uint8Array) => {
+  let s = ""
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(s)
+}
