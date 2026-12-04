@@ -2,6 +2,7 @@ import { DurableObject, env } from "cloudflare:workers"
 import type { CommitPolicy } from "./env"
 import {
   assignIds,
+  newBlockId,
   type Block,
   newPageId,
   type Page,
@@ -12,6 +13,18 @@ import {
   writePage,
 } from "./format"
 import { type Author, SpaceRepo } from "./git"
+import {
+  blocksFromMarkdown,
+  losses,
+  normalizeBlock,
+  readRich,
+  type RichBlock,
+  type RichPage,
+  richMarkdown,
+  toRich,
+  toSimple,
+  writeRich,
+} from "./rich"
 
 // One Space: the single writer for its pages. Edits apply to the pages
 // table at once, so readers see them immediately, and are committed to the
@@ -24,11 +37,29 @@ export type Actor = { userId: string; name: string; email: string }
 // `expect`, when given, is the block's text the edit was based on: if the
 // block has changed since, the edit is refused (CONFLICT) instead of
 // overwriting someone else's change.
+// On rich pages, `rev` does the same by the block's revision, `text` is
+// Markdown that converts to blocks, and `value`/`values` give blocks as JSON.
+type Json = Record<string, unknown>
 export type BlockEdit =
-  | { op: "replace"; block: string; text: string; expect?: string | undefined }
-  | { op: "insert"; after: string | null; text: string }
-  | { op: "delete"; block: string; expect?: string | undefined }
+  | {
+      op: "replace"
+      block: string
+      text?: string | undefined
+      value?: Json | undefined
+      expect?: string | undefined
+      rev?: number | undefined
+    }
+  | {
+      op: "insert"
+      after: string | null
+      text?: string | undefined
+      values?: Array<Json> | undefined
+    }
+  | { op: "delete"; block: string; expect?: string | undefined; rev?: number | undefined }
   | { op: "move"; block: string; after: string | null }
+
+type AnyPage = Page | RichPage
+const isRich = (page: AnyPage): page is RichPage => (page as RichPage).format === "rich"
 
 // Starts the message of an edit refused because its block changed. It's the
 // message, not the class, that survives a Durable Object RPC.
@@ -57,7 +88,17 @@ type PageRow = {
   updated_by: string
 }
 
-const fileFor = (path: string, archived: boolean) => `${archived ? "archive" : "pages"}/${path}.md`
+const fileFor = (path: string, archived: boolean, rich = false) =>
+  `${archived ? "archive" : "pages"}/${path}.${rich ? "json" : "md"}`
+
+// The files a page's row stands for: a rich page's .json and its derived .md.
+const filesOf = (file: string) =>
+  file.endsWith(".json") ? [file, file.replace(/\.json$/, ".md")] : [file]
+
+const load = (row: { file: string; source: string }): AnyPage =>
+  row.file.endsWith(".json") ? readRich(row.source) : parsePage(row.source)
+
+const markdownOf = (page: AnyPage) => (isRich(page) ? richMarkdown(page) : pageMarkdown(page))
 
 const checkPath = (path: string) => {
   const parts = path.split("/")
@@ -76,9 +117,11 @@ const utf8 = (s: string) => new TextEncoder().encode(s).byteLength
 
 // How much an edit changed, by block: blocks added, changed or removed, and
 // the bytes of their text.
-const measure = (before: Page | null, after: Page | null) => {
-  const old = new Map((before?.blocks ?? []).map((b) => [b.id, b.text]))
-  const now = new Map((after?.blocks ?? []).map((b) => [b.id, b.text]))
+const blockText = (b: { id: string } & Json) =>
+  typeof b.text === "string" && Object.keys(b).length === 2 ? b.text : JSON.stringify(b)
+const measure = (before: AnyPage | null, after: AnyPage | null) => {
+  const old = new Map((before?.blocks ?? []).map((b) => [b.id, blockText(b as never)]))
+  const now = new Map((after?.blocks ?? []).map((b) => [b.id, blockText(b as never)]))
   let blocks = 0
   let bytes = 0
   for (const [id, text] of now) {
@@ -189,14 +232,16 @@ export class Space extends DurableObject<Env> {
     for (const [file, source] of files) {
       const archived = file.startsWith("archive/")
       if (!archived && !file.startsWith("pages/")) continue
-      if (!file.endsWith(".md")) continue
-      let page: Page
+      // A rich page's .md is derived from its .json.
+      if (file.endsWith(".md") && files.has(file.replace(/\.md$/, ".json"))) continue
+      if (!file.endsWith(".md") && !file.endsWith(".json")) continue
+      let page: AnyPage
       try {
-        page = parsePage(source)
+        page = load({ file, source })
       } catch {
         continue
       }
-      const path = file.replace(/^(pages|archive)\//, "").replace(/\.md$/, "")
+      const path = file.replace(/^(pages|archive)\//, "").replace(/\.(md|json)$/, "")
       this.putPage(page, path, archived, { userId: "import", name: "import", email: "" })
     }
     this.sql.exec(
@@ -234,17 +279,18 @@ export class Space extends DurableObject<Env> {
 
   readPage(ref: string) {
     const row = this.row(ref)
-    const page = parsePage(row.source)
+    const page = load(row)
     return {
       id: row.id,
       path: row.path,
       title: row.title,
+      format: isRich(page) ? ("rich" as const) : ("simple" as const),
       tags: page.tags,
       archived: row.archived === 1,
       updatedAt: row.updated_at,
       updatedBy: row.updated_by,
-      blocks: page.blocks,
-      markdown: pageMarkdown(page),
+      blocks: page.blocks as Array<Block | RichBlock>,
+      markdown: markdownOf(page),
       source: row.source,
     }
   }
@@ -297,21 +343,31 @@ export class Space extends DurableObject<Env> {
 
   createPage(
     actor: Actor,
-    input: { path: string; title: string; markdown: string; tags: Array<string>; message?: string },
+    input: {
+      path: string
+      title: string
+      markdown: string
+      tags: Array<string>
+      format?: "simple" | "rich"
+      message?: string
+    },
   ) {
     checkPath(input.path)
-    const file = fileFor(input.path, false)
-    return this.edit(actor, [file], input.message ?? `Create ${input.path}`, () => {
-      if (this.sql.exec("SELECT 1 FROM pages WHERE file = ?", file).toArray().length > 0) {
-        throw new Invalid(`A page already exists at "${input.path}".`)
-      }
-      const page: Page = {
+    const rich = input.format === "rich"
+    const files = filesOf(fileFor(input.path, false, rich))
+    return this.edit(actor, files, input.message ?? `Create ${input.path}`, () => {
+      const taken = this.sql
+        .exec("SELECT 1 FROM pages WHERE archived = 0 AND path = ?", input.path)
+        .toArray()
+      if (taken.length > 0) throw new Invalid(`A page already exists at "${input.path}".`)
+      const simple: Page = {
         id: newPageId(),
         title: input.title,
         tags: input.tags,
         extra: {},
         blocks: assignIds(splitBlocks(input.markdown).map((text) => ({ id: null, text }))),
       }
+      const page = rich ? toRich(simple) : simple
       this.putPage(page, input.path, false, actor)
       return { pageId: page.id, ...measure(null, page) }
     })
@@ -327,24 +383,63 @@ export class Space extends DurableObject<Env> {
       tags?: Array<string>
       markdown?: string
       edits?: Array<BlockEdit>
-      blocks?: Array<Block>
+      blocks?: Array<Block> | Array<RichBlock>
       message?: string
     },
   ) {
     const { file } = this.row(ref)
-    return this.edit(actor, [file], input.message, () => {
+    return this.edit(actor, filesOf(file), input.message, () => {
       const row = this.row(ref)
-      const before = parsePage(row.source)
-      const page: Page = structuredClone(before)
+      const before = load(row)
+      const page: AnyPage = structuredClone(before)
+      const notes: Array<string> = []
       if (input.title !== undefined) page.title = input.title
       if (input.tags !== undefined) page.tags = input.tags
-      if (input.blocks !== undefined) page.blocks = assignIds(input.blocks)
-      if (input.markdown !== undefined) {
-        page.blocks = assignIds(splitBlocks(input.markdown).map((text) => ({ id: null, text })))
+      if (isRich(page)) {
+        if (input.blocks !== undefined) {
+          const old = new Map(page.blocks.map((b) => [b.id, b.rev]))
+          page.blocks = (input.blocks as Array<RichBlock>).map((b) =>
+            normalizeBlock({ ...b, rev: (old.get(b.id) ?? 0) + 1 }),
+          )
+        }
+        if (input.markdown !== undefined)
+          page.blocks = blocksFromMarkdown(input.markdown, new Set())
+        for (const edit of input.edits ?? []) applyRichEdit(page, edit, notes)
+      } else {
+        if (input.blocks !== undefined) page.blocks = assignIds(input.blocks as Array<Block>)
+        if (input.markdown !== undefined) {
+          page.blocks = assignIds(splitBlocks(input.markdown).map((text) => ({ id: null, text })))
+        }
+        for (const edit of input.edits ?? []) applyEdit(page, edit)
       }
-      for (const edit of input.edits ?? []) applyEdit(page, edit)
       this.putPage(page, row.path, row.archived === 1, actor)
-      return { pageId: row.id, ...measure(before, page) }
+      return { pageId: row.id, notes, ...measure(before, page) }
+    })
+  }
+
+  // Converts a page between the simple and rich formats. Rich to simple
+  // refuses when it would lose formatting, unless `force`.
+  convertPage(actor: Actor, ref: string, to: "simple" | "rich", force: boolean, message?: string) {
+    const row = this.row(ref)
+    const rich = to === "rich"
+    const files = [
+      ...new Set([...filesOf(row.file), ...filesOf(fileFor(row.path, row.archived === 1, rich))]),
+    ]
+    return this.edit(actor, files, message ?? `Convert ${row.path} to ${to}`, () => {
+      const current = this.row(ref)
+      const page = load(current)
+      if (isRich(page) === rich) return { pageId: current.id, blocks: 0, bytes: 0 }
+      if (isRich(page)) {
+        const lost = losses(page)
+        if (lost.length > 0 && !force) {
+          throw new Invalid(
+            `Converting to simple loses ${lost.join(", ")}. Convert with force to go ahead.`,
+          )
+        }
+      }
+      const next = isRich(page) ? toSimple(page) : toRich(page)
+      this.putPage(next, current.path, current.archived === 1, actor)
+      return { pageId: current.id, ...measure(page, next) }
     })
   }
 
@@ -364,7 +459,7 @@ export class Space extends DurableObject<Env> {
       const moves = rows.map((r) => {
         const path = to + r.path.slice(row.path.length)
         checkPath(path)
-        return { row: r, path, file: fileFor(path, r.archived === 1) }
+        return { row: r, path, file: fileFor(path, r.archived === 1, r.file.endsWith(".json")) }
       })
       for (const m of moves) {
         const clash = this.sql
@@ -377,7 +472,7 @@ export class Space extends DurableObject<Env> {
       return { row, moves }
     }
     const first = plan()
-    const files = first.moves.flatMap((m) => [m.row.file, m.file])
+    const files = first.moves.flatMap((m) => [...filesOf(m.row.file), ...filesOf(m.file)])
     return this.edit(actor, files, message ?? `Move ${first.row.path} to ${to}`, () => {
       const { row, moves } = plan()
       // Free every old file first, so pages can move into each other's place.
@@ -399,24 +494,29 @@ export class Space extends DurableObject<Env> {
 
   setArchived(actor: Actor, ref: string, archived: boolean, message?: string) {
     const row = this.row(ref)
-    const file = fileFor(row.path, archived)
+    const file = fileFor(row.path, archived, row.file.endsWith(".json"))
     const verb = archived ? "Archive" : "Unarchive"
-    return this.edit(actor, [row.file, file], message ?? `${verb} ${row.path}`, () => {
-      const current = this.row(row.id)
-      if ((current.archived === 1) === archived) return { pageId: row.id, blocks: 0, bytes: 0 }
-      if (this.sql.exec("SELECT 1 FROM pages WHERE file = ?", file).toArray().length > 0) {
-        throw new Invalid(`A page already exists at "${row.path}"; move one of them first.`)
-      }
-      this.sql.exec(
-        "UPDATE pages SET archived = ?, file = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-        archived ? 1 : 0,
-        file,
-        now(),
-        actor.name,
-        row.id,
-      )
-      return { pageId: row.id, blocks: 1, bytes: 0 }
-    })
+    return this.edit(
+      actor,
+      [...filesOf(row.file), ...filesOf(file)],
+      message ?? `${verb} ${row.path}`,
+      () => {
+        const current = this.row(row.id)
+        if ((current.archived === 1) === archived) return { pageId: row.id, blocks: 0, bytes: 0 }
+        if (this.sql.exec("SELECT 1 FROM pages WHERE file = ?", file).toArray().length > 0) {
+          throw new Invalid(`A page already exists at "${row.path}"; move one of them first.`)
+        }
+        this.sql.exec(
+          "UPDATE pages SET archived = ?, file = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+          archived ? 1 : 0,
+          file,
+          now(),
+          actor.name,
+          row.id,
+        )
+        return { pageId: row.id, blocks: 1, bytes: 0 }
+      },
+    )
   }
 
   // Sets a page's content back to what it was at a commit.
@@ -427,13 +527,13 @@ export class Space extends DurableObject<Env> {
     if (source === null) {
       throw new NotFound(`Page "${row.path}" is not in commit ${commit.slice(0, 8)}.`)
     }
-    const old = parsePage(source)
+    const old = load({ file: row.file, source })
     if (old.id !== row.id)
       throw new Invalid(`The file at that commit is a different page (${old.id}).`)
     return this.updatePage(actor, row.id, {
       title: old.title,
       tags: old.tags,
-      blocks: old.blocks,
+      blocks: old.blocks as Array<Block> | Array<RichBlock>,
       message: message ?? `Restore ${row.path} to ${commit.slice(0, 8)}`,
     })
   }
@@ -499,8 +599,8 @@ export class Space extends DurableObject<Env> {
     return this.listPages(true).find((p) => p.id === id)!
   }
 
-  private putPage(page: Page, path: string, archived: boolean, actor: Actor) {
-    const source = writePage(page)
+  private putPage(page: AnyPage, path: string, archived: boolean, actor: Actor) {
+    const source = isRich(page) ? writeRich(page) : writePage(page)
     const time = now()
     this.sql.exec(
       `INSERT INTO pages (id, path, file, title, source, archived, created_at, updated_at, updated_by)
@@ -510,7 +610,7 @@ export class Space extends DurableObject<Env> {
          updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
       page.id,
       path,
-      fileFor(path, archived),
+      fileFor(path, archived, isRich(page)),
       page.title,
       source,
       archived ? 1 : 0,
@@ -523,7 +623,7 @@ export class Space extends DurableObject<Env> {
       "INSERT INTO pages_fts (page_id, title, body) VALUES (?, ?, ?)",
       page.id,
       page.title,
-      pageMarkdown(page),
+      markdownOf(page),
     )
   }
 
@@ -535,7 +635,7 @@ export class Space extends DurableObject<Env> {
     actor: Actor,
     files: Array<string>,
     message: string | undefined,
-    apply: () => { pageId: string; blocks: number; bytes: number },
+    apply: () => { pageId: string; blocks: number; bytes: number; notes?: Array<string> },
   ) {
     const others = () =>
       this.sql
@@ -550,7 +650,7 @@ export class Space extends DurableObject<Env> {
     for (let other = others(); other.length > 0; other = others()) {
       for (const o of other) await this.commitAuthor(o.author_id, "handoff")
     }
-    const { pageId, blocks, bytes } = apply()
+    const { pageId, blocks, bytes, notes } = apply()
     const t = Date.now()
     this.sql.exec(
       `INSERT INTO pending (author_id, name, email, first_at, last_at, bytes, blocks, messages)
@@ -585,7 +685,7 @@ export class Space extends DurableObject<Env> {
       committed = (await this.commitAuthor(actor.userId, "size")).commit
     }
     await this.schedule()
-    return { page: this.summary(pageId), committed }
+    return { page: this.summary(pageId), committed, ...(notes?.length ? { notes } : {}) }
   }
 
   private addMessage(authorId: string, message: string) {
@@ -642,7 +742,13 @@ export class Space extends DurableObject<Env> {
     const titles: Array<string> = []
     for (const { file } of fileRows) {
       const row = this.sql.exec<PageRow>("SELECT * FROM pages WHERE file = ?", file).toArray()[0]
-      files.set(file, row ? row.source : null)
+      // A rich page's .md is derived from its .json.
+      const rich = row
+        ? undefined
+        : this.sql
+            .exec<PageRow>("SELECT * FROM pages WHERE file = ?", file.replace(/\.md$/, ".json"))
+            .toArray()[0]
+      files.set(file, row ? row.source : rich ? `${richMarkdownFile(readRich(rich.source))}` : null)
       if (row && !titles.includes(row.title)) titles.push(row.title)
     }
     const messages = JSON.parse(author.messages) as Array<string>
@@ -795,6 +901,9 @@ const attachmentOut = (row: AttachmentRow) => ({
 })
 
 function applyEdit(page: Page, edit: BlockEdit) {
+  if ((edit.op === "replace" || edit.op === "insert") && edit.text === undefined) {
+    throw new Invalid("This page is simple: give the block's Markdown as text.")
+  }
   const index = (id: string) => {
     const i = page.blocks.findIndex((b) => b.id === id)
     if (i < 0) throw new Invalid(`No block "${id}" on this page.`)
@@ -808,7 +917,7 @@ function applyEdit(page: Page, edit: BlockEdit) {
   switch (edit.op) {
     case "replace": {
       const i = expected(page, edit.block, edit.expect) ?? index(edit.block)
-      const parts = splitBlocks(edit.text)
+      const parts = splitBlocks(edit.text!)
       if (parts.length === 0) {
         page.blocks.splice(i, 1)
         return
@@ -820,7 +929,7 @@ function applyEdit(page: Page, edit: BlockEdit) {
     }
     case "insert": {
       const at = edit.after === null ? 0 : index(edit.after) + 1
-      page.blocks.splice(at, 0, ...fresh(edit.text))
+      page.blocks.splice(at, 0, ...fresh(edit.text!))
       return
     }
     case "delete":
@@ -846,4 +955,87 @@ function expected(page: Page, id: string, expect: string | undefined) {
     )
   }
   return i
+}
+
+// A rich page's derived Markdown file: the simple format, marked as derived.
+const richMarkdownFile = (page: RichPage) => {
+  const simple = toSimple(page)
+  return writePage({ ...simple, extra: { format: "rich", ...simple.extra } })
+}
+
+function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>) {
+  const index = (id: string) => {
+    const i = page.blocks.findIndex((b) => b.id === id)
+    if (i < 0) throw new Invalid(`No block "${id}" on this page.`)
+    return i
+  }
+  const taken = () => new Set(page.blocks.map((b) => b.id))
+  // A block's revision, or (as on simple pages) its Markdown, must match.
+  const check = (id: string, rev: number | undefined, expect: string | undefined) => {
+    if (rev === undefined && expect === undefined) return index(id)
+    const i = page.blocks.findIndex((b) => b.id === id)
+    const block = page.blocks[i]
+    const stale =
+      !block ||
+      (rev !== undefined && block.rev !== rev) ||
+      (expect !== undefined && richMarkdown({ ...page, blocks: [block] }) !== expect)
+    if (stale) {
+      throw new Invalid(
+        `${CONFLICT} block "${id}" ${block ? "changed" : "was deleted"} since you loaded the page.`,
+      )
+    }
+    return i
+  }
+  const fromJson = (value: Json, id: string, rev: number) => {
+    if (typeof value.type !== "string") throw new Invalid("A block needs a type.")
+    return normalizeBlock({ ...value, id, rev } as RichBlock)
+  }
+  switch (edit.op) {
+    case "replace": {
+      const i = check(edit.block, edit.rev, edit.expect)
+      const old = page.blocks[i]!
+      let next: Array<RichBlock>
+      if (edit.value !== undefined) {
+        next = [fromJson(edit.value, old.id, old.rev + 1)]
+      } else if (edit.text !== undefined) {
+        next = blocksFromMarkdown(edit.text, taken())
+        if (next.length > 0) next[0] = { ...next[0]!, id: old.id, rev: old.rev + 1 }
+        const had = ((old as { marks?: Array<{ type: string }> }).marks ?? []).filter((m) =>
+          ["underline", "color"].includes(m.type),
+        )
+        if (had.length > 0 || old.type === "image") {
+          notes.push(
+            `Block "${old.id}" was replaced from Markdown, so formatting Markdown can't say was dropped.`,
+          )
+        }
+      } else {
+        throw new Invalid("A replace needs text (Markdown) or value (a block as JSON).")
+      }
+      page.blocks.splice(i, 1, ...next)
+      return
+    }
+    case "insert": {
+      const at = edit.after === null ? 0 : index(edit.after) + 1
+      const ids = taken()
+      const blocks =
+        edit.values !== undefined
+          ? edit.values.map((v) => {
+              const id = newBlockId(ids)
+              ids.add(id)
+              return fromJson(v, id, 1)
+            })
+          : blocksFromMarkdown(edit.text ?? "", ids)
+      page.blocks.splice(at, 0, ...blocks)
+      return
+    }
+    case "delete":
+      page.blocks.splice(check(edit.block, edit.rev, edit.expect), 1)
+      return
+    case "move": {
+      const [block] = page.blocks.splice(index(edit.block), 1)
+      const at = edit.after === null ? 0 : index(edit.after) + 1
+      page.blocks.splice(at, 0, block!)
+      return
+    }
+  }
 }

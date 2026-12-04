@@ -13,7 +13,7 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/spaces/<space>/pages                the Space's page list
 //   POST  /mcp/api/spaces/<space>/pages                create a page {path, title, markdown?}
 //   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
-//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?}
+//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?}
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
 //   GET   /mcp/api/spaces/<space>/attachments/<id>     an attachment and a download URL
@@ -24,24 +24,41 @@ import { CONFLICT } from "./space"
 export const API_PREFIX = "/mcp/api/"
 
 const expect = z.string().optional()
+const rev = z.number().int().positive().optional()
+const json = z.record(z.string(), z.unknown())
 const editsBody = z.object({
   title: z.string().min(1).max(200).optional(),
   edits: z
     .array(
       z.discriminatedUnion("op", [
-        z.object({ op: z.literal("replace"), block: z.string(), text: z.string(), expect }),
-        z.object({ op: z.literal("insert"), after: z.string().nullable(), text: z.string() }),
-        z.object({ op: z.literal("delete"), block: z.string(), expect }),
+        z.object({
+          op: z.literal("replace"),
+          block: z.string(),
+          text: z.string().optional(),
+          value: json.optional(),
+          expect,
+          rev,
+        }),
+        z.object({
+          op: z.literal("insert"),
+          after: z.string().nullable(),
+          text: z.string().optional(),
+          values: z.array(json).optional(),
+        }),
+        z.object({ op: z.literal("delete"), block: z.string(), expect, rev }),
         z.object({ op: z.literal("move"), block: z.string(), after: z.string().nullable() }),
       ]),
     )
     .default([]),
+  format: z.enum(["simple", "rich"]).optional(),
+  force: z.boolean().optional(),
   message: z.string().max(500).optional(),
 })
 const createBody = z.object({
   path: z.string(),
   title: z.string().min(1).max(200),
   markdown: z.string().default(""),
+  format: z.enum(["simple", "rich"]).optional(),
   message: z.string().max(500).optional(),
 })
 const versionBody = z.object({ message: z.string().max(500).optional() })
@@ -118,7 +135,12 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     // only the message.
     if (message.startsWith(CONFLICT)) return error(409, message)
     if (/^No (page|block|attachment) /.test(message)) return error(404, message)
-    if (/^(A page already exists|Invalid page path)/.test(message)) return error(400, message)
+    if (
+      /^(A page already exists|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(
+        message,
+      )
+    )
+      return error(400, message)
     console.error(JSON.stringify({ event: "api_error", error: message }))
     return error(500, message)
   }

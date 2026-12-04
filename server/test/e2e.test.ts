@@ -477,3 +477,96 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
   expect(version.status).toBe(200)
   expect(version.json.commit).toMatch(/^[0-9a-f]{40}$/)
 })
+
+test("rich pages: JSON blocks with revs, derived Markdown in git, and converting", async () => {
+  const api = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${origin}/mcp/api/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? null : JSON.stringify(body),
+    })
+    return { status: res.status, json: (await res.json()) as any }
+  }
+  const token = await signIn(origin)
+  const created = await api("POST", "spaces/personal/pages", {
+    path: "rich/demo",
+    title: "Rich demo",
+    format: "rich",
+    markdown: "# Rich demo\n\nFirst **bold**.\n\n- a\n- b",
+  })
+  expect(created.status).toBe(201)
+  expect(created.json.format).toBe("rich")
+  const [, first] = created.json.blocks
+  expect(created.json.blocks.map((b: any) => b.type)).toEqual([
+    "heading",
+    "paragraph",
+    "bullet",
+    "bullet",
+  ])
+  expect(first).toMatchObject({
+    rev: 1,
+    text: "First bold.",
+    marks: [{ from: 6, to: 10, type: "bold" }],
+  })
+
+  // A block as JSON keeps underline and colour; its rev goes up.
+  const page = `spaces/personal/pages/${created.json.id}`
+  const value = {
+    type: "paragraph",
+    text: "First, underlined and red.",
+    marks: [
+      { from: 7, to: 17, type: "underline" },
+      { from: 22, to: 25, type: "color", color: "#e05252" },
+    ],
+  }
+  const edited = await api("PATCH", page, {
+    edits: [{ op: "replace", block: first.id, value, rev: 1 }],
+  })
+  expect(edited.status).toBe(200)
+  expect(edited.json.blocks[1]).toMatchObject({ id: first.id, rev: 2, marks: value.marks })
+  expect(edited.json.markdown).toBe("# Rich demo\n\nFirst, underlined and red.\n\n- a\n- b")
+
+  // An edit based on rev 1 is now stale.
+  const stale = await api("PATCH", page, {
+    edits: [{ op: "replace", block: first.id, text: "Overwrite", rev: 1 }],
+  })
+  expect(stale.status).toBe(409)
+
+  // Saving a version commits the .json and its derived .md together.
+  await api("POST", "spaces/personal/versions", { message: "Rich demo" })
+  const repo = await clone((await api("GET", "spaces")).json[0].id)
+  expect(repo.log()[0]!.files.sort()).toEqual(["pages/rich/demo.json", "pages/rich/demo.md"])
+  expect(await repo.file("pages/rich/demo.json")).toContain(`"type":"underline"`)
+  expect(await repo.file("pages/rich/demo.md")).toContain("format: rich")
+
+  // Converting to simple refuses to lose formatting, then goes with force.
+  const refused = await api("PATCH", page, { format: "simple" })
+  expect(refused.status).toBe(400)
+  expect(refused.json.error).toContain("underline")
+  expect((await api("PATCH", page, { format: "simple", force: true })).status).toBe(200)
+  const simple = await api("GET", page)
+  expect(simple.json.format).toBe("simple")
+  expect(simple.json.markdown).toBe("# Rich demo\n\nFirst, underlined and red.\n\n- a\n- b")
+  await api("POST", "spaces/personal/versions", {})
+  const personal = (await api("GET", "spaces")).json[0].id
+  const toSimple = await clone(personal)
+  // The .json goes; the .md is the page now, without the derived marker.
+  expect(toSimple.log()[0]!.files.sort()).toEqual(["pages/rich/demo.json", "pages/rich/demo.md"])
+  expect(await toSimple.file("pages/rich/demo.json").catch(() => "gone")).toBe("gone")
+  expect(await toSimple.file("pages/rich/demo.md")).not.toContain("format: rich")
+
+  // And back to rich: each list item becomes its own block, the first keeping its ID.
+  expect((await api("PATCH", page, { format: "rich" })).status).toBe(200)
+  const back = await api("GET", page)
+  expect(back.json.blocks.map((b: any) => b.text)).toEqual([
+    "Rich demo",
+    "First, underlined and red.",
+    "a",
+    "b",
+  ])
+  expect(back.json.blocks[1].id).toBe(first.id)
+  await api("POST", "spaces/personal/versions", {})
+  const toRich = await clone(personal)
+  expect(toRich.log()[0]!.files.sort()).toEqual(["pages/rich/demo.json", "pages/rich/demo.md"])
+  expect(await toRich.file("pages/rich/demo.md")).toContain("format: rich")
+})

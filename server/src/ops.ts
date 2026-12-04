@@ -199,6 +199,7 @@ export function operations(user: UserProps, origin: string) {
         title: string
         markdown: string
         tags?: Array<string>
+        format?: "simple" | "rich"
         message?: string
       },
     ) {
@@ -214,6 +215,9 @@ export function operations(user: UserProps, origin: string) {
         tags?: Array<string>
         markdown?: string
         edits?: Array<BlockEdit>
+        // Converts the page first (rich to simple refuses to lose formatting without force).
+        format?: "simple" | "rich"
+        force?: boolean
         message?: string
       },
     ) {
@@ -221,7 +225,18 @@ export function operations(user: UserProps, origin: string) {
         throw new BadInput("Give either markdown (replaces the whole page) or edits, not both.")
       }
       const { stub } = await open(spaceId, "editor")
-      return stub.updatePage(actor, page, input)
+      const { format, force, ...change } = input
+      let converted
+      if (format !== undefined) {
+        converted = await stub.convertPage(actor, page, format, force ?? false, input.message)
+      }
+      const rest =
+        change.title !== undefined ||
+        change.tags !== undefined ||
+        change.markdown !== undefined ||
+        (change.edits?.length ?? 0) > 0
+      if (converted && !rest) return converted
+      return stub.updatePage(actor, page, change)
     },
 
     async movePage(spaceId: string, page: string, to: string, message?: string) {

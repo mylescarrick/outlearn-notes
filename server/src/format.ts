@@ -32,7 +32,7 @@ export const randomId = (length: number) => {
 }
 export const newPageId = () => `pg_${randomId(8)}`
 const hex = "0123456789abcdef"
-const newBlockId = (taken: Set<string>) => {
+export const newBlockId = (taken: Set<string>) => {
   for (;;) {
     const bytes = crypto.getRandomValues(new Uint8Array(4))
     const id = [...bytes].map((b) => hex[b % 16]).join("")

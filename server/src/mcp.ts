@@ -21,14 +21,33 @@ const expect = z
   .describe(
     "The block's text as you last read it. If the block has changed since, the edit is refused rather than overwriting someone else's change.",
   )
+const rev = z
+  .number()
+  .int()
+  .positive()
+  .optional()
+  .describe("Rich pages: the block's rev you read; the edit is refused if it has changed since.")
+const richBlock = z
+  .record(z.string(), z.unknown())
+  .describe(
+    'Rich pages: a block as JSON, such as {"type":"paragraph","text":"Hi","marks":[{"from":0,"to":2,"type":"underline"}]}.',
+  )
 const blockEdit = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("replace"), block: z.string(), text: z.string(), expect }),
+  z.object({
+    op: z.literal("replace"),
+    block: z.string(),
+    text: z.string().optional().describe("The block's new Markdown."),
+    value: richBlock.optional(),
+    expect,
+    rev,
+  }),
   z.object({
     op: z.literal("insert"),
     after: z.string().nullable().describe("Block ID to insert after; null inserts at the top."),
-    text: z.string(),
+    text: z.string().optional(),
+    values: z.array(richBlock).optional(),
   }),
-  z.object({ op: z.literal("delete"), block: z.string(), expect }),
+  z.object({ op: z.literal("delete"), block: z.string(), expect, rev }),
   z.object({ op: z.literal("move"), block: z.string(), after: z.string().nullable() }),
 ])
 
@@ -55,8 +74,10 @@ export function notesServer(ops: Operations) {
     { name: "notes", version: "0.1.0" },
     {
       instructions: `Notes in Spaces: a personal Space for each user, and shared Team Spaces.
-Pages are Markdown. read_page returns each top-level block with an ID; update_page can change
-single blocks by ID, which is safer than rewriting a long page. Edits are saved at once and
+Pages are simple (Markdown) or rich (blocks as JSON, with Markdown derived). read_page returns
+each block with an ID, and on rich pages a rev; update_page can change single blocks by ID, which
+is safer than rewriting a long page. On a rich page, a block replaced with Markdown loses what
+Markdown can't say (underline, colour); give the block as JSON in value to keep it. Edits are saved at once and
 committed to the Space's git history in batches; call save_version to commit now with a message.
 Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     },
@@ -153,6 +174,12 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
         title: z.string().min(1).max(200),
         markdown: z.string().default(""),
         tags: z.array(z.string()).optional(),
+        format: z
+          .enum(["simple", "rich"])
+          .optional()
+          .describe(
+            "simple (the default) stores Markdown; rich stores blocks as JSON, with Markdown derived.",
+          ),
         message,
       }),
       annotations: writes,
@@ -172,6 +199,13 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
         tags: z.array(z.string()).optional(),
         markdown: z.string().optional(),
         edits: z.array(blockEdit).optional(),
+        format: z
+          .enum(["simple", "rich"])
+          .optional()
+          .describe(
+            "Convert the page first. Rich to simple refuses to drop formatting unless force.",
+          ),
+        force: z.boolean().optional(),
         message,
       }),
       annotations: writes,

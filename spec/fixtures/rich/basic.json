@@ -1,0 +1,11 @@
+{"format":"rich","version":1,"id":"pg_3k9x2m7q","title":"Notes app","tags":["rune"],"extra":{},"blocks":[
+{"id":"7f3a","rev":1,"type":"heading","level":1,"text":"Notes app"},
+{"id":"09c1","rev":4,"type":"paragraph","text":"Plain, bold, red and underlined ✓.","marks":[{"from":7,"to":11,"type":"bold"},{"from":13,"to":16,"type":"color","color":"#e05252"},{"from":21,"to":31,"type":"underline"}]},
+{"id":"0a1b","rev":1,"type":"paragraph","text":"See the plan and example.com.","marks":[{"from":8,"to":12,"type":"page","page":"pg_zz99yy88"},{"from":17,"to":28,"type":"link","url":"https://example.com"}]},
+{"id":"b2e4","rev":1,"type":"bullet","text":"one"},
+{"id":"b2e5","rev":1,"type":"bullet","level":1,"text":"nested *star*"},
+{"id":"b2e6","rev":1,"type":"bullet","text":"two"},
+{"id":"c3d5","rev":2,"type":"code","lang":"ts","text":"const a = 1\n\nconst b = 2"},
+{"id":"d4e6","rev":1,"type":"image","attachment":"at_5h2k8d0w","caption":"Diagram","width":0.6},
+{"id":"e5f7","rev":1,"type":"markdown","text":"| a | b |\n| - | - |\n| 1 | 2 |"}
+]}
