@@ -103,10 +103,11 @@ Pushing a `v*` tag to the GitHub mirror runs `.github/workflows/release.yml`. If
 newest `v*` tag, its `deploy` job applies D1 migrations and runs `bun run deploy -- --quiet`
 with an API token instead of the login. An older tag (a patch to an older line) doesn't deploy.
 
-Its values are secrets in the repository's `production` environment (Settings → Environments),
-which admits only `v*` tags, so nothing else can read them, and the public logs mask them:
+Its values live in the repository's `production` environment (Settings → Environments), which
+admits only `v*` tags. The token must be a secret; the rest may be secrets or variables, but
+only secrets are masked in the public logs:
 
-| Secret | Value |
+| Name | Value |
 | --- | --- |
 | `CLOUDFLARE_API_TOKEN` | A custom API token, below |
 | `CLOUDFLARE_ACCOUNT_ID` | The account Notes runs in |

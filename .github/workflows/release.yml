@@ -33,8 +33,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   # The `production` environment admits only v* tags and holds the scoped
-  # Cloudflare API token and the deployment's values, as secrets so this public
-  # repo's logs mask them.
+  # Cloudflare API token (a secret) and the deployment's values, as secrets or
+  # variables. Logs mask secrets; variables show in this public repo's logs.
   deploy:
     needs: check
     runs-on: ubuntu-latest
@@ -45,11 +45,11 @@ jobs:
         working-directory: server
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      NOTES_PUBLIC_URL: ${{ secrets.NOTES_PUBLIC_URL }}
-      NOTES_ACCESS_TEAM_DOMAIN: ${{ secrets.NOTES_ACCESS_TEAM_DOMAIN }}
-      NOTES_ACCESS_AUD: ${{ secrets.NOTES_ACCESS_AUD }}
-      NOTES_ACCESS_EMAILS: ${{ secrets.NOTES_ACCESS_EMAILS }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      NOTES_PUBLIC_URL: ${{ secrets.NOTES_PUBLIC_URL || vars.NOTES_PUBLIC_URL }}
+      NOTES_ACCESS_TEAM_DOMAIN: ${{ secrets.NOTES_ACCESS_TEAM_DOMAIN || vars.NOTES_ACCESS_TEAM_DOMAIN }}
+      NOTES_ACCESS_AUD: ${{ secrets.NOTES_ACCESS_AUD || vars.NOTES_ACCESS_AUD }}
+      NOTES_ACCESS_EMAILS: ${{ secrets.NOTES_ACCESS_EMAILS || vars.NOTES_ACCESS_EMAILS }}
     steps:
       - uses: actions/checkout@v4
         with:
