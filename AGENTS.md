@@ -40,6 +40,10 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   newest, it also applies D1 migrations and deploys the server with the scoped token in the
   GitHub `production` environment (`server/README.md`, "Deploying from a tag"). Tagging is
   deploying, so it needs Myles's approval.
+- `.github/workflows/mac-cache.yml` keeps the macOS release-build cache on `main` that the
+  release job restores (a tag's own cache serves only that tag). It runs when `Cargo.lock`,
+  the `Cargo.toml`s or the toolchain change, and weekly. Let it finish before tagging after a
+  version bump, or the release falls back to an older cache.
 - Code is dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
 
 ## The app (`app/`, macOS only)

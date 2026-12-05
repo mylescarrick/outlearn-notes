@@ -21,7 +21,12 @@ jobs:
       - name: Tag matches app/Cargo.toml
         run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml)" = "$GITHUB_REF_NAME"
       - run: rustup toolchain install
+      # Restores main's cache from mac-cache.yml. A tag's own cache would serve
+      # only that tag, so don't save one.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mac-release
+          save-if: false
       - run: app/scripts/bundle-mac.sh dist
       - run: |
           gh release create "$GITHUB_REF_NAME" dist/notes-*.zip --generate-notes --notes "$(cat <<'EOF'

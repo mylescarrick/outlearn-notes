@@ -1,0 +1,31 @@
+name: Mac cache
+
+# Keeps a macOS release-build cache on main for release.yml. A cache saved by
+# a tag run is visible to that tag only, but every tag run can restore main's,
+# so without this each release compiled Rune from scratch (about 8 minutes).
+# Runs when the dependencies or toolchain change, and weekly because GitHub
+# evicts caches unused for 7 days.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - app/Cargo.toml
+      - rust-toolchain.toml
+      - .github/workflows/mac-cache.yml
+  schedule:
+    - cron: "17 18 * * 0"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      # The same key as release.yml's, which restores it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mac-release
+      - run: cargo build --release --locked -p notes-app
