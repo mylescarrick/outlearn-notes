@@ -110,7 +110,6 @@ which admits only `v*` tags, so nothing else can read them, and the public logs 
 | --- | --- |
 | `CLOUDFLARE_API_TOKEN` | A custom API token, below |
 | `CLOUDFLARE_ACCOUNT_ID` | The account Notes runs in |
-| `NOTES_D1_DATABASE_ID` | The `notes` D1 database's ID |
 | `NOTES_PUBLIC_URL`, `NOTES_ACCESS_TEAM_DOMAIN`, `NOTES_ACCESS_AUD`, `NOTES_ACCESS_EMAILS` | As in the Amp project |
 
 The token (My Profile → API Tokens → Create Custom Token) matches the `deploy` login's scopes:
