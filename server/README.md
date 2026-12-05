@@ -114,8 +114,9 @@ which admits only `v*` tags, so nothing else can read them, and the public logs 
 | `NOTES_PUBLIC_URL`, `NOTES_ACCESS_TEAM_DOMAIN`, `NOTES_ACCESS_AUD`, `NOTES_ACCESS_EMAILS` | As in the Amp project |
 
 The token (My Profile → API Tokens → Create Custom Token) matches the `deploy` login's scopes:
-Account Settings Read, Workers Scripts Edit, D1 Edit, Workers R2 Storage Edit, Workers KV
-Storage Edit and Artifacts Edit, for this one account only. It can't touch Access, DNS or other
+Account Settings Read, edit access to the `notes` Worker itself (Workers Scripts Edit is
+deprecated), D1 Edit, Workers R2 Storage Edit, Workers KV Storage Edit and Artifacts Edit, for
+this one account only. It can't touch Access, DNS or other
 accounts. Give it an expiry and replace it before then; if it leaks, roll it in the dashboard.
 
 ### A new deployment from scratch
