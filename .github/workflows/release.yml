@@ -11,9 +11,12 @@ jobs:
   check:
     uses: ./.github/workflows/ci.yml
 
+  # In the `production` environment (below) for NOTES_PUBLIC_URL only: the
+  # app is built with it as its default server.
   release:
     needs: check
     runs-on: macos-latest
+    environment: production
     permissions:
       contents: write
     steps:
@@ -27,7 +30,11 @@ jobs:
         with:
           shared-key: mac-release
           save-if: false
-      - run: app/scripts/bundle-mac.sh dist
+      - run: |
+          test -n "$NOTES_PUBLIC_URL" || { echo "NOTES_PUBLIC_URL is unset: the app would have no server" >&2; exit 1; }
+          app/scripts/bundle-mac.sh dist
+        env:
+          NOTES_PUBLIC_URL: ${{ secrets.NOTES_PUBLIC_URL || vars.NOTES_PUBLIC_URL }}
       - run: |
           gh release create "$GITHUB_REF_NAME" dist/notes-*.zip --generate-notes --notes "$(cat <<'EOF'
           Notes for macOS (Apple silicon), signed ad hoc and not notarized. After unzipping, clear the

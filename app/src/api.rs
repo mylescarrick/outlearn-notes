@@ -211,6 +211,9 @@ fn agent() -> ureq::Agent {
 /// Trims a server URL typed by a person to its origin form.
 pub fn normalize_server(input: &str) -> std::result::Result<String, String> {
     let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Type your Notes server's address, such as https://notes.example.com.".into());
+    }
     let url = url::Url::parse(trimmed).map_err(|_| format!("\"{trimmed}\" isn't a URL."))?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
     if url.scheme() != "https" && !(url.scheme() == "http" && local) {
@@ -757,5 +760,6 @@ mod tests {
         );
         assert!(normalize_server("http://notes.example.com").is_err());
         assert!(normalize_server("notes").is_err());
+        assert!(normalize_server("  ").is_err_and(|e| e.starts_with("Type your")));
     }
 }
