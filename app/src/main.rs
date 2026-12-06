@@ -132,6 +132,16 @@ pub enum TableOp {
     Remove,
 }
 
+/// A table asked for with `/table`, shown at once while the server adds it.
+pub struct TableDue {
+    /// The tables the page had, so the new one can be told apart.
+    known: HashSet<String>,
+    /// The segment it shows after until it lands.
+    pub after: usize,
+    /// What's typed into its first cell meanwhile.
+    pub first: TextEdit,
+}
+
 /// What's dragged to reorder a page: a block's ID.
 pub struct Moving(pub String);
 
@@ -237,6 +247,7 @@ pub struct State {
     /// A page link was clicked: open the page once unsaved edits have landed.
     open_due: Option<(String, String)>,
     queued: Vec<Queued>,
+    pub table_due: Option<TableDue>,
     /// The table whose cell was focused last; it shows its controls.
     pub table_active: Option<String>,
     /// Where a dragged block would land: a segment, and whether below it.
@@ -300,6 +311,7 @@ fn init() -> State {
         menu_closed: None,
         open_due: None,
         queued: Vec::new(),
+        table_due: None,
         table_active: None,
         drop_hint: None,
         grip_held: None,
@@ -568,6 +580,24 @@ impl State {
         {
             self.table_active = None;
         }
+        // The table asked for has landed: what was typed goes in its first cell.
+        if self.queued.is_empty()
+            && let Some(due) = self.table_due.take()
+        {
+            let new = self.segments.iter_mut().find_map(|s| match s {
+                Segment::Table(t) if !due.known.contains(t.id()) => Some(t),
+                _ => None,
+            });
+            if let Some(t) = new {
+                if !due.first.text.is_empty() {
+                    t.cells[0][0].insert(&due.first.text);
+                    t.changed = Some(NOW);
+                }
+                t.focus = Some((0, 0));
+                self.table_active = Some(t.id().to_string());
+                self.focus_due = Some(format!("cell/{}/0/0", t.id()));
+            }
+        }
         for src in srcs {
             self.fetch(src);
         }
@@ -742,11 +772,46 @@ impl State {
             }
         }
         run.changed = Some(tx.clock());
-        if table {
-            self.queued.push(Queued::Table);
-        }
         self.menu_sel = 0;
         self.focus_due = Some(format!("run/{key}"));
+        if table {
+            self.add_table(key);
+            // Now, not from `poll`: a key typed straight after would still
+            // reach the run.
+            tx.focus("table-due", false);
+        }
+    }
+
+    /// `/table` in run `key`: the run saves now rather than once typing
+    /// pauses, the table goes in after it, and meanwhile a stand-in shows
+    /// under the run with its first cell taking what's typed.
+    fn add_table(&mut self, key: usize) {
+        let Some(after) = self
+            .segments
+            .iter()
+            .position(|s| matches!(s, Segment::Run(r) if r.key == key))
+        else {
+            return;
+        };
+        if let Segment::Run(run) = &mut self.segments[after] {
+            run.changed = Some(NOW);
+            run.edit.focused = false;
+        }
+        let known = self
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Table(t) => Some(t.id().to_string()),
+                _ => None,
+            })
+            .collect();
+        self.queued.push(Queued::Table);
+        self.table_due = Some(TableDue {
+            known,
+            after,
+            first: focused(""),
+        });
+        self.focus_due = Some("table-due".into());
     }
 
     /// A pill clicked in run `key`: a checkbox ticks, a page link opens.
@@ -1691,6 +1756,10 @@ impl State {
                         self.page = Some(Load::Ready(updated));
                         self.stale = true;
                     }
+                    Err(_) if self.table_due.take().is_some() => {
+                        self.queued.retain(|q| !matches!(q, Queued::Table));
+                        self.notice = Some("Couldn't add the table. Try again.".into());
+                    }
                     Err(api::Error::Conflict(_)) => {
                         // Keep the person's text where they can copy it, and
                         // show the page as it is now.
@@ -2598,6 +2667,62 @@ mod tests {
         let rt = runtime_of(titled);
         assert!(rt.find("title").is_some());
         assert_eq!(rt.state.title.text, "Notes app");
+    }
+
+    #[test]
+    fn slash_table_shows_a_table_at_once_and_keeps_what_was_typed() {
+        use rune::{Key, Mods};
+        let mut sample = state("owner");
+        rich_sample(&mut sample);
+        let mut rt = runtime_of(sample);
+        let first = run_keys(&rt.state)[0];
+        tap(&mut rt, &format!("run/{first}"));
+        rt.update(|s, _| s.run_edit(first).set_caret(usize::MAX));
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        press(&mut rt, Key::Enter);
+        for c in "/table".chars() {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        press(&mut rt, Key::Enter);
+        // The run saves now, not after a pause, and a stand-in takes typing
+        // from the very next key.
+        assert!(matches!(rt.state.queued[..], [Queued::Table]));
+        assert!(rt.find("table-due").is_some(), "a table shows at once");
+        let run = rt.state.run(first).expect("the run");
+        assert_eq!(run.changed, Some(NOW));
+        for c in "Name".chars() {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(
+            rt.state.table_due.as_ref().map(|d| d.first.text.as_str()),
+            Some("Name")
+        );
+
+        // The server's table lands: the typing moves into its first cell.
+        rt.update(|s, _| {
+            s.queued.clear();
+            if let Some(Load::Ready(page)) = &mut s.page {
+                page.blocks.push(
+                    serde_json::from_value(serde_json::json!({"id": "t9t9", "rev": 1,
+                        "type": "table", "rows": [[{"text": ""}, {"text": ""}], [{"text": ""}, {"text": ""}]]}))
+                    .unwrap(),
+                );
+            }
+            s.rebuild();
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.table_due.is_none());
+        assert!(rt.find("table-due").is_none());
+        let (_, value, _) = rt.state.due_table(100.0).expect("the typing saves");
+        assert_eq!(value["rows"][0][0], serde_json::json!({"text": "Name"}));
     }
 
     #[test]

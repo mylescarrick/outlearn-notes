@@ -369,6 +369,9 @@ fn main(s: &State, k: &Kit, caret: Option<(usize, f32, f32)>) -> El {
                 } else {
                     content
                 });
+                if let Some(due) = s.table_due.as_ref().filter(|d| d.after == i) {
+                    column = column.child(table_due_view(due, k));
+                }
             }
             if !s.uploads.is_empty() {
                 column = column.child(
@@ -898,6 +901,61 @@ fn reorderable(
 
 fn below(p: &PointerEvent) -> bool {
     p.y > p.h / 2.0
+}
+
+/// The table `/table` asked for, until the server has added it: an empty
+/// 2×2 grid whose first cell takes typing, in the table's own look.
+fn table_due_view(due: &crate::TableDue, k: &Kit) -> El {
+    let c = &k.c;
+    let header = TextStyle {
+        weight: 600.0,
+        ..body(k)
+    };
+    let field = rune::text_input(&due.first, header)
+        .key("table-due")
+        .label("Row 1, column 1")
+        .color(c.text_base)
+        .caret(c.text_base, k.selection())
+        .placeholder("Heading", c.text_faint)
+        .single_line()
+        .on_edit(|s: &mut State| match &mut s.table_due {
+            Some(due) => &mut due.first,
+            None => &mut s.scratch,
+        })
+        .w_full();
+    let cell = |child: El, left: bool| {
+        let mut cell = col().w_frac(0.5).min_w(0.0).px(8.0).py(5.0).child(child);
+        if left {
+            cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], c.border_base);
+        }
+        cell
+    };
+    let blank = || el().h(body(k).line_height);
+    let grid = col()
+        .w_full()
+        .radius(6.0)
+        .border(1.0, c.border_base)
+        .clip_rounded(6.0)
+        .child(
+            row()
+                .w_full()
+                .fill(c.layer_01)
+                .child(cell(field, false))
+                .child(cell(blank(), true)),
+        )
+        .child(
+            row()
+                .w_full()
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                .child(cell(blank(), false))
+                .child(cell(blank(), true)),
+        );
+    // Lined up with segments past the grips' gutter.
+    row()
+        .key("table-due-box")
+        .w_full()
+        .child(el().w(GUTTER))
+        .child(col().grow(1.0).min_w(0.0).px(8.0).py(4.0).child(grid))
 }
 
 /// A rich table as a grid of one-line cell editors (the first row the
