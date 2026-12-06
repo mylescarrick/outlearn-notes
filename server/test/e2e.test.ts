@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parsePage } from "../src/format"
+import { SpaceRepo } from "../src/git"
 import { mcpClient, signIn, startWorker } from "./worker"
 
 // End to end, as a client sees it: OAuth sign-in, MCP tools over HTTP, and
@@ -199,6 +200,29 @@ test("a large edit commits at once; save_version commits with its message", asyn
   // restore_page puts the old title back as a new edit.
   await myles.call("restore_page", { space: "personal", page: "big", commit: commits[1].commit })
   expect((await myles.call("read_page", { space: "personal", page: "big" })).json.title).toBe("Big")
+
+  // A Space whose Durable Object restarted starts from a fresh clone, and its
+  // next commit still lands on top of the history.
+  const personal = (await myles.call("list_spaces")).json[0].id
+  const { repo } = (await db
+    .prepare("SELECT repo FROM spaces WHERE id = ?")
+    .bind(personal)
+    .first<{ repo: string }>())!
+  const bindings = await mf.getBindings<{ ARTIFACTS: Artifacts }>()
+  const handle = await bindings.ARTIFACTS.get(repo)
+  const restarted = new SpaceRepo(
+    async () =>
+      ({
+        info: () => handle.info(),
+        createToken: (scope: "read" | "write", ttl: number) => handle.createToken(scope, ttl),
+        [Symbol.dispose]() {},
+      }) as unknown as ArtifactsRepo,
+  )
+  const author = { name: "Myles", email: "myles@example.com" }
+  await restarted.commit(new Map([["after-restart.md", "Hi\n"]]), author, "After a restart")
+  const subjects = (await clone(personal)).log().map((c) => c.subject)
+  expect(subjects[0]).toBe("After a restart")
+  expect(subjects).toContain("Create big")
 })
 
 test("team Spaces: roles are enforced, and authors never share a commit", async () => {

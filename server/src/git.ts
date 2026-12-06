@@ -49,7 +49,9 @@ export class SpaceRepo {
     await fs.mkdirp(DIR)
     const url = await this.remote()
     const auth = await this.auth()
-    const info = await git.getRemoteInfo2({ http, url, onAuth: () => auth })
+    // Protocol v1, because only v1 lists the refs: under v2 a repo with
+    // commits would look empty and get a fresh root commit no push accepts.
+    const info = await git.getRemoteInfo2({ http, url, onAuth: () => auth, protocolVersion: 1 })
     if ((info.refs ?? []).length === 0) {
       await git.init({ fs, dir: DIR, defaultBranch: BRANCH })
       await git.addRemote({ fs, dir: DIR, remote: "origin", url })
