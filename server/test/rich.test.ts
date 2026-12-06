@@ -72,6 +72,55 @@ test("Markdown blocks split into one rich block per paragraph or item", () => {
   }
 })
 
+test("GFM tables become table blocks; ragged rows are padded on write", () => {
+  expect(markdownToBlocks("| a | *b* |\n| :-- | --- |\n| 1 |")).toEqual([
+    {
+      type: "table",
+      align: ["left", null],
+      rows: [
+        [
+          { text: "a", marks: [] },
+          { text: "b", marks: [{ type: "italic", from: 0, to: 1 }] },
+        ],
+        [{ text: "1", marks: [] }],
+      ],
+    },
+  ])
+  const page = readRich(
+    JSON.stringify({
+      format: "rich",
+      version: 1,
+      id: "pg_aaaaaaaa",
+      title: "T",
+      blocks: [
+        {
+          id: "aaaa",
+          type: "table",
+          align: [null, null],
+          rows: [
+            [{ text: "h" }, { text: "two\nlines" }],
+            [{ text: "u", marks: [{ from: 0, to: 1, type: "underline" }] }],
+          ],
+        },
+      ],
+    }),
+  )
+  // Cells are one line, every row is as wide as the widest, and an all-null
+  // alignment is left out.
+  expect(page.blocks[0]).toEqual({
+    id: "aaaa",
+    rev: 1,
+    type: "table",
+    rows: [
+      [{ text: "h" }, { text: "two lines" }],
+      [{ text: "u", marks: [{ from: 0, to: 1, type: "underline" }] }, { text: "" }],
+    ],
+  })
+  expect(richMarkdown(page)).toBe("| h | two lines |\n| --- | --- |\n| u |  |")
+  // Marks inside cells count when converting to simple.
+  expect(losses(page)).toEqual(["underline"])
+})
+
 test("marks count code points, so Rust and TypeScript agree", () => {
   // "🙂" is one code point, two UTF-16 units and four UTF-8 bytes.
   const [block] = markdownToBlocks("🙂 **bold**")

@@ -569,4 +569,30 @@ test("rich pages: JSON blocks with revs, derived Markdown in git, and converting
   const toRich = await clone(personal)
   expect(toRich.log()[0]!.files.sort()).toEqual(["pages/rich/demo.json", "pages/rich/demo.md"])
   expect(await toRich.file("pages/rich/demo.md")).toContain("format: rich")
+
+  // A GFM table becomes a table block; moving it changes the order, not its rev.
+  const added = await api("PATCH", page, {
+    edits: [{ op: "insert", after: null, text: "| A | B |\n| --- | --: |\n| 1 | 2 |" }],
+  })
+  const table = added.json.blocks[0]
+  expect(table).toMatchObject({
+    type: "table",
+    rev: 1,
+    align: [null, "right"],
+    rows: [
+      [{ text: "A" }, { text: "B" }],
+      [{ text: "1" }, { text: "2" }],
+    ],
+  })
+  const last = added.json.blocks.at(-1).id
+  const moved = await api("PATCH", page, { edits: [{ op: "move", block: table.id, after: last }] })
+  expect(moved.json.blocks.map((b: any) => b.type)).toEqual([
+    "heading",
+    "paragraph",
+    "bullet",
+    "bullet",
+    "table",
+  ])
+  expect(moved.json.blocks.at(-1)).toMatchObject({ id: table.id, rev: 1 })
+  expect(moved.json.markdown).toEndWith("- b\n\n| A | B |\n| --- | --: |\n| 1 | 2 |")
 })

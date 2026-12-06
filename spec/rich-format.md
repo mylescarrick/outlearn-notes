@@ -48,7 +48,14 @@ for rich pages: the server writes a derived Markdown file next to each one, in t
 | `code` | `lang?`, `text` | a fenced block |
 | `rule` | | `---` |
 | `image` | `attachment`, `caption?`, `width?` (0–1 of the column) | `![caption](att:id)` |
-| `markdown` | `text` | the text as is (a table, HTML, anything else from a simple page) |
+| `table` | `align?`, `rows` | a GFM table; the first row is the header |
+| `markdown` | `text` | the text as is (HTML, anything else from a simple page) |
+
+A `table`'s `rows` is a list of rows, each a list of cells `{"text", "marks?"}` (marks as on text
+blocks). A cell is one line: writers turn a line break in a cell into a space. Every row has as
+many cells as the widest row (writers pad with `{"text": ""}`), and there is at least one row of
+one cell. `align` has one entry per column, `"left"`, `"center"`, `"right"` or `null`, and is left
+out when every entry is `null`. In the Markdown, a `|` in a cell is written `\|`, in code too.
 
 A reader keeps a block of an unknown `type` as it is and shows it as unsupported; the Markdown
 for it is a comment, `<!-- unsupported block: <type> -->`.
@@ -81,6 +88,7 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
 - `replace` takes the block as JSON in `value` (its `id` is kept and its `rev` goes up), or
   Markdown in `text`, which converts to one or more blocks (the first keeps the ID). Marks Markdown
   can't say are lost then, and the answer's `notes` say so.
+- `move` takes `block` and `after` (a block ID, or none for the top) and changes no `rev`.
 - `insert` takes blocks as JSON in `values`, or Markdown in `text`; they get new IDs and `rev` 1.
 - `replace` and `delete` may carry `rev`, or `expect` (the block's derived Markdown). A block that
   has moved on is a conflict, and nothing in the batch applies.
@@ -92,9 +100,11 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
 - **Simple → rich** is lossless: each simple block splits into one block per paragraph or list
   item (new IDs after the first), with the slice 4 parser's rules. A GFM task item becomes a
   `todo`; a numbered task item has no rich form and stays Markdown. A block it can't read (a
-  table, raw HTML) becomes a `markdown` block holding its text, shown as source.
+  numbered list starting past 1, raw HTML) becomes a `markdown` block holding its text, shown as
+  source. A GFM table becomes a `table`, unless a cell holds something marks can't say (an image,
+  HTML), when it stays Markdown.
 - **Rich → simple** writes the derived Markdown as the page and drops the `.json`. Underline,
-  colour, captions and widths are lost; the server lists what would be lost before it converts.
+  colour (in table cells too), captions and widths are lost; the server lists what would be lost before it converts.
 
 ## Fixtures
 

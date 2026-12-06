@@ -81,6 +81,8 @@ Markdown can't say (underline, colour); give the block as JSON in value to keep 
 committed to the Space's git history in batches; call save_version to commit now with a message.
 To-dos are Markdown task items (- [ ] / - [x]), or {"type":"todo","checked":true,...} on rich
 pages. Link to another page with [text](notes:<pageId>), or a "page" mark on rich pages.
+Tables are GFM tables, or {"type":"table","rows":[[{"text":"Head"}],[{"text":"Cell"}]]} on rich
+pages (the first row is the header). Reorder blocks with a move edit, {"op":"move","block","after"}.
 Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     },
   )

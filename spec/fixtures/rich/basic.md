@@ -18,6 +18,10 @@ const b = 2
 
 ![Diagram](att:at_5h2k8d0w)
 
-| a | b |
-| - | - |
-| 1 | 2 |
+3. three
+4. four
+
+| Slice | Blocks |
+| --- | --: |
+| **Tables** | a \| b |
+| pipe in `` `x\|y` `` | red |

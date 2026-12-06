@@ -9,5 +9,6 @@
 {"id":"f6a2","rev":1,"type":"todo","level":1,"text":"[ ] is text, not a box","marks":[{"from":0,"to":3,"type":"code"}]},
 {"id":"c3d5","rev":2,"type":"code","lang":"ts","text":"const a = 1\n\nconst b = 2"},
 {"id":"d4e6","rev":1,"type":"image","attachment":"at_5h2k8d0w","caption":"Diagram","width":0.6},
-{"id":"e5f7","rev":1,"type":"markdown","text":"| a | b |\n| - | - |\n| 1 | 2 |"}
+{"id":"e5f7","rev":1,"type":"markdown","text":"3. three\n4. four"},
+{"id":"e5f8","rev":3,"type":"table","align":[null,"right"],"rows":[[{"text":"Slice"},{"text":"Blocks"}],[{"text":"Tables","marks":[{"from":0,"to":6,"type":"bold"}]},{"text":"a | b"}],[{"text":"pipe in `x|y`","marks":[{"from":8,"to":13,"type":"code"}]},{"text":"red","marks":[{"from":0,"to":3,"type":"color","color":"#e05252"}]}]]}
 ]}

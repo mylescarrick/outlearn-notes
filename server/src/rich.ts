@@ -18,6 +18,9 @@ export type Mark =
   | { from: number; to: number; type: "page"; page: string }
 
 type Text = { text: string; marks?: Array<Mark> }
+// A table cell: one line of text with marks. The first row is the header.
+export type Cell = Text
+export type Align = "left" | "center" | "right" | null
 type Base = { id: string; rev: number }
 export type RichBlock = Base &
   (
@@ -29,6 +32,7 @@ export type RichBlock = Base &
     | { type: "code"; lang?: string; text: string }
     | { type: "rule" }
     | { type: "image"; attachment: string; caption?: string; width?: number }
+    | { type: "table"; align?: Array<Align>; rows: Array<Array<Cell>> }
     | { type: "markdown"; text: string }
     // A block from a newer writer, kept as is.
     | { type: string; [key: string]: unknown }
@@ -56,6 +60,8 @@ const KEY_ORDER = [
   "attachment",
   "caption",
   "width",
+  "align",
+  "rows",
   "text",
   "marks",
 ]
@@ -123,11 +129,38 @@ export function normalizeBlock(input: RichBlock): RichBlock {
     else delete b.marks
   }
   if (b.type === "code" && !b.lang) delete b.lang
+  if (b.type === "table") normalizeTable(b)
   if (b.type === "image") {
     if (!b.caption) delete b.caption
     if (typeof b.width !== "number" || b.width <= 0 || b.width >= 1) delete b.width
   }
   return b
+}
+
+// Rows of cells, all as wide as the widest row (at least one row of one
+// cell); a cell's line breaks become spaces, since GFM cells are one line.
+function normalizeTable(b: Record<string, unknown>) {
+  const rows = (Array.isArray(b.rows) ? b.rows : []).map((r) =>
+    (Array.isArray(r) ? r : []).map((c: Partial<Cell>) => {
+      const text = (typeof c?.text === "string" ? c.text : "").replace(/\r?\n/g, " ")
+      const marks = normalizeMarks(Array.isArray(c?.marks) ? c.marks : [], text).map(orderMark)
+      return marks.length > 0 ? { text, marks } : { text }
+    }),
+  )
+  if (rows.length === 0) rows.push([])
+  const width = Math.max(1, ...rows.map((r) => r.length))
+  for (const r of rows) while (r.length < width) r.push({ text: "" })
+  b.rows = rows
+  const align = (Array.isArray(b.align) ? b.align : []).slice(0, width)
+  const known = align.map((a) => (a === "left" || a === "center" || a === "right" ? a : null))
+  while (known.length < width) known.push(null)
+  if (known.some((a) => a !== null)) b.align = known
+  else delete b.align
+}
+
+const orderMark = (m: Mark): Mark => {
+  const { from, to, type, ...rest } = m as Mark & Record<string, unknown>
+  return { from, to, type, ...rest } as Mark
 }
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.floor(n)))
@@ -170,12 +203,7 @@ const ordered = (b: RichBlock) => {
   const obj = b as Record<string, unknown>
   for (const k of KEY_ORDER) if (obj[k] !== undefined) out[k] = obj[k]
   for (const k of Object.keys(obj)) if (!(k in out) && obj[k] !== undefined) out[k] = obj[k]
-  if (Array.isArray(out.marks)) {
-    out.marks = (out.marks as Array<Mark>).map((m) => {
-      const { from, to, type, ...rest } = m as Mark & Record<string, unknown>
-      return { from, to, type, ...rest }
-    })
-  }
+  if (Array.isArray(out.marks)) out.marks = (out.marks as Array<Mark>).map(orderMark)
   return out
 }
 
@@ -266,11 +294,25 @@ function blockMarkdown(b: RichBlock, counts: Array<number>): string {
       const i = b as { attachment: string; caption?: string }
       return `![${escapeText(i.caption ?? "")}](att:${i.attachment})`
     }
+    case "table":
+      return tableMarkdown(b as { align?: Array<Align>; rows: Array<Array<Cell>> })
     case "markdown":
       return String((b as { text: string }).text)
     default:
       return `<!-- unsupported block: ${b.type} -->`
   }
+}
+
+// A GFM table; the first row is the header.
+function tableMarkdown(t: { align?: Array<Align>; rows: Array<Array<Cell>> }): string {
+  const line = (cells: Array<string>) => `| ${cells.join(" | ")} |`
+  const [head = [], ...body] = t.rows
+  const rule = head.map((_, i) => {
+    const a = t.align?.[i]
+    return a === "left" ? ":--" : a === "center" ? ":-:" : a === "right" ? "--:" : "---"
+  })
+  const cell = (c: Cell) => inlineMarkdown(c.text, c.marks ?? [], false, true)
+  return [line(head.map(cell)), line(rule), ...body.map((r) => line(r.map(cell)))].join("\n")
 }
 
 const longestRun = (s: string, c: string) => {
@@ -289,7 +331,13 @@ type Delim = "bold" | "italic" | "strike" | `link:${string}` | `page:${string}`
 
 // Marks as Markdown: bold, italic, strike, code and links; underline and
 // colour drop out; page links become notes: links.
-export function inlineMarkdown(text: string, marks: Array<Mark>, heading = false): string {
+// In a table cell (`cell`), a `|` in code is escaped too, as GFM wants.
+export function inlineMarkdown(
+  text: string,
+  marks: Array<Mark>,
+  heading = false,
+  cell = false,
+): string {
   const chars = cps(text)
   const at = (i: number) => marks.filter((m) => m.from <= i && i < m.to)
   const delimsAt = (i: number): Array<Delim> =>
@@ -334,7 +382,10 @@ export function inlineMarkdown(text: string, marks: Array<Mark>, heading = false
     if (code(i)) {
       let j = i
       while (j < chars.length && code(j)) j++
-      const span = chars.slice(i, j).join("")
+      const span = chars
+        .slice(i, j)
+        .join("")
+        .replace(/\|/g, cell ? "\\|" : "|")
       const fence = "`".repeat(longestRun(span, "`") + 1)
       const pad = span.startsWith("`") || span.endsWith("`") ? " " : ""
       out += `${fence}${pad}${span}${pad}${fence}`
@@ -498,6 +549,13 @@ export function markdownToBlocks(markdown: string): Array<Draft> {
       case "thematicBreak":
         out.push({ type: "rule" } as Draft)
         break
+      case "table": {
+        const rows = node.children.map((r) => r.children.map((c) => asText(c)))
+        if (rows.every((r) => r.every((c) => c !== null))) {
+          out.push({ type: "table", align: node.align ?? [], rows } as Draft)
+        } else out.push(raw)
+        break
+      }
       default:
         out.push(raw)
     }
@@ -540,12 +598,16 @@ export function blocksFromMarkdown(markdown: string, taken: Set<string>): Array<
 export function losses(page: RichPage): Array<string> {
   const lost = new Set<string>()
   for (const b of page.blocks) {
-    for (const m of (b as { marks?: Array<Mark> }).marks ?? []) {
+    const cells = b.type === "table" ? (b as { rows: Array<Array<Cell>> }).rows.flat() : []
+    for (const m of [b as { marks?: Array<Mark> }, ...cells].flatMap((t) => t.marks ?? [])) {
       if (m.type === "underline") lost.add("underline")
       if (m.type === "color") lost.add("text colour")
     }
     if (b.type === "image" && (b as { width?: number }).width) lost.add("image widths")
-    if (!TEXT_TYPES.has(b.type) && !["code", "rule", "image", "markdown"].includes(b.type)) {
+    if (
+      !TEXT_TYPES.has(b.type) &&
+      !["code", "rule", "image", "table", "markdown"].includes(b.type)
+    ) {
       lost.add(`${b.type} blocks`)
     }
   }
