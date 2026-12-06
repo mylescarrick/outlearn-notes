@@ -54,8 +54,20 @@ test("Markdown blocks split into one rich block per paragraph or item", () => {
     { type: "quote", text: "q1", marks: [] },
     { type: "quote", text: "q2", marks: [] },
   ])
-  // A loose item with two paragraphs, a task list and HTML stay as Markdown.
-  for (const md of ["- a\n\n  more\n- b", "- [ ] todo", "<b>hi</b>"]) {
+  // To-dos keep their level and tick, under other list items too.
+  expect(markdownToBlocks("- [ ] buy *milk*\n   - [x] done\n- plain")).toEqual([
+    {
+      type: "todo",
+      level: 0,
+      checked: false,
+      text: "buy milk",
+      marks: [{ type: "italic", from: 4, to: 8 }],
+    },
+    { type: "todo", level: 1, checked: true, text: "done", marks: [] },
+    { type: "bullet", level: 0, text: "plain", marks: [] },
+  ])
+  // A loose item with two paragraphs, a numbered task and HTML stay as Markdown.
+  for (const md of ["- a\n\n  more\n- b", "1. [ ] todo", "<b>hi</b>"]) {
     expect(markdownToBlocks(md)).toEqual([{ type: "markdown", text: md }])
   }
 })

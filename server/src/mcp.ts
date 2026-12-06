@@ -79,6 +79,8 @@ each block with an ID, and on rich pages a rev; update_page can change single bl
 is safer than rewriting a long page. On a rich page, a block replaced with Markdown loses what
 Markdown can't say (underline, colour); give the block as JSON in value to keep it. Edits are saved at once and
 committed to the Space's git history in batches; call save_version to commit now with a message.
+To-dos are Markdown task items (- [ ] / - [x]), or {"type":"todo","checked":true,...} on rich
+pages. Link to another page with [text](notes:<pageId>), or a "page" mark on rich pages.
 Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     },
   )

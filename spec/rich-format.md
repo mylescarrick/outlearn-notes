@@ -28,8 +28,9 @@ for rich pages: the server writes a derived Markdown file next to each one, in t
 ]}
 ```
 
-- Blocks are a **flat list**. Nesting is a list item's `level` (0 to 3), as in the editor; there
-  are no child blocks.
+- Blocks are a **flat list**. Nesting is a list item's or to-do's `level` (0 to 3), as in the
+  editor; there are no child blocks. Consecutive bullets, numbered items and to-dos make one
+  Markdown list.
 - Every block has `id` (as in the simple format), `rev` (starts at 1, goes up by one each time
   the block changes; edits name the `rev` they were based on, see Edits) and `type`.
 - One block per paragraph or list item. A `\n` in `text` is a line break inside it.
@@ -42,6 +43,7 @@ for rich pages: the server writes a derived Markdown file next to each one, in t
 | `heading` | `level` 1–6, `text`, `marks?` | `#` × level |
 | `bullet` | `level` 0–3, `text`, `marks?` | `- `, indented 3 spaces per level |
 | `numbered` | `level` 0–3, `text`, `marks?` | `1. ` (numbered in order) |
+| `todo` | `level` 0–3, `checked?` (only `true` is written), `text`, `marks?` | `- [ ] ` or `- [x] `, indented as bullets |
 | `quote` | `text`, `marks?` | `> ` |
 | `code` | `lang?`, `text` | a fenced block |
 | `rule` | | `---` |
@@ -88,7 +90,8 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
 ## Converting
 
 - **Simple → rich** is lossless: each simple block splits into one block per paragraph or list
-  item (new IDs after the first), with the slice 4 parser's rules. A block it can't read (a
+  item (new IDs after the first), with the slice 4 parser's rules. A GFM task item becomes a
+  `todo`; a numbered task item has no rich form and stays Markdown. A block it can't read (a
   table, raw HTML) becomes a `markdown` block holding its text, shown as source.
 - **Rich → simple** writes the derived Markdown as the page and drops the `.json`. Underline,
   colour, captions and widths are lost; the server lists what would be lost before it converts.

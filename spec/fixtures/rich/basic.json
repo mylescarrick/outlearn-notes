@@ -5,6 +5,8 @@
 {"id":"b2e4","rev":1,"type":"bullet","text":"one"},
 {"id":"b2e5","rev":1,"type":"bullet","level":1,"text":"nested *star*"},
 {"id":"b2e6","rev":1,"type":"bullet","text":"two"},
+{"id":"f6a1","rev":2,"type":"todo","checked":true,"text":"Ship slice 5"},
+{"id":"f6a2","rev":1,"type":"todo","level":1,"text":"[ ] is text, not a box","marks":[{"from":0,"to":3,"type":"code"}]},
 {"id":"c3d5","rev":2,"type":"code","lang":"ts","text":"const a = 1\n\nconst b = 2"},
 {"id":"d4e6","rev":1,"type":"image","attachment":"at_5h2k8d0w","caption":"Diagram","width":0.6},
 {"id":"e5f7","rev":1,"type":"markdown","text":"| a | b |\n| - | - |\n| 1 | 2 |"}

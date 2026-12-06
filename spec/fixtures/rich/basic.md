@@ -7,6 +7,8 @@ See the [plan](notes:pg_zz99yy88) and [example.com](https://example.com).
 - one
    - nested \*star\*
 - two
+- [x] Ship slice 5
+   - [ ] `[ ]` is text, not a box
 
 ```ts
 const a = 1

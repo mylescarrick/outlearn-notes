@@ -24,6 +24,7 @@ export type RichBlock = Base &
     | ({ type: "paragraph" } & Text)
     | ({ type: "heading"; level: number } & Text)
     | ({ type: "bullet" | "numbered"; level?: number } & Text)
+    | ({ type: "todo"; level?: number; checked?: boolean } & Text)
     | ({ type: "quote" } & Text)
     | { type: "code"; lang?: string; text: string }
     | { type: "rule" }
@@ -44,12 +45,13 @@ export type RichPage = {
 }
 
 const MARK_TYPES = ["bold", "italic", "strike", "code", "underline", "link", "color", "page"]
-const TEXT_TYPES = new Set(["paragraph", "heading", "bullet", "numbered", "quote"])
+const TEXT_TYPES = new Set(["paragraph", "heading", "bullet", "numbered", "todo", "quote"])
 const KEY_ORDER = [
   "id",
   "rev",
   "type",
   "level",
+  "checked",
   "lang",
   "attachment",
   "caption",
@@ -102,10 +104,14 @@ export function normalizeBlock(input: RichBlock): RichBlock {
   const b = { ...input } as Record<string, unknown> & RichBlock
   b.rev = typeof b.rev === "number" && b.rev >= 1 ? Math.floor(b.rev) : 1
   if (b.type === "heading") b.level = clamp(Number(b.level) || 1, 1, 6)
-  if (b.type === "bullet" || b.type === "numbered") {
+  if (b.type === "bullet" || b.type === "numbered" || b.type === "todo") {
     const level = clamp(Number(b.level) || 0, 0, 3)
     if (level === 0) delete b.level
     else b.level = level
+  }
+  if (b.type === "todo") {
+    if (b.checked === true) b.checked = true
+    else delete b.checked
   }
   if (TEXT_TYPES.has(b.type)) {
     b.text = typeof b.text === "string" ? b.text : ""
@@ -196,7 +202,7 @@ export function richMarkdownBlocks(page: RichPage): Array<{ id: string; text: st
   let counts: Array<number> = []
   for (const b of page.blocks) {
     const kind =
-      b.type === "bullet" || b.type === "numbered"
+      b.type === "bullet" || b.type === "numbered" || b.type === "todo"
         ? "list"
         : b.type === "quote"
           ? "quote"
@@ -230,11 +236,19 @@ function blockMarkdown(b: RichBlock, counts: Array<number>): string {
     case "heading":
       return `${"#".repeat(t.level ?? 1)} ${inline()}`
     case "bullet":
-    case "numbered": {
+    case "numbered":
+    case "todo": {
       const level = t.level ?? 0
       counts.length = level + 1
       counts[level] = (counts[level] ?? 0) + 1
-      const marker = b.type === "bullet" ? "- " : `${counts[level]}. `
+      const marker =
+        b.type === "numbered"
+          ? `${counts[level]}. `
+          : b.type === "todo"
+            ? (b as { checked?: boolean }).checked
+              ? "- [x] "
+              : "- [ ] "
+            : "- "
       // Continuation lines sit under the item's text.
       const indent = "   ".repeat(level)
       return `${indent}${marker}${inline().replace(/\n/g, `\n${indent}${" ".repeat(marker.length)}`)}`
@@ -422,12 +436,15 @@ export function markdownToBlocks(markdown: string): Array<Draft> {
   const list = (n: Extract<RootContent, { type: "list" }>, level: number): Array<Draft> | null => {
     const items: Array<Draft> = []
     for (const item of n.children) {
-      if (item.checked !== null && item.checked !== undefined) return null
+      // A task item is a to-do; a numbered one has no rich form.
+      const task = item.checked === true || item.checked === false
+      if (task && n.ordered) return null
       const [first, ...rest] = item.children
       if (first?.type !== "paragraph" || level > 3) return null
       const t = asText(first)
       if (!t) return null
-      items.push({ type: n.ordered ? "numbered" : "bullet", level, ...t } as Draft)
+      if (task) items.push({ type: "todo", level, checked: item.checked, ...t } as Draft)
+      else items.push({ type: n.ordered ? "numbered" : "bullet", level, ...t } as Draft)
       for (const child of rest) {
         if (child.type !== "list") return null
         const nested = list(child, level + 1)
