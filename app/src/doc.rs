@@ -6,8 +6,13 @@
 //!
 //! A block's content is its JSON without `id` and `rev`, normalized as the
 //! server writes it, so comparing contents tells whether a block changed.
+//!
+//! The editor has no to-do line, so a to-do is a paragraph that starts with
+//! a checkbox pill (an atomic chip, [`todo_pill`]); a page link is a pill
+//! whose id is `page:<page id>`.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::{Block, Mark, MarkRange, TextEdit};
 use serde_json::{Map, Value, json};
@@ -19,7 +24,7 @@ use crate::rich::{Base, Doc};
 /// Markdown blocks, code with a language, kinds it doesn't know).
 pub fn editable(b: &api::Block) -> bool {
     match b.kind() {
-        "paragraph" | "heading" | "bullet" | "numbered" | "quote" | "rule" => true,
+        "paragraph" | "heading" | "bullet" | "numbered" | "todo" | "quote" | "rule" => true,
         "code" => !b.rest.contains_key("lang"),
         _ => false,
     }
@@ -31,7 +36,7 @@ pub fn content(b: &api::Block) -> Value {
     map.remove("rev");
     let texty = matches!(
         b.kind(),
-        "paragraph" | "heading" | "bullet" | "numbered" | "quote" | "code" | "markdown"
+        "paragraph" | "heading" | "bullet" | "numbered" | "todo" | "quote" | "code" | "markdown"
     );
     if texty || !b.text.is_empty() {
         map.insert("text".into(), b.text.clone().into());
@@ -84,7 +89,7 @@ fn mark_of(m: &Value) -> Option<Mark> {
         "code" => Mark::Code,
         "underline" => Mark::Underline,
         "link" => Mark::Link(m.get("url")?.as_str()?.into()),
-        "page" => Mark::Link(format!("notes:{}", m.get("page")?.as_str()?)),
+        "page" => Mark::Pill(format!("page:{}", m.get("page")?.as_str()?)),
         "color" => Mark::Color(m.get("color")?.as_str()?.into()),
         _ => return None,
     })
@@ -102,6 +107,11 @@ fn json_of(m: &Mark) -> Option<Map<String, Value>> {
             Some(page) => ("page", Some(("page", page.to_string()))),
             None => ("link", Some(("url", url.clone()))),
         },
+        // A to-do's checkbox is the block's type, not a mark.
+        Mark::Pill(id) => (
+            "page",
+            Some(("page", id.strip_prefix("page:")?.to_string())),
+        ),
         Mark::Color(c) => ("color", Some(("color", c.to_lowercase()))),
         _ => return None,
     };
@@ -110,6 +120,54 @@ fn json_of(m: &Mark) -> Option<Map<String, Value>> {
         out.insert(k.into(), v.into());
     }
     Some(out)
+}
+
+/// A to-do's checkbox: whether it's ticked and the to-do's level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Todo {
+    pub checked: bool,
+    pub level: u8,
+}
+
+/// Pill ids must be unique in an editor, so a click finds its own checkbox.
+static NEXT_TODO: AtomicUsize = AtomicUsize::new(0);
+
+/// A to-do checkbox pill: its id (`todo:<checked>:<level>:<n>`) and label,
+/// indented by its level.
+pub fn todo_pill(todo: Todo) -> (String, String) {
+    let n = NEXT_TODO.fetch_add(1, Ordering::Relaxed);
+    let id = format!("todo:{}:{}:{n}", u8::from(todo.checked), todo.level);
+    let label = format!(
+        "{}{}",
+        "\u{2003}\u{2003}".repeat(todo.level as usize),
+        if todo.checked { "\u{2611}" } else { "\u{2610}" }
+    );
+    (id, label)
+}
+
+/// The to-do a pill id names, if it's a checkbox.
+pub fn todo_of(id: &str) -> Option<Todo> {
+    let mut parts = id.strip_prefix("todo:")?.split(':');
+    let checked = parts.next()? == "1";
+    let level = parts.next()?.parse().ok()?;
+    Some(Todo { checked, level })
+}
+
+/// The checkbox pill starting at byte `line_start`, if that line is a to-do.
+fn todo_at(marks: &[MarkRange], line_start: usize) -> Option<(Todo, Range<usize>)> {
+    marks.iter().find_map(|m| match &m.mark {
+        Mark::Pill(id) if m.start == line_start => Some((todo_of(id)?, m.range())),
+        _ => None,
+    })
+}
+
+/// The to-do whose checkbox starts the editor line holding byte `at`, with
+/// the checkbox's range.
+pub fn todo_line(edit: &TextEdit, at: usize) -> Option<(Todo, Range<usize>)> {
+    let start = edit.text[..at.min(edit.text.len())]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    todo_at(edit.marks(), start)
 }
 
 /// A run's blocks (contents, as from [`content`]) as editor lines.
@@ -130,6 +188,20 @@ pub fn doc_of(blocks: &[Value]) -> Doc {
             }
             doc.blocks.push(kind);
         }
+        let start = match v.get("type").and_then(Value::as_str) {
+            Some("todo") => {
+                let todo = Todo {
+                    checked: v.get("checked").and_then(Value::as_bool) == Some(true),
+                    level: v.get("level").and_then(Value::as_u64).unwrap_or(0).min(3) as u8,
+                };
+                let (id, label) = todo_pill(todo);
+                doc.text.push_str(&label);
+                doc.marks
+                    .push(MarkRange::new(start..start + label.len(), Mark::Pill(id)));
+                start + label.len()
+            }
+            _ => start,
+        };
         doc.text.push_str(text);
         for m in v
             .get("marks")
@@ -163,6 +235,7 @@ pub fn editor(doc: &Doc) -> TextEdit {
             Mark::Strike,
             Mark::Code,
             Mark::Link(String::new()),
+            Mark::Pill(String::new()),
         ])
         .allow_color(true)
         .allow_blocks(crate::rich::ALLOWED_BLOCKS);
@@ -179,7 +252,11 @@ pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
         let range = start..start + line.len();
         start = range.end + 1;
         let kind = doc.blocks.get(i).copied().unwrap_or(Block::Paragraph);
-        let soft = doc.soft.contains(&(i as u32));
+        let todo = (kind == Block::Paragraph)
+            .then(|| todo_at(&doc.marks, range.start))
+            .flatten();
+        // A checkbox starts a to-do, so its line never continues the one above.
+        let soft = doc.soft.contains(&(i as u32)) && todo.is_none();
         let last_kind = out.last().map(|(v, _, _)| block_kind(v));
         let joins = matches!(out.last(), Some((_, lines, _)) if lines.end == i)
             && ((kind == Block::Code && last_kind == Some(Block::Code))
@@ -202,6 +279,18 @@ pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
             Block::Rule => ("rule", None),
             _ => ("paragraph", None),
         };
+        if let Some((todo, pill)) = todo {
+            v.insert("type".into(), "todo".into());
+            if todo.level > 0 {
+                v.insert("level".into(), todo.level.into());
+            }
+            if todo.checked {
+                v.insert("checked".into(), true.into());
+            }
+            v.insert("text".into(), doc.text[pill.end..range.end].into());
+            out.push((Value::Object(v), i..i + 1, pill.end..range.end));
+            continue;
+        }
         if kind == Block::Paragraph && line.trim().is_empty() {
             continue;
         }
@@ -379,7 +468,9 @@ mod tests {
                 "paragraph",
                 "bullet",
                 "bullet",
-                "bullet"
+                "bullet",
+                "todo",
+                "todo"
             ],
             "the image, the table and code with a language stay objects"
         );
@@ -392,6 +483,30 @@ mod tests {
             .find(|m| matches!(&m.mark, Mark::Color(_)))
             .unwrap();
         assert_eq!(&doc.text[red.start..red.end], "red");
+        // A to-do starts with its checkbox, a page link is a chip, and a to-do
+        // whose text starts with "[ ]" keeps it as text.
+        let pills: Vec<(&str, &str)> = doc
+            .marks
+            .iter()
+            .filter_map(|m| Some((&doc.text[m.range()], m.mark.pill_id()?)))
+            .collect();
+        assert_eq!(pills[0], ("plan", "page:pg_zz99yy88"));
+        assert_eq!(
+            todo_of(pills[1].1),
+            Some(Todo {
+                checked: true,
+                level: 0
+            })
+        );
+        assert_eq!(pills[1].0, "\u{2611}");
+        assert_eq!(
+            todo_of(pills[2].1),
+            Some(Todo {
+                checked: false,
+                level: 1
+            })
+        );
+        assert!(doc.text.contains("\u{2610}[ ] is text"));
         // Through the editor itself, which drops marks a field doesn't allow.
         let back: Vec<Value> = blocks_of(&Doc::of(&editor(&doc)))
             .into_iter()
@@ -457,7 +572,7 @@ mod tests {
                     rev: 4,
                 },
                 api::Edit::InsertBlocks {
-                    after: Some("b2e6".into()),
+                    after: Some("f6a2".into()),
                     values: vec![json!({"type": "paragraph", "text": "Added"})],
                 },
             ]

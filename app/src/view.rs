@@ -3,12 +3,14 @@
 //! formatting bar, and objects (images, tables…) rendered as Markdown.
 
 use rune::{
-    Block, Cx, El, FileDialogOptions, Key, Mark, ScrollSpec, TextEdit, Tx, col, el, row, text,
+    Block, Color, Cx, El, Key, Mark, PillStyle, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx,
+    col, el, row, text,
 };
 use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput, glyphs};
 
-use crate::{Editing, Load, Phase, Run, Segment, Source, State};
+use crate::slash::Trigger;
+use crate::{Editing, Load, Phase, Run, Segment, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
@@ -343,7 +345,7 @@ fn main(s: &State, k: &Kit) -> El {
             }
             for segment in &s.segments {
                 column = column.child(match segment {
-                    Segment::Run(run) => run_view(run, editable, k),
+                    Segment::Run(run) => run_view(run, editable, s, k),
                     Segment::Object(block) if block.kind() == "image" => {
                         image_view(block, editable, s, k)
                     }
@@ -385,7 +387,7 @@ fn main(s: &State, k: &Kit) -> El {
             if editable {
                 // Images dropped anywhere on the page go in after the caret's block.
                 page.on_drop_files(|s: &mut State, files, _| {
-                    s.upload(files.iter().cloned().map(Source::File).collect())
+                    s.upload(files.iter().cloned().map(crate::Source::File).collect())
                 })
             } else {
                 page
@@ -499,18 +501,7 @@ fn format_bar(s: &State, k: &Kit) -> El {
             Button::new("Insert image")
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::GhostMuted)
-                .on_press_tx(|_: &mut State, tx: &mut Tx| {
-                    let options = FileDialogOptions {
-                        title: "Insert image".into(),
-                        ..Default::default()
-                    }
-                    .filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg"]);
-                    tx.open_file(options, |s: &mut State, result, _| {
-                        if let Ok(Some(path)) = result {
-                            s.upload(vec![Source::File(path)]);
-                        }
-                    });
-                })
+                .on_press_tx(|_: &mut State, tx: &mut Tx| crate::pick_image(tx))
                 .build(k)
                 .key("insert-image"),
         )
@@ -566,39 +557,138 @@ fn link_field(link: &TextEdit, k: &Kit) -> El {
         .pb(6.0)
 }
 
-/// A run of text blocks in one rich editor; read-only for viewers.
-fn run_view(run: &Run, editable: bool, k: &Kit) -> El {
+/// A run of text blocks in one rich editor; read-only for viewers. It's
+/// rune-kit's plain `TextArea` built by hand, so the `/` menu can open in a
+/// gap under the caret's line (`line_widget`), which needs the field itself.
+fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
     let key = run.key;
-    TextArea::new(&run.edit)
-        .plain()
-        .placeholder(if editable {
-            "Write here. Markdown shortcuts work: #, -, 1., >, ```"
-        } else {
-            ""
+    let c = &k.c;
+    let style = TextStyle {
+        line_height: (13.0f32 * 1.35 * 2.0).round() / 2.0,
+        ..k.ty.ui
+    };
+    let (accent, muted) = (c.text_accent, c.text_muted);
+    let mut field = rune::text_input(&run.edit, style)
+        .key(format!("run/{key}"))
+        .color(c.text_base)
+        .rich_style(RichStyle {
+            link: c.text_accent,
+            code_fg: None,
+            code_bg: c.layer_03,
+            code_block_bg: c.layer_02,
+            quote_bar: c.border_strong,
+            marker: Some(c.text_muted),
         })
-        .auto_grow(1, 100_000)
-        .width(None)
+        .placeholder(
+            if editable {
+                "Write here, or type / for blocks and [[ to link a page."
+            } else {
+                ""
+            },
+            c.text_faint,
+        )
+        .caret(c.text_base, k.selection())
         .read_only(!editable)
+        // Checkboxes read as part of the line; page links as chips.
+        .pill_style(move |id| {
+            if id.starts_with("todo:") {
+                PillStyle::new().bg(Color::TRANSPARENT).fg(muted)
+            } else {
+                PillStyle::new()
+                    .bg(accent.alpha(0.15))
+                    .fg(accent)
+                    .radius(4.0)
+            }
+        })
+        .on_pill_press(move |s: &mut State, id, _, tx: &mut Tx| s.pill_pressed(key, id, tx.clock()))
         .on_edit(move |s: &mut State| s.run_edit(key))
-        .on_change(move |s: &mut State, tx: &mut Tx| s.changed(key, tx.clock()))
+        .on_input_change(move |s: &mut State, tx: &mut Tx| s.changed(key, tx.clock()))
         .on_submit(move |s: &mut State, tx: &mut Tx| s.new_paragraph(key, tx.clock()))
         .on_focus_change(move |s: &mut State, focused, _| {
             if focused {
                 s.active = Some(key);
             }
         })
-        .on_blur(move |s: &mut State, _| s.leave(key))
-        .on_key(|s: &mut State, ev, _| {
-            if ev.is_command('s') {
-                s.save_now();
-                return true;
-            }
-            false
-        })
+        .on_focus_lost(move |s: &mut State, _| s.leave(key))
+        .on_input_key(move |s: &mut State, ev, tx: &mut Tx| s.run_key(key, ev, tx))
         .on_input_paste(|s: &mut State, content, _| s.paste(content))
-        .build(k)
-        .key(format!("run/{key}"))
+        .w_full();
+    if let Some((at, rows, menu)) = menu_view(s, key, k) {
+        field = field.line_widget(at, rows as f32 * MENU_ROW + 14.0, menu);
+    }
+    col()
+        .key(format!("runbox/{key}"))
+        .role("textbox")
         .w_full()
+        .padding(8.0)
+        .child(rune::auto_grow(field, 1, 100_000))
+}
+
+const MENU_ROW: f32 = 28.0;
+
+/// The `/` menu or `[[` page picker open in run `key`: the byte it opens
+/// under, its rows, and the menu.
+fn menu_view(s: &State, key: usize, k: &Kit) -> Option<(usize, usize, El)> {
+    let (run, query) = s.menu()?;
+    if run != key {
+        return None;
+    }
+    let c = &k.c;
+    let labels: Vec<String> = match query.trigger {
+        Trigger::Blocks => s
+            .menu_items(&query)
+            .iter()
+            .map(|i| i.label.to_string())
+            .collect(),
+        Trigger::Pages => s
+            .menu_pages(&query)
+            .iter()
+            .map(|p| p.title.clone())
+            .collect(),
+    };
+    let empty = match query.trigger {
+        Trigger::Blocks => "No block matches",
+        Trigger::Pages => "No page matches",
+    };
+    let rows = labels.len().max(1);
+    let sel = s.menu_sel.min(rows - 1);
+    let mut list = col()
+        .key("menu")
+        .w(280.0)
+        .padding(4.0)
+        .radius(8.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base);
+    if labels.is_empty() {
+        list = list.child(
+            row()
+                .h(MENU_ROW)
+                .px(8.0)
+                .center_y()
+                .child(text(empty).font(k.ty.small).color(c.text_faint)),
+        );
+    }
+    for (i, label) in labels.into_iter().enumerate() {
+        list = list.child(
+            row()
+                .key(format!("menu/{i}"))
+                .role("menuitem")
+                .label(label.clone())
+                .h(MENU_ROW)
+                .px(8.0)
+                .radius(4.0)
+                .center_y()
+                .fill(if i == sel {
+                    c.layer_03
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(c.layer_02)
+                .child(text(label).font(k.ty.ui).color(c.text_base).truncate())
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.menu_choose(i, tx)),
+        );
+    }
+    Some((query.range.end, rows, row().w_full().pt(4.0).child(list)))
 }
 
 /// A block the rich editor can't show, as Markdown with its images; for an

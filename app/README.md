@@ -20,6 +20,15 @@ and Full widths. Edits go back as the blocks that changed, each checked against 
 **Make simple** in the toolbar converts a page to Markdown, but first says what it would lose
 (colour, underline, image widths) and asks; **Make rich** converts back.
 
+**`/`** at a line's start (or after a space) opens a menu of blocks to make: headings, lists,
+to-do, quote, code, divider, image and a page link; type to filter, arrows and Return to pick,
+Escape to close. **`[[`** opens a picker of the Space's pages and puts the page in as a chip; a
+click on the chip opens it, once unsaved edits have landed. On a simple page the link goes in as
+Markdown, `[title](notes:<page id>)`. **To-dos** (rich pages): `/to-do`, or `[] ` at a line's
+start; click the box to tick it, Tab and Shift-Tab nest it, Return starts the next one and Return
+on an empty one ends the list. In the editor a to-do is a paragraph that starts with a checkbox
+chip, and a page link is a chip too: Rune's atomic `Mark::Pill`, which the caret steps over.
+
 Blocks the editor can't show that way (images, tables, code with a language, a list item with two
 paragraphs) render as they are, and a click edits their Markdown source; Escape discards.
 
@@ -68,14 +77,14 @@ Debug builds have Rune's headless tooling. The scenes use sample data and stay o
 and the Keychain:
 
 ```sh
-cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, rich-page, convert-refused, editing, uploading, conflict, signed-out, signing-in, loading
+cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, rich-page, slash-menu, page-picker, convert-refused, editing, uploading, conflict, signed-out, signing-in, loading
 cargo test -p notes-app
 ```
 
 ## Not yet
 
-- Page links as chips, to-dos, tables, a `/` menu and dragging blocks to reorder (see the plan
-  document). Tables and code with a language still edit as Markdown source.
+- Tables and dragging blocks to reorder (see the plan document). Tables and code with a language
+  still edit as Markdown source. Page links stay within a Space.
 - A Rust page-format parser: the server returns pages as blocks with IDs and splits new text
   itself. It's needed once the app edits offline or richly.
 - Moving blocks, renaming pages, and attachments (`att:` images show as a missing image).

@@ -16,6 +16,7 @@
 mod api;
 mod doc;
 mod rich;
+mod slash;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -24,12 +25,14 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use rune::{
-    AppSpec, Block, Chrome, ClipboardContent, Image, ImageCache, KeyEvent, TextEdit, Tx, Waker,
+    AppSpec, Block, Chrome, ClipboardContent, Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker,
 };
 use rune_kit::shell::PaneState;
 
 use api::{Api, Edit, Me, Page, PageSummary, Space};
+use doc::Todo;
 use rich::Base;
+use slash::{Action, Trigger};
 
 /// Seconds after typing stops before a run saves.
 const SAVE_AFTER: f64 = 1.2;
@@ -181,6 +184,13 @@ pub struct State {
     stale: bool,
     /// A new page is being created; another press waits for it.
     creating: bool,
+    /// The row picked in the `/` menu or `[[` picker.
+    pub menu_sel: usize,
+    /// Where Escape closed a menu (its run and where its query starts), so
+    /// it stays closed while that query is typed on.
+    menu_closed: Option<(usize, usize)>,
+    /// A page link was clicked: open the page once unsaved edits have landed.
+    open_due: Option<(String, String)>,
     /// The last save's outcome, shown above the page.
     pub notice: Option<String>,
     /// Files uploading.
@@ -231,6 +241,9 @@ fn init() -> State {
         convert_refused: None,
         stale: false,
         creating: false,
+        menu_sel: 0,
+        menu_closed: None,
+        open_due: None,
         notice: None,
         uploads: Vec::new(),
         images: HashMap::new(),
@@ -520,14 +533,204 @@ impl State {
     pub fn changed(&mut self, key: usize, clock: f64) {
         if let Some(run) = self.run_mut(key) {
             rich::shortcuts(&mut run.edit);
+            if run.rich {
+                todo_shortcut(&mut run.edit);
+            }
             run.changed = Some(clock);
         }
+        self.menu_sel = 0;
+    }
+
+    /// The `/` menu or `[[` picker open in the active run: its key and query.
+    pub fn menu(&self) -> Option<(usize, slash::Query)> {
+        let key = self.active?;
+        if !self.can_edit() {
+            return None;
+        }
+        let query = slash::query(&self.run(key)?.edit)?;
+        (self.menu_closed != Some((key, query.range.start))).then_some((key, query))
+    }
+
+    fn rich_page(&self) -> bool {
+        matches!(&self.page, Some(Load::Ready(page)) if page.is_rich())
+    }
+
+    pub fn menu_items(&self, query: &slash::Query) -> Vec<&'static slash::Item> {
+        slash::items(self.rich_page(), &query.text)
+    }
+
+    /// Pages in the Space shown to link to, but the page itself.
+    pub fn menu_pages(&self, query: &slash::Query) -> Vec<&PageSummary> {
+        let Some((space, page)) = &self.selected else {
+            return vec![];
+        };
+        match self.pages.get(space) {
+            Some(Load::Ready(pages)) => slash::pages(pages, &query.text, page),
+            _ => vec![],
+        }
+    }
+
+    /// A key in a run, before its editor: the menu's keys while it's open,
+    /// Tab and Shift-Tab on a to-do, and ⌘S.
+    pub fn run_key(&mut self, key: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.is_command('s') {
+            self.save_now();
+            return true;
+        }
+        if let Some((run, query)) = self.menu()
+            && run == key
+        {
+            let n = match query.trigger {
+                Trigger::Blocks => self.menu_items(&query).len(),
+                Trigger::Pages => self.menu_pages(&query).len(),
+            };
+            let sel = self.menu_sel.min(n.saturating_sub(1));
+            match ev.key {
+                Key::Down if n > 0 => self.menu_sel = (sel + 1) % n,
+                Key::Up if n > 0 => self.menu_sel = (sel + n - 1) % n,
+                Key::Enter | Key::Tab if n > 0 => self.menu_choose(sel, tx),
+                Key::Escape => self.menu_closed = Some((key, query.range.start)),
+                _ => return false,
+            }
+            return true;
+        }
+        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt {
+            return self.indent_todo(key, if ev.mods.shift { -1 } else { 1 }, tx.clock());
+        }
+        false
+    }
+
+    /// Row `i` of the open menu: a block to make, or a page to link.
+    pub fn menu_choose(&mut self, i: usize, tx: &mut Tx) {
+        let Some((key, query)) = self.menu() else {
+            return;
+        };
+        let picked = match query.trigger {
+            Trigger::Blocks => self.menu_items(&query).get(i).map(|item| Err(item.action)),
+            Trigger::Pages => self
+                .menu_pages(&query)
+                .get(i)
+                .map(|p| Ok((p.id.clone(), p.title.clone()))),
+        };
+        let Some(picked) = picked else {
+            return;
+        };
+        let Some(run) = self.run_mut(key) else {
+            return;
+        };
+        let (rich, e) = (run.rich, &mut run.edit);
+        let range = query.range.clone();
+        match picked {
+            Ok((id, title)) if rich => e.replace_with_pill(range, format!("page:{id}"), &title),
+            // A simple page links in Markdown: [title](notes:<id>).
+            Ok((id, title)) => {
+                e.set_selection(range.start, range.end);
+                e.insert(&title);
+                let mut marks = e.marks().to_vec();
+                let end = range.start + title.len();
+                marks.push(rune::MarkRange::new(
+                    range.start..end,
+                    rune::Mark::Link(format!("notes:{id}")),
+                ));
+                e.set_marks(marks);
+                e.set_caret(end);
+            }
+            Err(action) => {
+                e.set_selection(range.start, range.end);
+                e.insert("");
+                match action {
+                    Action::Block(b) => {
+                        if let Some((_, pill)) = doc::todo_line(e, e.focus) {
+                            let caret = e.focus - pill.len();
+                            e.set_selection(pill.start, pill.end);
+                            e.insert("");
+                            e.set_caret(caret);
+                        }
+                        e.set_block(b);
+                    }
+                    Action::Todo => make_todo(e, 0),
+                    Action::Rule => e.insert_rule(),
+                    Action::Image => pick_image(tx),
+                    Action::PageLink => e.insert("[["),
+                }
+            }
+        }
+        run.changed = Some(tx.clock());
+        self.menu_sel = 0;
+        self.focus_due = Some(format!("run/{key}"));
+    }
+
+    /// A pill clicked in run `key`: a checkbox ticks, a page link opens.
+    pub fn pill_pressed(&mut self, key: usize, id: &str, clock: f64) -> bool {
+        if let Some(todo) = doc::todo_of(id) {
+            if !self.can_edit() {
+                return true;
+            }
+            let found = self
+                .run(key)
+                .and_then(|run| run.edit.pills().find(|(_, p)| *p == id).map(|(r, _)| r));
+            if let (Some(range), Some(run)) = (found, self.run_mut(key)) {
+                let (anchor, focus) = (run.edit.anchor, run.edit.focus);
+                let (id, label) = doc::todo_pill(Todo {
+                    checked: !todo.checked,
+                    ..todo
+                });
+                // ☐ and ☑ are the same length, so the caret stays put.
+                run.edit.replace_with_pill(range, id, &label);
+                run.edit.set_selection(anchor, focus);
+                run.changed = Some(clock);
+            }
+            return true;
+        }
+        let (Some(page), Some((space, _))) = (id.strip_prefix("page:"), self.selected.clone())
+        else {
+            return false;
+        };
+        for segment in &mut self.segments {
+            if let Segment::Run(run) = segment
+                && run.changed.is_some()
+            {
+                run.changed = Some(NOW);
+            }
+        }
+        self.open_due = Some((space, page.to_string()));
+        true
+    }
+
+    /// Tab or Shift-Tab on a to-do: its level, 0 to 3.
+    fn indent_todo(&mut self, key: usize, by: i8, clock: f64) -> bool {
+        let Some(run) = self.run_mut(key) else {
+            return false;
+        };
+        let caret = run.edit.focus;
+        let Some((todo, pill)) = doc::todo_line(&run.edit, caret) else {
+            return false;
+        };
+        let level = (todo.level as i8 + by).clamp(0, 3) as u8;
+        if level != todo.level {
+            let (id, label) = doc::todo_pill(Todo { level, ..todo });
+            let after = caret.saturating_sub(pill.end);
+            run.edit.replace_with_pill(pill.clone(), id, &label);
+            run.edit.set_caret(pill.start + label.len() + after);
+            run.changed = Some(clock);
+        }
+        true
     }
 
     /// Return in a run's paragraph. Rune's rich fields submit there (a chat
     /// composer sends); a page starts a new paragraph, as Option-Return does.
     pub fn new_paragraph(&mut self, key: usize, clock: f64) {
         if let Some(run) = self.run_mut(key) {
+            // Return on an empty to-do ends the list, as in other editors.
+            let todo = doc::todo_line(&run.edit, run.edit.focus);
+            if let Some((_, pill)) = &todo
+                && run.edit.text[pill.end..].split('\n').next() == Some("")
+            {
+                run.edit.set_selection(pill.start, pill.end);
+                run.edit.insert("");
+                run.changed = Some(clock);
+                return;
+            }
             let alt = rune::Mods {
                 alt: true,
                 ..rune::Mods::default()
@@ -539,6 +742,12 @@ impl State {
                 },
                 None,
             );
+            // A to-do's next line is a to-do too.
+            if let Some((todo, _)) = todo
+                && doc::todo_line(&run.edit, run.edit.focus).is_none()
+            {
+                make_todo(&mut run.edit, todo.level);
+            }
             run.changed = Some(clock);
         }
     }
@@ -1314,6 +1523,59 @@ pub fn attachment_srcs(markdown: &str) -> Vec<String> {
         .collect()
 }
 
+/// Makes the caret's line a to-do at `level`: a paragraph with a checkbox.
+fn make_todo(e: &mut TextEdit, level: u8) {
+    let caret = e.focus;
+    if doc::todo_line(e, caret).is_some() {
+        return;
+    }
+    let start = e.text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    e.set_block(Block::Paragraph);
+    let (id, label) = doc::todo_pill(Todo {
+        checked: false,
+        level,
+    });
+    e.set_caret(start);
+    e.insert_pill(id, &label);
+    e.set_caret(caret + label.len());
+}
+
+/// `[] ` or `[ ] ` typed at a line's start makes it a to-do, as `- ` makes a
+/// bullet.
+fn todo_shortcut(e: &mut TextEdit) {
+    let caret = e.focus;
+    if e.anchor != caret {
+        return;
+    }
+    let start = e.text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let typed = &e.text[start..caret];
+    let line = e.line_of_byte(caret);
+    let kind = e.blocks().get(line).copied().unwrap_or(Block::Paragraph);
+    if (typed == "[] " || typed == "[ ] ") && matches!(kind, Block::Paragraph | Block::Bullet(_)) {
+        let level = match kind {
+            Block::Bullet(l) => l,
+            _ => 0,
+        };
+        e.set_selection(start, caret);
+        e.insert("");
+        make_todo(e, level);
+    }
+}
+
+/// Asks for an image file and uploads it into the page.
+pub fn pick_image(tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Insert image".into(),
+        ..Default::default()
+    }
+    .filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg"]);
+    tx.open_file(options, |s: &mut State, result, _| {
+        if let Ok(Some(path)) = result {
+            s.upload(vec![Source::File(path)]);
+        }
+    });
+}
+
 fn setup(s: &mut State, waker: Waker) {
     s.cache = Some(ImageCache::new(waker.clone()));
     s.waker = Some(waker);
@@ -1360,6 +1622,18 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     }
     if s.saving == 0 {
         changed |= s.save_due(clock);
+    }
+    // A clicked page link opens once nothing is left unsaved.
+    let pending = s
+        .segments
+        .iter()
+        .any(|seg| matches!(seg, Segment::Run(r) if r.changed.is_some()));
+    if s.saving == 0
+        && !pending
+        && let Some((space, page)) = s.open_due.take()
+    {
+        s.select(space, page);
+        changed = true;
     }
     let next = s
         .segments
@@ -1486,6 +1760,19 @@ fn rich_sample(s: &mut State) {
     s.rebuild();
 }
 
+/// The rich sample page with `typed` typed at the end of its first run.
+fn typing_in_rich_sample(s: &mut State, typed: &str) {
+    rich_sample(s);
+    if let Some(Segment::Run(run)) = s.segments.first_mut() {
+        run.edit.set_caret(run.edit.text.len());
+        run.edit.set_block(Block::Paragraph);
+        run.edit.insert(typed);
+        run.edit.focused = true;
+        s.active = Some(run.key);
+        s.focus_due = Some(format!("run/{}", run.key));
+    }
+}
+
 /// The sample page with its first run focused and "first" selected.
 fn focused_sample(s: &mut State) {
     sample(s);
@@ -1520,6 +1807,8 @@ fn main() {
                     s.focus_due = Some(format!("run/{}", run.key));
                 }
             }),
+            ("slash-menu", |s| typing_in_rich_sample(s, "\n/")),
+            ("page-picker", |s| typing_in_rich_sample(s, "\nSee [[")),
             ("convert-refused", |s| {
                 rich_sample(s);
                 s.convert_refused = Some(
@@ -1574,11 +1863,15 @@ mod tests {
     }
 
     fn runtime(role: &str) -> Runtime<State> {
+        runtime_of(state(role))
+    }
+
+    fn runtime_of(state: State) -> Runtime<State> {
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(state(role), view::view, (1040.0, 680.0), env);
+        let mut rt = Runtime::new(state, view::view, (1040.0, 680.0), env);
         rt.frame(0.0);
         rt
     }
@@ -1697,6 +1990,18 @@ mod tests {
                 "- one\n- two"
             ]
         );
+        // On a simple page, [[ links a page in Markdown.
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Enter);
+        for c in "See [[wel".chars() {
+            press(&mut rt, Key::Text(c.into()));
+        }
+        press(&mut rt, Key::Enter);
+        let run = rt.state.run(first).expect("the run");
+        assert_eq!(
+            run.written().last().unwrap(),
+            "See [Welcome](notes:pg_00000000)"
+        );
     }
 
     #[test]
@@ -1712,6 +2017,80 @@ mod tests {
         assert_eq!(
             rt.state.editing.as_ref().map(|e| e.id.as_str()),
             Some("c3d5")
+        );
+    }
+
+    #[test]
+    fn to_dos_the_slash_menu_and_page_links_write_rich_blocks() {
+        use rune::{Key, Mods};
+        let mut state = state("owner");
+        rich_sample(&mut state);
+        let mut rt = runtime_of(state);
+        let first = run_keys(&rt.state)[0];
+        tap(&mut rt, &format!("run/{first}"));
+        let press = |rt: &mut Runtime<State>, key: Key, shift: bool| {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods {
+                    shift,
+                    ..Mods::default()
+                },
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        let typing = |rt: &mut Runtime<State>, text: &str| {
+            for c in text.chars() {
+                press(rt, Key::Text(c.into()), false);
+            }
+        };
+        rt.state.run_edit(first).set_caret(usize::MAX);
+        // Return after a to-do starts another; Return on an empty one ends the list.
+        press(&mut rt, Key::Enter, false);
+        let edit = rt.state.run_edit(first);
+        assert!(doc::todo_line(edit, edit.focus).is_some());
+        press(&mut rt, Key::Enter, false);
+        let edit = rt.state.run_edit(first);
+        assert!(doc::todo_line(edit, edit.focus).is_none());
+        // "/to" and Return make a to-do; Tab nests it.
+        typing(&mut rt, "/to");
+        assert_eq!(rt.state.menu().map(|(_, q)| q.text), Some("to".into()));
+        press(&mut rt, Key::Enter, false);
+        typing(&mut rt, "milk");
+        press(&mut rt, Key::Tab, false);
+        // Then a page link from "[[".
+        press(&mut rt, Key::Enter, false);
+        press(&mut rt, Key::Enter, false);
+        typing(&mut rt, "See [[wel");
+        press(&mut rt, Key::Enter, false);
+        assert!(rt.state.menu().is_none());
+        // Clicking milk's checkbox ticks it.
+        let id = rt
+            .state
+            .run(first)
+            .and_then(|r| {
+                r.edit
+                    .pills()
+                    .filter(|(_, id)| id.starts_with("todo:"))
+                    .last()
+                    .map(|(_, id)| id.to_string())
+            })
+            .expect("milk's checkbox");
+        assert!(rt.state.pill_pressed(first, &id, 1.0));
+        let written: Vec<serde_json::Value> = rt
+            .state
+            .run(first)
+            .expect("the run")
+            .written()
+            .iter()
+            .map(|c| serde_json::from_str(c).unwrap())
+            .collect();
+        assert_eq!(
+            written[written.len() - 2..],
+            [
+                serde_json::json!({"type": "todo", "level": 1, "checked": true, "text": "milk"}),
+                serde_json::json!({"type": "paragraph", "text": "See Welcome",
+                    "marks": [{"from": 4, "to": 11, "type": "page", "page": "pg_00000000"}]}),
+            ]
         );
     }
 
