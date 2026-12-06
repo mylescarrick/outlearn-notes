@@ -211,6 +211,11 @@ pub struct State {
     pub active: Option<usize>,
     /// The URL being typed for a link, while the link field is open.
     pub link: Option<TextEdit>,
+    /// Where the selection's line was when the link field opened (its y in
+    /// the run and height), so the field stays there.
+    pub link_at: Option<(f32, f32)>,
+    /// The page's title, when the page doesn't start with it as a heading.
+    pub title: TextEdit,
     /// Saves on their way to the server.
     pub saving: usize,
     /// ⌘S: save a version once every edit has landed.
@@ -283,6 +288,8 @@ fn init() -> State {
         editing: None,
         active: None,
         link: None,
+        link_at: None,
+        title: TextEdit::default(),
         saving: 0,
         version_due: false,
         convert_due: None,
@@ -447,6 +454,9 @@ impl State {
             self.segments.clear();
             return;
         };
+        if !self.title.focused {
+            self.title = TextEdit::new(page.title.clone());
+        }
         let rich_page = page.is_rich();
         let mut parts: Vec<Result<Vec<Base>, api::Block>> = Vec::new();
         let mut last: Option<&api::Block> = None;
@@ -1062,6 +1072,31 @@ impl State {
                 anchor: None,
                 sent: vec![],
                 renamed: false,
+                result,
+            }
+        });
+    }
+
+    /// Renames the page shown to the title typed, if it changed.
+    pub fn rename(&mut self) {
+        let title = self.title.text.trim().to_string();
+        let (Some((space, page)), Some(Load::Ready(shown))) = (self.selected.clone(), &self.page)
+        else {
+            return;
+        };
+        if !self.can_edit() || title.is_empty() || title == shown.title {
+            return;
+        }
+        self.saving += 1;
+        self.call(move |api| {
+            let result = api.edit(&space, &page, &[], Some(&title));
+            Msg::Saved {
+                space,
+                page,
+                run: None,
+                anchor: None,
+                sent: vec![],
+                renamed: true,
                 result,
             }
         });
@@ -2122,6 +2157,26 @@ fn main() {
                 }
             }),
             ("slash-menu", |s| typing_in_rich_sample(s, "\n/")),
+            ("caret", |s| typing_in_rich_sample(s, "")),
+            ("link-field", |s| {
+                rich_sample(s);
+                if let Some(Segment::Run(run)) = s.segments.first_mut() {
+                    let at = run.edit.text.find("red").unwrap_or(0);
+                    run.edit.set_selection(at, at + 3);
+                    s.active = Some(run.key);
+                }
+                s.link = Some(focused("https://"));
+                s.link_at = Some((44.0, 22.0));
+                s.focus_due = Some("link-url".into());
+            }),
+            ("titled", |s| {
+                rich_sample(s);
+                if let Some(Load::Ready(page)) = &mut s.page {
+                    page.blocks.remove(0);
+                }
+                s.segments.clear();
+                s.rebuild();
+            }),
             ("table", |s| {
                 rich_sample(s);
                 s.table_focus("e5f8", 1, 1);
@@ -2499,6 +2554,50 @@ mod tests {
         let (_, value, _) = rt.state.due_table(100.0).expect("saved at once");
         assert_eq!(value["rows"].as_array().map(Vec::len), Some(4));
         assert_eq!(value["rows"][2][0], serde_json::json!({"text": ""}));
+    }
+
+    #[test]
+    fn formatting_floats_over_a_selection_and_the_title_shows_once() {
+        let mut sample = state("owner");
+        rich_sample(&mut sample);
+        let mut rt = runtime_of(sample);
+        // The page starts with its title as a heading: no separate title.
+        assert!(rt.find("title").is_none());
+        let first = run_keys(&rt.state)[0];
+        tap(&mut rt, &format!("run/{first}"));
+        assert!(
+            rt.find("format-float").is_none(),
+            "a caret alone shows no bar"
+        );
+        rt.update(|s, _| {
+            let e = s.run_edit(first);
+            let at = e.text.find("bold").expect("bold");
+            e.set_selection(at, at + 4);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("format-float").is_some(), "a selection shows it");
+        tap(&mut rt, "fmt/italic");
+        let written = rt.state.run(first).expect("the run").written();
+        assert!(
+            written
+                .iter()
+                .any(|w| w.contains("Plain, bold") && w.contains("italic")),
+            "{written:?}"
+        );
+
+        // A page that doesn't start with its title shows it, editable.
+        let mut titled = state("owner");
+        rich_sample(&mut titled);
+        if let Some(Load::Ready(page)) = &mut titled.page {
+            page.blocks.remove(0);
+        }
+        titled.segments.clear();
+        titled.rebuild();
+        let rt = runtime_of(titled);
+        assert!(rt.find("title").is_some());
+        assert_eq!(rt.state.title.text, "Notes app");
     }
 
     #[test]

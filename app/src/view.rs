@@ -97,10 +97,6 @@ fn sign_in(s: &State, phase: &Phase, k: &Kit) -> El {
 }
 
 fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
-    let title = match &s.page {
-        Some(Load::Ready(page)) => page.title.clone(),
-        _ => String::new(),
-    };
     let convert = match &s.page {
         Some(Load::Ready(page)) if s.can_edit() => {
             let (label, to) = if page.is_rich() {
@@ -122,46 +118,36 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
     if let Some(convert) = convert {
         actions = actions.child(convert);
     }
-    // Leading, not the centred title: the centre spans the whole bar, so a
-    // long title would run under the buttons, while leading gives way first.
-    let toolbar = Toolbar::new()
-        .leading(
-            text(title)
-                .key("title")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .trailing(
-            actions
-                .child(
-                    Button::new("New page")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.new_page())
-                        .build(k)
-                        .key("new-page")
-                        // Typing while the page is created mustn't press it again.
-                        .focusable(false),
-                )
-                .child(
-                    Button::new("Reload")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.reload())
-                        .build(k)
-                        .key("reload"),
-                )
-                .child(
-                    Button::new("Sign out")
-                        .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut State| s.sign_out(None))
-                        .build(k)
-                        .key("sign-out"),
-                ),
-        );
-    // The focused run's grip sits beside its caret's block.
-    let grip = s.active.filter(|_| s.can_edit()).and_then(|key| {
+    // The title shows once, at the top of the page.
+    let toolbar = Toolbar::new().trailing(
+        actions
+            .child(
+                Button::new("New page")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.new_page())
+                    .build(k)
+                    .key("new-page")
+                    // Typing while the page is created mustn't press it again.
+                    .focusable(false),
+            )
+            .child(
+                Button::new("Reload")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.reload())
+                    .build(k)
+                    .key("reload"),
+            )
+            .child(
+                Button::new("Sign out")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.sign_out(None))
+                    .build(k)
+                    .key("sign-out"),
+            ),
+    );
+    // The focused run's caret line (its y in the run box and height): its
+    // grip sits beside it, and the formatting bar above a selection on it.
+    let caret = s.active.filter(|_| s.can_edit()).and_then(|key| {
         let caret = cx.caret(&format!("run/{key}"))?;
         let field = cx.window_layout(&format!("run/{key}"))?;
         let boxed = cx.window_layout(&format!("runbox/{key}"))?;
@@ -173,8 +159,7 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         };
         Some((key, y, caret[3]))
     });
-    let grip = grip.or(s.grip_held);
-    SplitView::new(main(s, k, grip))
+    SplitView::new(main(s, k, caret))
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
@@ -263,7 +248,9 @@ fn note(message: &str, k: &Kit) -> El {
         .py(4.0)
 }
 
-fn main(s: &State, k: &Kit, grip: Option<(usize, f32, f32)>) -> El {
+fn main(s: &State, k: &Kit, caret: Option<(usize, f32, f32)>) -> El {
+    let grip = caret.or(s.grip_held);
+    let bar = bar_line(s, caret);
     let c = &k.c;
     let body = match &s.page {
         None => centered("Choose a page.", k),
@@ -294,11 +281,8 @@ fn main(s: &State, k: &Kit, grip: Option<(usize, f32, f32)>) -> El {
                     .px(8.0)
                     .pb(8.0),
             );
-            if editable {
-                column = column.child(format_bar(s, k));
-                if let Some(link) = &s.link {
-                    column = column.child(link_field(link, k));
-                }
+            if !titled_by_heading(page) {
+                column = column.child(title_view(s, editable, k));
             }
             if let Some(notice) = &s.notice {
                 column = column.child(
@@ -360,7 +344,7 @@ fn main(s: &State, k: &Kit, grip: Option<(usize, f32, f32)>) -> El {
             }
             for (i, segment) in s.segments.iter().enumerate() {
                 let content = match segment {
-                    Segment::Run(run) => run_view(run, editable, s, k),
+                    Segment::Run(run) => run_view(run, editable, s, k, bar),
                     Segment::Table(t) => table_view(t, editable, s, k),
                     Segment::Object(block) if block.kind() == "image" => {
                         image_view(block, editable, s, k)
@@ -415,7 +399,7 @@ fn main(s: &State, k: &Kit, grip: Option<(usize, f32, f32)>) -> El {
             }
         }
     };
-    col().key("main").w_full().h_full().min_h(0.0).child(
+    let mut main = col().key("main").w_full().h_full().min_h(0.0).child(
         col()
             .key("scroll")
             .w_full()
@@ -423,12 +407,96 @@ fn main(s: &State, k: &Kit, grip: Option<(usize, f32, f32)>) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .child(body),
-    )
+    );
+    // Formatting floats over the selection's line, out of the page's flow.
+    if let Some((_, y, h)) = bar {
+        let tools = match &s.link {
+            Some(link) => link_field(link, k),
+            None => format_bar(s, k, (y, h)),
+        };
+        main = main.child(
+            row()
+                .key("format-float")
+                .padding(4.0)
+                .radius(8.0)
+                // The `/` menu's surface, which is opaque.
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .shadow(4.0, 12.0, Color::BLACK.alpha(0.35))
+                .child(tools)
+                .anchored("selection-line", rune::Side::Top, rune::Align::Start, 6.0)
+                .raise(),
+        );
+    }
+    main
+}
+
+/// The line the formatting bar floats over: the active run's, while text
+/// is selected in it or the link field is open.
+fn bar_line(s: &State, caret: Option<(usize, f32, f32)>) -> Option<(usize, f32, f32)> {
+    let run = s.active_run().filter(|_| s.can_edit())?;
+    if s.link.is_some() {
+        return s.link_at.map(|(y, h)| (run.key, y, h));
+    }
+    let selected = run.edit.focused && run.edit.anchor != run.edit.focus;
+    caret.filter(|c| selected && c.0 == run.key)
+}
+
+/// Whether the page starts with its title as a heading, which then is the
+/// title: editing it renames the page.
+fn titled_by_heading(page: &crate::api::Page) -> bool {
+    page.blocks.first().is_some_and(|b| {
+        if page.is_rich() {
+            b.kind() == "heading"
+                && b.rest.get("level").and_then(|l| l.as_u64()) == Some(1)
+                && b.text.trim() == page.title.trim()
+        } else {
+            b.text.strip_prefix("# ").map(str::trim) == Some(page.title.trim())
+        }
+    })
+}
+
+/// The page's title, as big as a heading; editors rename the page by
+/// editing it (Return or leaving saves).
+fn title_view(s: &State, editable: bool, k: &Kit) -> El {
+    let style = TextStyle {
+        size: 21.0,
+        weight: 700.0,
+        line_height: 28.0,
+        ..body(k)
+    };
+    let field = rune::text_input(&s.title, style)
+        .key("title")
+        .label("Page title")
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.selection())
+        .placeholder("Untitled", k.c.text_faint)
+        .read_only(!editable)
+        .single_line()
+        .on_edit(|s: &mut State| &mut s.title)
+        .on_submit(|s: &mut State, tx: &mut Tx| {
+            s.rename();
+            if let Some(Segment::Run(run)) = s.segments.first() {
+                tx.focus(format!("run/{}", run.key), false);
+            }
+        })
+        .on_focus_lost(|s: &mut State, _| s.rename())
+        .w_full();
+    // Lined up with the text below, which sits past the grips' gutter.
+    let left = if editable { GUTTER + 8.0 } else { 8.0 };
+    col()
+        .key("titlebox")
+        .w_full()
+        .pl(left)
+        .pr(8.0)
+        .pt(4.0)
+        .pb(8.0)
+        .child(field)
 }
 
 /// Formatting for the run last focused, Markdown's worth of it, and
 /// Insert image. Its buttons leave the editor focused.
-fn format_bar(s: &State, k: &Kit) -> El {
+fn format_bar(s: &State, k: &Kit, line: (f32, f32)) -> El {
     let edit = s.active_run().map(|r| &r.edit);
     let mark = |m: Mark| edit.is_some_and(|e| e.has_mark(&m));
     let block = edit.map(|e| e.current_block());
@@ -437,8 +505,6 @@ fn format_bar(s: &State, k: &Kit) -> El {
         .key("format")
         .gap(2.0)
         .center_y()
-        .px(4.0)
-        .pb(6.0)
         .preserve_focus_on_press(true);
     let marks: [(&str, &str, Mark); 4] = [
         ("bold", "B", Mark::Bold),
@@ -493,7 +559,10 @@ fn format_bar(s: &State, k: &Kit) -> El {
     bar = bar
         .child(
             bar_button(k, "link", "Link", linked)
-                .on_press_tx(|s: &mut State, tx: &mut Tx| s.toggle_link(tx))
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.link_at = Some(line);
+                    s.toggle_link(tx)
+                })
                 .build(k)
                 .key("fmt/link")
                 .focusable(false),
@@ -517,15 +586,6 @@ fn format_bar(s: &State, k: &Kit) -> El {
         bar = bar.child(format_button(k, key, label, on, move |e| e.toggle_block(b)));
     }
     bar.child(format_button(k, "rule", "—", false, |e| e.insert_rule()))
-        .child(el().grow(1.0))
-        .child(
-            Button::new("Insert image")
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::GhostMuted)
-                .on_press_tx(|_: &mut State, tx: &mut Tx| crate::pick_image(tx))
-                .build(k)
-                .key("insert-image"),
-        )
 }
 
 fn bar_button(_: &Kit, _key: &str, label: &str, active: bool) -> Button {
@@ -574,14 +634,13 @@ fn link_field(link: &TextEdit, k: &Kit) -> El {
         })
         .build(k)
         .key("link-url")
-        .w_full()
-        .pb(6.0)
+        .w(320.0)
 }
 
 /// A run of text blocks in one rich editor; read-only for viewers. It's
 /// rune-kit's plain `TextArea` built by hand, so the `/` menu can open in a
 /// gap under the caret's line (`line_widget`), which needs the field itself.
-fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
+fn run_view(run: &Run, editable: bool, s: &State, k: &Kit, bar: Option<(usize, f32, f32)>) -> El {
     let key = run.key;
     let c = &k.c;
     let style = body(k);
@@ -647,12 +706,17 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
             });
         field = field.line_widget(at, gap, spacer);
     }
-    col()
+    let mut boxed = col()
         .key(format!("runbox/{key}"))
         .role("textbox")
         .w_full()
         .padding(8.0)
-        .child(rune::auto_grow(field, 1, 100_000))
+        .child(rune::auto_grow(field, 1, 100_000));
+    // What the floating formatting bar anchors to.
+    if let Some((_, y, h)) = bar.filter(|b| b.0 == key) {
+        boxed = boxed.child(el().key("selection-line").size(1.0, h).absolute(8.0, y));
+    }
+    boxed
 }
 
 const MENU_ROW: f32 = 28.0;
