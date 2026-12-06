@@ -65,6 +65,7 @@ pub enum Action {
     Todo,
     Rule,
     Image,
+    Table,
     PageLink,
 }
 
@@ -76,7 +77,7 @@ pub struct Item {
     pub action: Action,
 }
 
-const ITEMS: [Item; 11] = [
+const ITEMS: [Item; 12] = [
     Item {
         key: "text",
         label: "Text",
@@ -143,6 +144,12 @@ const ITEMS: [Item; 11] = [
         words: "picture photo img",
         action: Action::Image,
     },
+    Item {
+        key: "table",
+        label: "Table",
+        words: "grid columns rows",
+        action: Action::Table,
+    },
 ];
 
 const PAGE_LINK: Item = Item {
@@ -152,13 +159,14 @@ const PAGE_LINK: Item = Item {
     action: Action::PageLink,
 };
 
-/// The blocks matching `q`: to-dos only on rich pages, which have them.
+/// The blocks matching `q`: to-dos and tables only on rich pages, which
+/// have them.
 pub fn items(rich: bool, q: &str) -> Vec<&'static Item> {
     let q = q.to_lowercase();
     ITEMS
         .iter()
         .chain([&PAGE_LINK])
-        .filter(|i| rich || i.action != Action::Todo)
+        .filter(|i| rich || !matches!(i.action, Action::Todo | Action::Table))
         .filter(|i| {
             q.is_empty()
                 || i.label.to_lowercase().contains(&q)

@@ -3,14 +3,15 @@
 //! formatting bar, and objects (images, tables…) rendered as Markdown.
 
 use rune::{
-    Block, Color, Cx, El, Key, Mark, PillStyle, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx,
-    col, el, row, text,
+    Block, Color, Cx, DragPayload, El, Key, Mark, PayloadHoverPhase, PillStyle, PointerEvent,
+    RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput, glyphs};
 
 use crate::slash::Trigger;
-use crate::{Editing, Load, Phase, Run, Segment, State};
+use crate::table::Table;
+use crate::{Editing, Load, Moving, Phase, Run, Segment, State, TableOp};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
@@ -159,7 +160,21 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
                         .key("sign-out"),
                 ),
         );
-    SplitView::new(main(s, k))
+    // The focused run's grip sits beside its caret's block.
+    let grip = s.active.filter(|_| s.can_edit()).and_then(|key| {
+        let caret = cx.caret(&format!("run/{key}"))?;
+        let field = cx.window_layout(&format!("run/{key}"))?;
+        let boxed = cx.window_layout(&format!("runbox/{key}"))?;
+        // The caret's y is the field's own; the grip's is the run box's.
+        let y = if caret[1] >= field[1] {
+            caret[1] - boxed[1]
+        } else {
+            caret[1] + field[1] - boxed[1]
+        };
+        Some((key, y, caret[3]))
+    });
+    let grip = grip.or(s.grip_held);
+    SplitView::new(main(s, k, grip))
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
@@ -248,7 +263,7 @@ fn note(message: &str, k: &Kit) -> El {
         .py(4.0)
 }
 
-fn main(s: &State, k: &Kit) -> El {
+fn main(s: &State, k: &Kit, grip: Option<(usize, f32, f32)>) -> El {
     let c = &k.c;
     let body = match &s.page {
         None => centered("Choose a page.", k),
@@ -343,9 +358,10 @@ fn main(s: &State, k: &Kit) -> El {
                         ),
                 );
             }
-            for segment in &s.segments {
-                column = column.child(match segment {
+            for (i, segment) in s.segments.iter().enumerate() {
+                let content = match segment {
                     Segment::Run(run) => run_view(run, editable, s, k),
+                    Segment::Table(t) => table_view(t, editable, s, k),
                     Segment::Object(block) if block.kind() == "image" => {
                         image_view(block, editable, s, k)
                     }
@@ -363,6 +379,11 @@ fn main(s: &State, k: &Kit) -> El {
                             k,
                         ),
                     },
+                };
+                column = column.child(if editable {
+                    reorderable(i, segment, content, s, grip, k)
+                } else {
+                    content
                 });
             }
             if !s.uploads.is_empty() {
@@ -607,6 +628,8 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
         .on_focus_change(move |s: &mut State, focused, _| {
             if focused {
                 s.active = Some(key);
+                s.table_active = None;
+                s.grip_held = None;
             }
         })
         .on_focus_lost(move |s: &mut State, _| s.leave(key))
@@ -625,6 +648,229 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
 }
 
 const MENU_ROW: f32 = 28.0;
+const GUTTER: f32 = 20.0;
+
+/// A segment with a grip in its gutter that drags it (an object or table)
+/// or the caret's block (a focused run), and a drop target that moves a
+/// dragged block above or below it, or after a run's block under the pointer.
+fn reorderable(
+    i: usize,
+    segment: &Segment,
+    content: El,
+    s: &State,
+    grip: Option<(usize, f32, f32)>,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let handle = |label: String| {
+        text("⠿")
+            .font(k.ty.ui)
+            .color(c.text_muted)
+            .drag_preview_label(label)
+            .on_payload_drag_end(|s: &mut State, _, _| {
+                s.drop_hint = None;
+                s.grip_held = None;
+            })
+    };
+    let mut gutter = col().w(GUTTER).h_full().items_center();
+    match segment {
+        Segment::Run(run) => {
+            if let (Some((key, y, h)), Some(base)) = (grip, s.grip_block(run.key))
+                && key == run.key
+            {
+                let label: String = base.text.chars().take(40).collect();
+                gutter = gutter.child(
+                    handle(label)
+                        .key(format!("grip/{}", base.id))
+                        .draggable(move |s: &State| {
+                            s.grip_block(key)
+                                .map(|b| DragPayload::new(Moving(b.id.clone())))
+                        })
+                        .on_pointer_move_local(move |s: &mut State, _, _| {
+                            s.grip_held = Some((key, y, h))
+                        })
+                        // A click without a drag gives the run its focus back.
+                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            s.grip_held = None;
+                            tx.focus(format!("run/{key}"), false);
+                        })
+                        .absolute(4.0, y + (h - 18.0).max(0.0) / 2.0),
+                );
+            }
+        }
+        _ => {
+            let id = segment.first_id().unwrap_or("").to_string();
+            let label = match segment {
+                Segment::Table(_) => "Table".to_string(),
+                Segment::Object(b) if b.kind() == "image" => "Image".to_string(),
+                _ => "Block".to_string(),
+            };
+            gutter = gutter.child(
+                handle(label)
+                    .key(format!("grip/{id}"))
+                    .drag_payload(Moving(id))
+                    .pt(6.0),
+            );
+        }
+    }
+    let run_key = match segment {
+        Segment::Run(run) => Some(run.key),
+        _ => None,
+    };
+    let line = |on: bool| {
+        el().w_full().h(2.0).radius(1.0).fill(if on {
+            c.text_accent
+        } else {
+            Color::TRANSPARENT
+        })
+    };
+    let hint = s.drop_hint.filter(|(at, _)| *at == i);
+    col()
+        .key(format!("segment/{i}"))
+        .w_full()
+        .child(line(hint == Some((i, false))))
+        .child(
+            row()
+                .w_full()
+                .child(gutter)
+                .child(col().grow(1.0).min_w(0.0).child(content)),
+        )
+        .child(line(hint == Some((i, true)) && run_key.is_none()))
+        .on_payload_hover(move |s: &mut State, hover, _| {
+            s.drop_hint = match (hover.phase(), hover.point()) {
+                (PayloadHoverPhase::Leave, _) | (_, None) => None,
+                // In a run, the block under the pointer decides; only its top edge shows.
+                (_, Some(p)) if run_key.is_some() => Some((i, p.y > 12.0)),
+                (_, Some(p)) => Some((i, below(&p))),
+            };
+        })
+        .on_payload_drop_as(
+            move |s: &mut State, m: &Moving, p: PointerEvent, tx: &mut Tx| {
+                let block = m.0.clone();
+                match run_key {
+                    Some(key) if p.y > 12.0 => {
+                        tx.text_offset_at(
+                            format!("run/{key}"),
+                            p.window_x,
+                            p.window_y,
+                            move |s: &mut State, at, _| s.dropped(&block, i, true, at),
+                        );
+                    }
+                    Some(_) => s.dropped(&block, i, false, None),
+                    None => s.dropped(&block, i, below(&p), None),
+                }
+            },
+        )
+}
+
+fn below(p: &PointerEvent) -> bool {
+    p.y > p.h / 2.0
+}
+
+/// A rich table as a grid of one-line cell editors (the first row the
+/// header), with row and column controls once a cell has been focused.
+fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let id = t.id().to_string();
+    let mut grid = col()
+        .key(format!("table/{id}"))
+        .w_full()
+        .radius(6.0)
+        .border(1.0, c.border_base)
+        .clip_rounded(6.0);
+    let frac = 1.0 / t.width().max(1) as f32;
+    for (r, cells) in t.cells.iter().enumerate() {
+        let mut line = row().w_full();
+        if r > 0 {
+            line = line.border_sides([1.0, 0.0, 0.0, 0.0], c.border_base);
+        }
+        if r == 0 {
+            line = line.fill(c.layer_01);
+        }
+        for (ci, edit) in cells.iter().enumerate() {
+            let style = if r == 0 { k.ty.ui_medium } else { k.ty.ui };
+            let (a, b, d, e) = (id.clone(), id.clone(), id.clone(), id.clone());
+            let mut field = rune::text_input(edit, style)
+                .key(format!("cell/{id}/{r}/{ci}"))
+                .label(format!("Row {}, column {}", r + 1, ci + 1))
+                .color(c.text_base)
+                .caret(c.text_base, k.selection())
+                .read_only(!editable)
+                .rich_style(RichStyle {
+                    link: c.text_accent,
+                    code_fg: None,
+                    code_bg: c.layer_03,
+                    code_block_bg: c.layer_02,
+                    quote_bar: c.border_strong,
+                    marker: Some(c.text_muted),
+                })
+                .on_edit(move |s: &mut State| s.cell_edit(&a, r, ci))
+                .on_input_change(move |s: &mut State, tx: &mut Tx| s.table_changed(&b, tx.clock()))
+                .on_submit(move |s: &mut State, _: &mut Tx| s.cell_submit(&d, r, ci))
+                .on_focus_change(move |s: &mut State, focused, _| {
+                    if focused {
+                        s.table_focus(&e, r, ci);
+                        s.grip_held = None;
+                    }
+                })
+                .w_full();
+            if r == 0 && editable {
+                field = field.placeholder("Heading", c.text_faint);
+            }
+            // An aligned column's field is as wide as its text, so it can sit
+            // to the right or centre.
+            let aligned = matches!(t.align(ci), Some("center" | "right"));
+            if aligned {
+                field = field.w_fit().min_w(16.0);
+            }
+            let mut cell = col().w_frac(frac).min_w(0.0).px(8.0).py(5.0);
+            if ci > 0 {
+                cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], c.border_base);
+            }
+            // Alignment shows as where the text sits.
+            cell = match t.align(ci) {
+                Some("center") => cell.items_center(),
+                Some("right") => cell.items_end(),
+                _ => cell,
+            };
+            line = line.child(cell.child(field));
+        }
+        grid = grid.child(line);
+    }
+    let mut el = col()
+        .key(format!("block/{id}"))
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(4.0)
+        .child(grid);
+    if editable && s.table_active.as_deref() == Some(id.as_str()) {
+        let mut controls = row().key(format!("table-controls/{id}")).gap(2.0);
+        for (label, op) in [
+            ("Row above", TableOp::RowAbove),
+            ("Row below", TableOp::RowBelow),
+            ("Column left", TableOp::ColLeft),
+            ("Column right", TableOp::ColRight),
+            ("Delete row", TableOp::RemoveRow),
+            ("Delete column", TableOp::RemoveCol),
+            ("Delete table", TableOp::Remove),
+        ] {
+            let id = id.clone();
+            let key = format!("table-{}/{id}", label.to_lowercase().replace(' ', "-"));
+            controls = controls.child(
+                Button::new(label)
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(move |s: &mut State| s.table_op(&id, op))
+                    .build(k)
+                    .key(key)
+                    .focusable(false),
+            );
+        }
+        el = el.child(controls);
+    }
+    el
+}
 
 /// The `/` menu or `[[` page picker open in run `key`: the byte it opens
 /// under, its rows, and the menu.

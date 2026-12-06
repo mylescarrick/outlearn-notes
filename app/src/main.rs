@@ -17,6 +17,7 @@ mod api;
 mod doc;
 mod rich;
 mod slash;
+mod table;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,7 @@ use api::{Api, Edit, Me, Page, PageSummary, Space};
 use doc::Todo;
 use rich::Base;
 use slash::{Action, Trigger};
+use table::Table;
 
 /// Seconds after typing stops before a run saves.
 const SAVE_AFTER: f64 = 1.2;
@@ -104,6 +106,44 @@ pub enum Segment {
     Run(Run),
     /// A block it can't: drawn as Markdown; a click edits its source.
     Object(api::Block),
+    /// A rich table, edited cell by cell.
+    Table(Table),
+}
+
+impl Segment {
+    /// Its first block's ID, if it has one on the server yet.
+    pub fn first_id(&self) -> Option<&str> {
+        match self {
+            Segment::Run(run) => run.base.first().map(|b| b.id.as_str()),
+            Segment::Object(b) => Some(&b.id),
+            Segment::Table(t) => Some(t.id()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableOp {
+    RowAbove,
+    RowBelow,
+    ColLeft,
+    ColRight,
+    RemoveRow,
+    RemoveCol,
+    Remove,
+}
+
+/// What's dragged to reorder a page: a block's ID.
+pub struct Moving(pub String);
+
+/// Edits that wait for every unsaved change to land, so the blocks they
+/// name are the server's.
+enum Queued {
+    Move {
+        block: String,
+        after: Option<String>,
+    },
+    /// A new table after the block at the caret.
+    Table,
 }
 
 /// Consecutive blocks in one rich editor.
@@ -191,6 +231,14 @@ pub struct State {
     menu_closed: Option<(usize, usize)>,
     /// A page link was clicked: open the page once unsaved edits have landed.
     open_due: Option<(String, String)>,
+    queued: Vec<Queued>,
+    /// The table whose cell was focused last; it shows its controls.
+    pub table_active: Option<String>,
+    /// Where a dragged block would land: a segment, and whether below it.
+    pub drop_hint: Option<(usize, bool)>,
+    /// A text block's grip under the pointer (its run, y and line height):
+    /// pressing it blurs the run, so it stays where it was until the drag ends.
+    pub grip_held: Option<(usize, f32, f32)>,
     /// The last save's outcome, shown above the page.
     pub notice: Option<String>,
     /// Files uploading.
@@ -244,6 +292,10 @@ fn init() -> State {
         menu_sel: 0,
         menu_closed: None,
         open_due: None,
+        queued: Vec::new(),
+        table_active: None,
+        drop_hint: None,
+        grip_held: None,
         notice: None,
         uploads: Vec::new(),
         images: HashMap::new(),
@@ -430,16 +482,32 @@ impl State {
         if !matches!(parts.last(), Some(Ok(_))) {
             parts.push(Ok(Vec::new()));
         }
-        let mut old: Vec<Run> = std::mem::take(&mut self.segments)
-            .into_iter()
-            .filter_map(|s| match s {
-                Segment::Run(run) => Some(run),
-                Segment::Object(_) => None,
-            })
-            .collect();
+        let mut old: Vec<Run> = Vec::new();
+        let mut old_tables: Vec<Table> = Vec::new();
+        for segment in std::mem::take(&mut self.segments) {
+            match segment {
+                Segment::Run(run) => old.push(run),
+                Segment::Table(t) => old_tables.push(t),
+                Segment::Object(_) => {}
+            }
+        }
         let mut srcs = Vec::new();
         for part in parts {
             let segment = match part {
+                // A table keeps its editors (and focus) while it holds what
+                // the server has, or has changes still to send.
+                Err(block) if block.kind() == "table" => {
+                    match old_tables.iter().position(|t| {
+                        t.id() == block.id && (t.changed.is_some() || t.same_as(&block))
+                    }) {
+                        Some(i) => {
+                            let mut t = old_tables.remove(i);
+                            t.block = block;
+                            Segment::Table(t)
+                        }
+                        None => Segment::Table(Table::of(&block)),
+                    }
+                }
                 Err(block) => {
                     srcs.extend(attachment_srcs(&block.text));
                     if let Some(att) = block.rest.get("attachment").and_then(|a| a.as_str()) {
@@ -485,6 +553,11 @@ impl State {
         if self.active.is_some_and(|key| self.run(key).is_none()) {
             self.active = None;
         }
+        if let Some(id) = &self.table_active
+            && self.table(id).is_none()
+        {
+            self.table_active = None;
+        }
         for src in srcs {
             self.fetch(src);
         }
@@ -524,6 +597,7 @@ impl State {
     fn anchor(&self, i: usize) -> Option<String> {
         self.segments[..i].iter().rev().find_map(|s| match s {
             Segment::Object(block) => Some(block.id.clone()),
+            Segment::Table(t) => Some(t.id().to_string()),
             Segment::Run(run) => run.base.last().map(|b| b.id.clone()),
         })
     }
@@ -620,6 +694,7 @@ impl State {
         };
         let (rich, e) = (run.rich, &mut run.edit);
         let range = query.range.clone();
+        let mut table = false;
         match picked {
             Ok((id, title)) if rich => e.replace_with_pill(range, format!("page:{id}"), &title),
             // A simple page links in Markdown: [title](notes:<id>).
@@ -651,11 +726,15 @@ impl State {
                     Action::Todo => make_todo(e, 0),
                     Action::Rule => e.insert_rule(),
                     Action::Image => pick_image(tx),
+                    Action::Table => table = true,
                     Action::PageLink => e.insert("[["),
                 }
             }
         }
         run.changed = Some(tx.clock());
+        if table {
+            self.queued.push(Queued::Table);
+        }
         self.menu_sel = 0;
         self.focus_due = Some(format!("run/{key}"));
     }
@@ -765,8 +844,10 @@ impl State {
     pub fn save_now(&mut self) {
         self.finish_edit();
         for segment in &mut self.segments {
-            if let Segment::Run(run) = segment {
-                run.changed = Some(NOW);
+            match segment {
+                Segment::Run(run) => run.changed = Some(NOW),
+                Segment::Table(t) => t.changed = Some(NOW),
+                Segment::Object(_) => {}
             }
         }
         self.version_due = true;
@@ -832,10 +913,29 @@ impl State {
             });
             return true;
         }
-        let pending = self
-            .segments
-            .iter()
-            .any(|s| matches!(s, Segment::Run(r) if r.changed.is_some()));
+        if let Some((id, value, rev)) = self.due_table(clock) {
+            self.send(vec![Edit::ReplaceBlock {
+                block: id,
+                value,
+                rev,
+            }]);
+            return true;
+        }
+        let pending = self.pending();
+        if !pending && !self.queued.is_empty() {
+            let edit = match self.queued.remove(0) {
+                Queued::Move { block, after } => Edit::Move { block, after },
+                Queued::Table => Edit::InsertBlocks {
+                    after: self.insert_after(),
+                    values: vec![serde_json::json!({"type": "table", "rows": [
+                        [{"text": ""}, {"text": ""}],
+                        [{"text": ""}, {"text": ""}],
+                    ]})],
+                },
+            };
+            self.send(vec![edit]);
+            return true;
+        }
         if !pending && let Some((to, force)) = self.convert_due.take() {
             self.saving += 1;
             self.call(move |api| {
@@ -917,19 +1017,22 @@ impl State {
         let Some((space, page)) = self.selected.clone() else {
             return;
         };
-        let Some(i) = self
-            .segments
-            .iter()
-            .position(|s| matches!(s, Segment::Object(b) if b.id == id))
-        else {
+        let Some(i) = self.segments.iter().position(|s| {
+            matches!(s, Segment::Object(b) if b.id == id)
+                || matches!(s, Segment::Table(t) if t.id() == id && value.is_none())
+        }) else {
             return;
         };
-        let Segment::Object(block) = &mut self.segments[i] else {
-            unreachable!("found an object")
+        let rev = match &self.segments[i] {
+            Segment::Object(b) => b.rev(),
+            Segment::Table(t) => t.block.rev(),
+            Segment::Run(_) => unreachable!("found an object"),
         };
-        let rev = block.rev();
         let edit = match value {
             Some(value) => {
+                let Segment::Object(block) = &mut self.segments[i] else {
+                    unreachable!("found an object")
+                };
                 // Show the change at once; the server's answer replaces it.
                 if let Some(map) = value.as_object() {
                     let rest = map.clone().into_iter().filter(|(k, _)| k != "text");
@@ -961,6 +1064,212 @@ impl State {
                 renamed: false,
                 result,
             }
+        });
+    }
+
+    /// Whether a run or table has changes still to send.
+    fn pending(&self) -> bool {
+        self.segments.iter().any(|s| match s {
+            Segment::Run(r) => r.changed.is_some(),
+            Segment::Table(t) => t.changed.is_some(),
+            Segment::Object(_) => false,
+        })
+    }
+
+    /// Sends block edits for the page shown; the answer lands in `Saved`.
+    fn send(&mut self, edits: Vec<Edit>) {
+        let Some((space, page)) = self.selected.clone() else {
+            return;
+        };
+        self.saving += 1;
+        self.call(move |api| {
+            let result = api.edit(&space, &page, &edits, None);
+            Msg::Saved {
+                space,
+                page,
+                run: None,
+                anchor: None,
+                sent: vec![],
+                renamed: false,
+                result,
+            }
+        });
+    }
+
+    fn table(&self, id: &str) -> Option<&Table> {
+        self.segments.iter().find_map(|s| match s {
+            Segment::Table(t) if t.id() == id => Some(t),
+            _ => None,
+        })
+    }
+
+    fn table_mut(&mut self, id: &str) -> Option<&mut Table> {
+        self.segments.iter_mut().find_map(|s| match s {
+            Segment::Table(t) if t.id() == id => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The editor a table cell's field binds to.
+    pub fn cell_edit(&mut self, id: &str, row: usize, col: usize) -> &mut TextEdit {
+        let found = self.segments.iter_mut().find_map(|s| match s {
+            Segment::Table(t) if t.id() == id => t.cells.get_mut(row)?.get_mut(col),
+            _ => None,
+        });
+        match found {
+            Some(edit) => edit,
+            None => &mut self.scratch,
+        }
+    }
+
+    /// A cell changed: the table saves once typing pauses.
+    pub fn table_changed(&mut self, id: &str, clock: f64) {
+        if let Some(t) = self.table_mut(id) {
+            t.changed = Some(clock);
+        }
+    }
+
+    pub fn table_focus(&mut self, id: &str, row: usize, col: usize) {
+        if let Some(t) = self.table_mut(id) {
+            t.focus = Some((row, col));
+            self.table_active = Some(id.to_string());
+        }
+    }
+
+    /// Enter in a cell: the cell below, after a new row at the bottom.
+    pub fn cell_submit(&mut self, id: &str, row: usize, col: usize) {
+        let Some(t) = self.table_mut(id) else {
+            return;
+        };
+        if row + 1 >= t.cells.len() {
+            t.insert_row(row + 1);
+            t.changed = Some(NOW);
+        }
+        self.focus_due = Some(format!("cell/{id}/{}/{col}", row + 1));
+    }
+
+    /// A table control: adds or removes the focused cell's row or column,
+    /// saving at once, or removes the table.
+    pub fn table_op(&mut self, id: &str, op: TableOp) {
+        if op == TableOp::Remove {
+            self.table_active = None;
+            return self.change_object(id, None);
+        }
+        let Some(t) = self.table_mut(id) else {
+            return;
+        };
+        let (row, col) = t.focus.unwrap_or((t.cells.len() - 1, t.width() - 1));
+        let focus = match op {
+            TableOp::RowAbove => {
+                t.insert_row(row);
+                (row, col)
+            }
+            TableOp::RowBelow => {
+                t.insert_row(row + 1);
+                (row + 1, col)
+            }
+            TableOp::ColLeft => {
+                t.insert_col(col);
+                (row, col)
+            }
+            TableOp::ColRight => {
+                t.insert_col(col + 1);
+                (row, col + 1)
+            }
+            TableOp::RemoveRow => {
+                t.remove_row(row);
+                (row.min(t.cells.len() - 1), col)
+            }
+            TableOp::RemoveCol => {
+                t.remove_col(col);
+                (row, col.min(t.width() - 1))
+            }
+            TableOp::Remove => unreachable!("handled above"),
+        };
+        t.focus = Some(focus);
+        t.changed = Some(NOW);
+        self.focus_due = Some(format!("cell/{id}/{}/{}", focus.0, focus.1));
+    }
+
+    /// The first table due to save: its ID, content and the rev it's based
+    /// on. Tables that hold what the server has are skipped.
+    fn due_table(&mut self, clock: f64) -> Option<(String, serde_json::Value, u64)> {
+        for segment in &mut self.segments {
+            if let Segment::Table(t) = segment
+                && t.changed.is_some_and(|c| clock - c >= SAVE_AFTER)
+            {
+                t.changed = None;
+                if !t.same_as(&t.block) {
+                    return Some((t.id().to_string(), t.content(), t.block.rev()));
+                }
+            }
+        }
+        None
+    }
+
+    /// The block at run `key`'s caret, when everything in the run is saved
+    /// (so the caret's block is the server's): what its grip drags.
+    pub fn grip_block(&self, key: usize) -> Option<&Base> {
+        let run = self.run(key)?;
+        let written = run.written();
+        let saved = run.changed.is_none()
+            && written.len() == run.base.len()
+            && written.iter().zip(&run.base).all(|(w, b)| *w == b.canon);
+        if !saved {
+            return None;
+        }
+        let line = run.edit.line_of_byte(run.edit.focus);
+        let g = run
+            .block_lines()
+            .iter()
+            .rposition(|lines| lines.start <= line)?;
+        run.base.get(g)
+    }
+
+    /// `block` was dropped on segment `i`: below it or above it, or in a
+    /// run, after the block at byte `offset` (above the run at its top).
+    /// The move waits for unsaved edits, then goes to the server.
+    pub fn dropped(&mut self, block: &str, i: usize, below: bool, offset: Option<usize>) {
+        self.drop_hint = None;
+        if !self.can_edit() || i >= self.segments.len() {
+            return;
+        }
+        let after = match (&self.segments[i], offset) {
+            (Segment::Run(run), Some(byte)) if below => {
+                let line = run.edit.line_of_byte(byte);
+                run.block_lines()
+                    .iter()
+                    .rposition(|lines| lines.start <= line)
+                    .and_then(|g| run.base.get(g).or(run.base.last()))
+                    .map(|b| b.id.clone())
+                    .or_else(|| self.anchor(i))
+            }
+            (Segment::Run(run), None) if below => run
+                .base
+                .last()
+                .map(|b| b.id.clone())
+                .or_else(|| self.anchor(i)),
+            (segment, _) if below => segment.first_id().map(String::from),
+            _ => self.anchor(i),
+        };
+        // Dropped on itself, or where it already is.
+        let at = self
+            .segments
+            .iter()
+            .position(|s| s.first_id() == Some(block));
+        if after.as_deref() == Some(block) || at.is_some_and(|at| self.anchor(at) == after) {
+            return;
+        }
+        for segment in &mut self.segments {
+            if let Segment::Run(run) = segment
+                && run.changed.is_some()
+            {
+                run.changed = Some(NOW);
+            }
+        }
+        self.queued.push(Queued::Move {
+            block: block.to_string(),
+            after,
         });
     }
 
@@ -1336,6 +1645,14 @@ impl State {
                         if let Some(key) = run {
                             self.rebase(key, anchor.as_deref(), &sent, &updated);
                         }
+                        // Tables build on the revs the server has now.
+                        for segment in &mut self.segments {
+                            if let Segment::Table(t) = segment
+                                && let Some(b) = updated.blocks.iter().find(|b| b.id == t.id())
+                            {
+                                t.block = b.clone();
+                            }
+                        }
                         self.page = Some(Load::Ready(updated));
                         self.stale = true;
                     }
@@ -1624,12 +1941,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed |= s.save_due(clock);
     }
     // A clicked page link opens once nothing is left unsaved.
-    let pending = s
-        .segments
-        .iter()
-        .any(|seg| matches!(seg, Segment::Run(r) if r.changed.is_some()));
     if s.saving == 0
-        && !pending
+        && !s.pending()
         && let Some((space, page)) = s.open_due.take()
     {
         s.select(space, page);
@@ -1640,13 +1953,14 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         .iter()
         .filter_map(|seg| match seg {
             Segment::Run(run) => run.changed,
+            Segment::Table(t) => t.changed,
             Segment::Object(_) => None,
         })
         .reduce(f64::min);
     match next {
         Some(t) => tx.wake_at(t.max(clock - SAVE_AFTER) + SAVE_AFTER),
         // Pick up what the server returned, once nothing is unsaved.
-        None if s.stale && s.saving == 0 => {
+        None if s.stale && s.saving == 0 && s.queued.is_empty() => {
             s.rebuild();
             changed = true;
         }
@@ -1808,6 +2122,19 @@ fn main() {
                 }
             }),
             ("slash-menu", |s| typing_in_rich_sample(s, "\n/")),
+            ("table", |s| {
+                rich_sample(s);
+                s.table_focus("e5f8", 1, 1);
+                s.focus_due = Some("cell/e5f8/1/1".into());
+            }),
+            ("dropping", |s| {
+                rich_sample(s);
+                let at = s
+                    .segments
+                    .iter()
+                    .position(|seg| seg.first_id() == Some("c3d5"));
+                s.drop_hint = at.map(|i| (i, false));
+            }),
             ("page-picker", |s| typing_in_rich_sample(s, "\nSee [[")),
             ("convert-refused", |s| {
                 rich_sample(s);
@@ -1890,7 +2217,7 @@ mod tests {
             .iter()
             .filter_map(|seg| match seg {
                 Segment::Run(r) => Some(r.key),
-                Segment::Object(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -1904,6 +2231,7 @@ mod tests {
             .map(|seg| match seg {
                 Segment::Run(r) => format!("run {:?}", r.edit.text),
                 Segment::Object(b) => format!("object {}", b.id),
+                Segment::Table(t) => format!("table {}", t.id()),
             })
             .collect();
         assert_eq!(
@@ -2092,6 +2420,85 @@ mod tests {
                     "marks": [{"from": 4, "to": 11, "type": "page", "page": "pg_00000000"}]}),
             ]
         );
+    }
+
+    #[test]
+    fn dragging_a_grip_moves_its_block_and_cells_save_as_the_table() {
+        let mut state = state("owner");
+        rich_sample(&mut state);
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (1040.0, 1100.0), env);
+        rt.frame(0.0);
+        // Drag the table's grip onto the top half of the code block.
+        let (gx, gy) = rt.find("grip/e5f8").expect("the table's grip");
+        let (_, cy) = rt.find("block/c3d5").expect("the code block");
+        let to = cy - 10.0;
+        rt.pointer_down(gx, gy);
+        for step in 1..=10 {
+            rt.pointer_move(gx, gy + (to - gy) * step as f32 / 10.0);
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.drop_hint.map(|(_, below)| below), Some(false));
+        rt.pointer_up(gx, to);
+        rt.frame(1.0 / 60.0);
+        // It goes after the last block above the code: the nested to-do.
+        assert!(matches!(&rt.state.queued[..],
+            [Queued::Move { block, after }] if block == "e5f8" && after.as_deref() == Some("f6a2")));
+        assert_eq!(rt.state.drop_hint, None);
+        rt.state.queued.clear();
+
+        // A text block drags by the grip beside the caret's line, though
+        // pressing the grip takes focus from its editor.
+        let first = run_keys(&rt.state)[0];
+        tap(&mut rt, &format!("run/{first}"));
+        let at = rt
+            .state
+            .run_edit(first)
+            .text
+            .find("two")
+            .expect("the bullet");
+        rt.update(|s, _| s.run_edit(first).set_caret(at));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (gx, gy) = rt.find("grip/b2e6").expect("a grip beside \"two\"");
+        let (tx, ty) = rt.find("cell/e5f8/0/0").expect("the table's first cell");
+        rt.pointer_move(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(gx, gy);
+        for step in 1..=10 {
+            let f = step as f32 / 10.0;
+            rt.pointer_move(gx + (tx - gx) * f, gy + (ty - gy) * f);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        // Onto the table's top half: after the block above the table.
+        assert!(matches!(&rt.state.queued[..],
+            [Queued::Move { block, after }] if block == "b2e6" && after.as_deref() == Some("e5f7")));
+        assert_eq!(rt.state.grip_held, None);
+        rt.state.queued.clear();
+
+        // Typing in a cell saves the whole table, based on its rev.
+        tap(&mut rt, "cell/e5f8/1/1");
+        rt.state.cell_edit("e5f8", 1, 1).set_caret(usize::MAX);
+        rt.key(KeyEvent {
+            key: rune::Key::Text("!".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        let (id, value, rev) = rt.state.due_table(100.0).expect("the table is due");
+        assert_eq!((id.as_str(), rev), ("e5f8", 3));
+        assert_eq!(value["rows"][1][1], serde_json::json!({"text": "a | b!"}));
+        assert_eq!(value["align"], serde_json::json!([null, "right"]));
+        // Its controls show once a cell is focused; a row goes in below it.
+        tap(&mut rt, "table-row-below/e5f8");
+        let (_, value, _) = rt.state.due_table(100.0).expect("saved at once");
+        assert_eq!(value["rows"].as_array().map(Vec::len), Some(4));
+        assert_eq!(value["rows"][2][0], serde_json::json!({"text": ""}));
     }
 
     #[test]

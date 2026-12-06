@@ -140,6 +140,11 @@ pub enum Edit {
         block: String,
         rev: u64,
     },
+    /// Moves a block after another (`None`: to the top). Its `rev` stays.
+    Move {
+        block: String,
+        after: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
