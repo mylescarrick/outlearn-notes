@@ -584,10 +584,7 @@ fn link_field(link: &TextEdit, k: &Kit) -> El {
 fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
     let key = run.key;
     let c = &k.c;
-    let style = TextStyle {
-        line_height: (13.0f32 * 1.35 * 2.0).round() / 2.0,
-        ..k.ty.ui
-    };
+    let style = body(k);
     let (accent, muted) = (c.text_accent, c.text_muted);
     let mut field = rune::text_input(&run.edit, style)
         .key(format!("run/{key}"))
@@ -639,6 +636,17 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
     if let Some((at, rows, menu)) = menu_view(s, key, k) {
         field = field.line_widget(at, rows as f32 * MENU_ROW + 14.0, menu);
     }
+    // A click in a gap puts the caret at the end of the block above it.
+    for (at, gap) in block_gaps(&run.edit) {
+        let spacer = el()
+            .w_full()
+            .h(gap)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.run_edit(key).set_caret(at);
+                tx.focus(format!("run/{key}"), false);
+            });
+        field = field.line_widget(at, gap, spacer);
+    }
     col()
         .key(format!("runbox/{key}"))
         .role("textbox")
@@ -648,6 +656,67 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit) -> El {
 }
 
 const MENU_ROW: f32 = 28.0;
+
+/// Body text on the page: rune-kit Markdown's reading size and line, so
+/// text being edited and blocks drawn as Markdown share one rhythm.
+fn body(k: &Kit) -> TextStyle {
+    TextStyle {
+        line_height: 22.0,
+        ..k.ty.body
+    }
+}
+
+/// How a line spaces from its neighbours: the space above and below it.
+fn margins(edit: &TextEdit, line: usize, start: usize) -> [f32; 2] {
+    let todo = crate::doc::todo_line(edit, start).is_some();
+    match edit.blocks().get(line).copied().unwrap_or(Block::Paragraph) {
+        Block::Heading(1) => [28.0, 12.0],
+        Block::Heading(2) => [24.0, 10.0],
+        Block::Heading(_) => [20.0, 8.0],
+        Block::Bullet(_) | Block::Numbered(_) => [8.0, 12.0],
+        Block::Paragraph if todo => [8.0, 12.0],
+        Block::Quote => [16.0, 16.0],
+        Block::Code | Block::Rule => [12.0, 12.0],
+        Block::Paragraph => [0.0, 12.0],
+    }
+}
+
+/// The space between a run's blocks, as rune-kit Markdown spaces them
+/// (`MarkdownStyle::from_kit`): each gap is the larger of the margins either
+/// side, as CSS collapses them, and list items sit 4 apart. The editor has no
+/// block spacing, so each gap is an empty line widget under a block's last
+/// line: display-only, leaving the text, caret and undo alone.
+fn block_gaps(edit: &TextEdit) -> Vec<(usize, f32)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in edit.text.split('\n') {
+        lines.push(start..start + line.len());
+        start += line.len() + 1;
+    }
+    let list = |i: usize, start: usize| {
+        matches!(
+            edit.blocks().get(i),
+            Some(Block::Bullet(_) | Block::Numbered(_))
+        ) || crate::doc::todo_line(edit, start).is_some()
+    };
+    let mut gaps = Vec::new();
+    for (i, pair) in lines.windows(2).enumerate() {
+        let (this, next) = (&pair[0], &pair[1]);
+        let same =
+            |b: Block| edit.blocks().get(i) == Some(&b) && edit.blocks().get(i + 1) == Some(&b);
+        // A soft break continues the block; a code block's lines are one block.
+        if edit.soft_breaks().contains(&(i as u32 + 1)) || same(Block::Code) {
+            continue;
+        }
+        let gap = if list(i, this.start) && list(i + 1, next.start) {
+            4.0
+        } else {
+            margins(edit, i, this.start)[1].max(margins(edit, i + 1, next.start)[0])
+        };
+        gaps.push((this.end, gap));
+    }
+    gaps
+}
 const GUTTER: f32 = 20.0;
 
 /// A segment with a grip in its gutter that drags it (an object or table)
@@ -788,7 +857,14 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
             line = line.fill(c.layer_01);
         }
         for (ci, edit) in cells.iter().enumerate() {
-            let style = if r == 0 { k.ty.ui_medium } else { k.ty.ui };
+            let style = if r == 0 {
+                TextStyle {
+                    weight: 600.0,
+                    ..body(k)
+                }
+            } else {
+                body(k)
+            };
             let (a, b, d, e) = (id.clone(), id.clone(), id.clone(), id.clone());
             let mut field = rune::text_input(edit, style)
                 .key(format!("cell/{id}/{r}/{ci}"))
