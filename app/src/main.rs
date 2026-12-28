@@ -200,6 +200,40 @@ impl Run {
     }
 }
 
+/// A page named in the sidebar before it's created: in `space`, under the
+/// page at path `parent` (or at the top).
+pub struct Naming {
+    pub space: String,
+    pub parent: Option<String>,
+    pub edit: TextEdit,
+}
+
+/// A page path segment for `name`: lowercase letters and digits joined by
+/// single hyphens (`spec/page-format.md`), unlike any in `taken`.
+fn slug(name: &str, taken: &HashSet<&str>, parent: Option<&str>) -> String {
+    let mut base = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.is_empty() && !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    let mut base: String = base.trim_end_matches('-').chars().take(56).collect();
+    base = base.trim_end_matches('-').to_string();
+    if base.is_empty() {
+        base = "page".into();
+    }
+    let full = |seg: &str| parent.map_or(seg.to_string(), |p| format!("{p}/{seg}"));
+    let mut seg = base.clone();
+    let mut n = 2;
+    while taken.contains(full(&seg).as_str()) {
+        seg = format!("{base}-{n}");
+        n += 1;
+    }
+    full(&seg)
+}
+
 /// An object's Markdown source being edited.
 pub struct Editing {
     pub id: String,
@@ -247,6 +281,8 @@ pub struct State {
     stale: bool,
     /// A new page is being created; another press waits for it.
     creating: bool,
+    /// A page being named in the sidebar before it's created.
+    pub naming: Option<Naming>,
     /// The row picked in the `/` menu or `[[` picker.
     pub menu_sel: usize,
     /// Where Escape closed a menu (its run and where its query starts), so
@@ -315,6 +351,7 @@ fn init() -> State {
         convert_refused: None,
         stale: false,
         creating: false,
+        naming: None,
         menu_sel: 0,
         menu_closed: None,
         open_due: None,
@@ -1715,6 +1752,65 @@ impl State {
         });
     }
 
+    /// Starts naming a new page in the sidebar: at the top of `space`, or
+    /// under the page at path `parent`.
+    pub fn start_naming(&mut self, space: &str, parent: Option<String>) {
+        if !self.can_edit_in(space) {
+            return;
+        }
+        self.collapsed.remove(space);
+        self.naming = Some(Naming {
+            space: space.to_string(),
+            parent,
+            edit: focused(""),
+        });
+    }
+
+    pub fn naming_edit(&mut self) -> &mut TextEdit {
+        &mut self
+            .naming
+            .get_or_insert_with(|| Naming {
+                space: String::new(),
+                parent: None,
+                edit: TextEdit::default(),
+            })
+            .edit
+    }
+
+    /// The path a page being named gets: its name as a slug, under its
+    /// parent, unlike any page in the Space.
+    pub fn naming_path(&self, naming: &Naming) -> String {
+        let taken: HashSet<&str> = match self.pages.get(&naming.space) {
+            Some(Load::Ready(pages)) => pages.iter().map(|p| p.path.as_str()).collect(),
+            _ => HashSet::new(),
+        };
+        slug(naming.edit.text.trim(), &taken, naming.parent.as_deref())
+    }
+
+    pub fn cancel_naming(&mut self) {
+        self.naming = None;
+    }
+
+    /// Return in the name field: creates the page, its path made from the
+    /// name, and opens it. An empty name cancels.
+    pub fn finish_naming(&mut self) {
+        let Some(naming) = self.naming.take() else {
+            return;
+        };
+        let name = naming.edit.text.trim().to_string();
+        if name.is_empty() || self.creating {
+            return;
+        }
+        let path = self.naming_path(&naming);
+        self.creating = true;
+        self.finish_edit();
+        let space = naming.space;
+        self.call(move |api| {
+            let result = api.create_page(&space, &path, &name);
+            Msg::Created(space, result)
+        });
+    }
+
     pub fn toggle_space(&mut self, space: &str) {
         if !self.collapsed.remove(space) {
             self.collapsed.insert(space.to_string());
@@ -1906,13 +2002,19 @@ impl State {
                 self.load_pages(space.clone());
                 self.notice = None;
                 self.selected = Some((space, page.id.clone()));
+                let untitled = page.title == "Untitled";
                 self.page = Some(Load::Ready(page));
                 self.segments.clear();
                 self.rebuild();
-                // Select the heading, so typing names the page.
+                // An untitled page selects its heading, so typing names it;
+                // a named one puts the caret after it, to start writing.
                 if let Some(Segment::Run(run)) = self.segments.first_mut() {
                     let end = run.edit.line_range(0).end;
-                    run.edit.set_selection(0, end);
+                    if untitled {
+                        run.edit.set_selection(0, end);
+                    } else {
+                        run.edit.set_caret(run.edit.text.len());
+                    }
                     self.active = Some(run.key);
                     self.focus_due = Some(format!("run/{}", run.key));
                 }
@@ -2794,6 +2896,82 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let (_, value, _) = rt.state.due_table(100.0).expect("equal");
         assert!(value.get("widths").is_none());
+    }
+
+    #[test]
+    fn a_new_page_is_named_in_the_sidebar_and_its_path_follows_the_name() {
+        let none = HashSet::new();
+        assert_eq!(
+            slug("Pymble: early thoughts!", &none, None),
+            "pymble-early-thoughts"
+        );
+        assert_eq!(slug("  --  ", &none, None), "page");
+        let taken = HashSet::from(["notes-app/ideas", "notes-app/ideas-2"]);
+        assert_eq!(
+            slug("Ideas", &taken, Some("notes-app")),
+            "notes-app/ideas-3"
+        );
+        assert_eq!(slug("Ideas", &taken, None), "ideas");
+
+        let mut state = state("owner");
+        // `-` sorts before `/`, so the server lists this between
+        // notes-app and notes-app/imported.
+        if let Some(Load::Ready(pages)) = state.pages.get_mut("sp_personal") {
+            pages.insert(
+                1,
+                PageSummary {
+                    id: "pg_dash".into(),
+                    path: "notes-app-two".into(),
+                    title: "Notes app two".into(),
+                },
+            );
+        }
+        let mut rt = runtime_of(state);
+        let y = |rt: &Runtime<State>, key: &str| rt.find(key).expect(key).1;
+        // The tree keeps a page's children under it.
+        assert!(
+            y(&rt, "page/sp_personal/pg_a1b2c3d4") < y(&rt, "page/sp_personal/pg_dash"),
+            "imported sits under notes-app, before notes-app-two"
+        );
+        let type_text = |rt: &mut Runtime<State>, text: &str| {
+            for c in text.chars() {
+                rt.key(KeyEvent {
+                    key: rune::Key::Text(c.into()),
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let press = |rt: &mut Runtime<State>, key: rune::Key| {
+            rt.key(KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+
+        // Inside the page shown: the name field shows after its pages.
+        tap(&mut rt, "new-inside/pg_3k9x2m7q");
+        let at = y(&rt, "naming");
+        assert!(
+            at > y(&rt, "page/sp_personal/pg_a1b2c3d4") && at < y(&rt, "page/sp_personal/pg_dash")
+        );
+        type_text(&mut rt, "Ideas");
+        let naming = rt.state.naming.as_ref().expect("naming");
+        assert_eq!(rt.state.naming_path(naming), "notes-app/ideas");
+        press(&mut rt, rune::Key::Escape);
+        assert!(rt.state.naming.is_none() && rt.find("naming").is_none());
+
+        // A new topic at the top of the Space: Return creates it.
+        tap(&mut rt, "new-topic/sp_personal");
+        type_text(&mut rt, "Pymble: early thoughts");
+        let naming = rt.state.naming.as_ref().expect("naming");
+        assert_eq!(rt.state.naming_path(naming), "pymble-early-thoughts");
+        press(&mut rt, rune::Key::Enter);
+        assert!(rt.state.naming.is_none());
+        assert!(rt.state.creating, "the page is being created");
     }
 
     #[test]

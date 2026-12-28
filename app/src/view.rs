@@ -7,7 +7,10 @@ use rune::{
     PointerEvent, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea,
+    TextInput, glyphs,
+};
 
 use crate::slash::Trigger;
 use crate::table::Table;
@@ -204,13 +207,33 @@ fn sidebar(s: &State, k: &Kit) -> El {
             .key(format!("space/{}", space.id))
             .collapsed(collapsed)
             .on_toggle(move |s: &mut State, _| s.toggle_space(&id));
+        if space.role != "viewer" {
+            let id = space.id.clone();
+            section = section.action(
+                add_button(k, "New topic")
+                    .on_press(move |s: &mut State| s.start_naming(&id, None))
+                    .build(k)
+                    .key(format!("new-topic/{}", space.id)),
+            );
+        }
+        let naming = s.naming.as_ref().filter(|n| n.space == space.id);
         match s.pages.get(&space.id) {
             Some(Load::Ready(pages)) => {
                 section = section.count(pages.len());
                 if pages.is_empty() {
                     section = section.row(note("No pages.", k));
                 }
-                for page in pages {
+                // By path segment, so `a/b` follows `a` even when `a-c` exists
+                // (the server sorts by the whole path, where `-` comes before `/`).
+                let mut pages: Vec<_> = pages.iter().collect();
+                pages.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+                let naming_after = naming.and_then(|n| n.parent.as_deref()).and_then(|pp| {
+                    let inside = format!("{pp}/");
+                    pages
+                        .iter()
+                        .rposition(|p| p.path == pp || p.path.starts_with(&inside))
+                });
+                for (i, page) in pages.iter().copied().enumerate() {
                     let selected = s
                         .selected
                         .as_ref()
@@ -218,16 +241,36 @@ fn sidebar(s: &State, k: &Kit) -> El {
                     let (sp, pg) = (space.id.clone(), page.id.clone());
                     // The tree comes from paths: `a/b` sits under `a`.
                     let depth = page.path.matches('/').count().min(6) as u8;
-                    section = section.row(
-                        SidebarRow::new(page.title.clone())
-                            .icon(&glyphs::FILE_TEXT)
-                            .depth(depth)
-                            .height(28.0)
-                            .selected(selected)
-                            .on_select(move |s: &mut State, _| s.select(sp.clone(), pg.clone()))
-                            .build(k)
-                            .key(format!("page/{}/{}", space.id, page.id)),
-                    );
+                    let mut row = SidebarRow::new(page.title.clone())
+                        .icon(&glyphs::FILE_TEXT)
+                        .depth(depth)
+                        .height(28.0)
+                        .selected(selected)
+                        .on_select(move |s: &mut State, _| s.select(sp.clone(), pg.clone()));
+                    // The page shown can take pages under it (paths go 8 deep).
+                    if selected && space.role != "viewer" && depth < 7 {
+                        let (sp, path) = (space.id.clone(), page.path.clone());
+                        row = row.trailing(
+                            add_button(k, "New page inside")
+                                .on_press(move |s: &mut State| {
+                                    s.start_naming(&sp, Some(path.clone()))
+                                })
+                                .build(k)
+                                .key(format!("new-inside/{}", page.id)),
+                        );
+                    }
+                    section =
+                        section.row(row.build(k).key(format!("page/{}/{}", space.id, page.id)));
+                    // A page named under another shows after it and the pages
+                    // already under it.
+                    if let Some(n) = naming.filter(|_| Some(i) == naming_after) {
+                        let parent_depth =
+                            n.parent.as_deref().map_or(0, |p| p.matches('/').count());
+                        section = section.row(naming_row(n, (parent_depth + 1).min(7) as u8, k));
+                    }
+                }
+                if let Some(n) = naming.filter(|n| n.parent.is_none()) {
+                    section = section.row(naming_row(n, 0, k));
                 }
             }
             Some(Load::Failed(error)) => section = section.row(note(error, k)),
@@ -237,6 +280,30 @@ fn sidebar(s: &State, k: &Kit) -> El {
     }
     let _ = c;
     list.build(k)
+}
+
+fn add_button(_: &Kit, label: &str) -> IconButton {
+    IconButton::new(&glyphs::PLUS)
+        .control_size(ControlSize::Small)
+        .variant(IconButtonVariant::GhostMuted)
+        .label(label)
+}
+
+/// The name field for a page not created yet: Return creates it, Escape
+/// (or an empty name) drops it.
+fn naming_row(n: &crate::Naming, depth: u8, k: &Kit) -> El {
+    SidebarRow::new("")
+        .icon(&glyphs::FILE_TEXT)
+        .depth(depth)
+        .height(28.0)
+        .renaming(
+            &n.edit,
+            |s: &mut State| s.naming_edit(),
+            |s: &mut State, _| s.finish_naming(),
+            |s: &mut State, _| s.cancel_naming(),
+        )
+        .build(k)
+        .key("naming")
 }
 
 fn note(message: &str, k: &Kit) -> El {
