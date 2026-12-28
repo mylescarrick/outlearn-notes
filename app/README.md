@@ -74,6 +74,10 @@ they work offline and signed out. Once you sign in, the phone sends what you add
 lists the to-dos on every page. A banner above the list says when they aren't reaching the server,
 because you're signed out, partway through signing in or offline, and offers the next step.
 
+It wears Outlearn's identity on iOS's own shapes (`theme` in `src/phone.rs`): Outlearn's warm greys,
+white cards, San Francisco type, large titles and grouped lists. Orange `#cc461a` marks only the
+app's icon and a screen's one main action. The icon is Outlearn's O with a to-do's tick inside.
+
 ```sh
 rustup target add aarch64-apple-ios-sim
 NOTES_PUBLIC_URL=https://<your notes host> app/scripts/bundle-ios.sh sim out

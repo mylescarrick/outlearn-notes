@@ -14,12 +14,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use rune::{
-    App, AppSpec, Cx, El, Icon, Image, ImageCache, KeyboardDismissMode, ScrollSpec, TextEdit,
-    TextStyle, Tx, Waker, col, el, row, text,
+    App, AppSpec, Color, Cx, El, Haptic, Icon, Image, ImageCache, ImpactStrength,
+    KeyboardDismissMode, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Kit, ListRow, Markdown, MarkdownStyle,
-    NavigationPage, NavigationStack, NavigationStackState, TextInput, glyphs,
+    Button, ButtonVariant, ControlSize, Dialog, DialogMetrics, Kit, Markdown, MarkdownStyle,
+    NavigationPage, NavigationStack, NavigationStackState, PaletteFocus, PaletteSeed, Radius,
+    TextInput, glyphs,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,9 +30,10 @@ use crate::{Load, doc};
 /// The scheme is the bundle ID; `bundle-ios.sh` registers it.
 const REDIRECT: &str = "education.outlearn.notes:/callback";
 const MARGIN: f32 = 16.0;
-const TAB_BAR: f32 = 50.0;
-/// Where a `ListRow`'s title starts.
-const ROW_INSET: f32 = 10.0;
+/// With its top line, 49 pt as UIKit's is; the icon and label sit where its do.
+const TAB_BAR: f32 = 48.0;
+/// The corner of a card.
+const CARD: f32 = 12.0;
 /// How long after a sync fails to try again, while the app is open.
 const RETRY: Duration = Duration::from_secs(20);
 
@@ -865,21 +867,116 @@ fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
     }
 }
 
-fn view(s: &State, cx: &mut Cx<State>) -> El {
+/// Outlearn's colours on iOS's own type and shapes. As on outlearn.education,
+/// orange marks a view's one main action and everything else is neutral.
+fn theme(dark: bool, text_scale: f32) -> Kit {
+    let hex =
+        |light: &str, night: &str| rune::hex(if dark { night } else { light }).expect("a colour");
     // rune-kit's type is sized for a desktop; 1.2 brings body text to 17 pt.
-    let mut k = Kit::neutral(cx.system_dark())
-        .with_touch_controls(true)
-        .with_text_scale(1.2 * cx.system_text_scale());
-    if !cx.system_dark() {
-        // Warm paper, not the kit's blue grey.
-        k.c.page = rune::hex("#f8f7f4").expect("a colour");
-        k.c.layer_01 = k.c.page;
-        k.c.bg_deep = k.c.page;
+    let mut k = Kit::from_palette_focus(
+        PaletteSeed {
+            bg: hex("#f2efe9", "#221f1a"),
+            fg: hex("#221f1a", "#e9e5dc"),
+            accent: hex("#cc461a", "#cc461a"),
+        },
+        PaletteFocus::Ink,
+    )
+    .with_touch_controls(true)
+    .with_text_scale(1.2 * text_scale);
+    // Cards, fields and buttons lie on the page as white paper.
+    k.c.bg_base = hex("#ffffff", "#2c2924");
+    k.c.bg_button_neutral = k.c.bg_base;
+    k.c.layer_01 = hex("#e9e5dc", "#2c2924");
+    k.c.text_muted = hex("#67655f", "#a19c92");
+    // Links are underlined ink.
+    k.c.text_accent = k.c.text_base;
+    k.radius = Radius {
+        xs: 4.0,
+        sm: 6.0,
+        md: 10.0,
+        lg: 12.0,
+        xl: 14.0,
+    };
+    let dialog = DialogMetrics {
+        radius: 20.0,
+        fill: Some(hex("#ffffff", "#2c2924")),
+        ..DialogMetrics::kit(&k)
+    };
+    k.metrics.dialog = Some(dialog);
+    matte(&k, k.c.bg_contrast, k.c.text_contrast)
+}
+
+/// Solid buttons in a flat colour, without the kit's sheen and shadow.
+fn matte(k: &Kit, fill: Color, label: Color) -> Kit {
+    let mut k = k.clone();
+    k.c.bg_contrast = fill;
+    k.c.text_contrast = label;
+    // What the sheen is mixed from.
+    k.c.white = fill;
+    k.elevation.button_contrast.clear();
+    k
+}
+
+/// The kit for a view's one main action.
+fn main_action(k: &Kit) -> Kit {
+    matte(k, k.c.bg_accent, Color::WHITE)
+}
+
+/// A tab's first screen, under iOS's large title.
+fn titled(title: &str, action: Option<El>, content: El, top: f32, k: &Kit) -> El {
+    let bar = row()
+        .w_full()
+        .pl(MARGIN)
+        .pr(4.0)
+        .h(52.0)
+        .items_center()
+        .child(
+            text(title.to_owned())
+                .font(
+                    TextStyle {
+                        size: 34.0,
+                        weight: 700.0,
+                        ..k.ty.body
+                    }
+                    .lh(41.0),
+                )
+                .color(k.c.text_base)
+                .truncate()
+                .role("heading")
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(action);
+    col()
+        .w_full()
+        .h_full()
+        .pt(top)
+        .child(bar)
+        .child(col().w_full().grow(1.0).min_h(0.0).child(content))
+}
+
+/// Rows on one card, as iOS groups them, with a line between each.
+fn card(rows: Vec<El>, k: &Kit) -> El {
+    let mut card = col()
+        .mx(MARGIN)
+        .radius(CARD)
+        .clip_rounded(CARD)
+        .fill(k.c.bg_base);
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(rune::hairline(k.c.border_strong).ml(MARGIN));
+        }
+        card = card.child(row);
     }
+    card
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = theme(cx.system_dark(), cx.system_text_scale());
     // The stack's page shadow shows along the screen's edge even at rest.
     let mut flat = k.clone();
     flat.elevation.floating.clear();
-    let [_, _, bottom, _] = cx.safe_area();
+    let [top, _, bottom, _] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
     let stack = match s.tab {
         Tab::Todos => NavigationStack::new("todos-nav", &s.todos)
@@ -889,7 +986,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .bar_fill(k.c.page)
                     // Choosing one leads back to typing.
                     .focus_return("draft"),
-                _ => NavigationPage::new("todos", "To-dos", todos(s, &k)).bar_fill(k.c.page),
+                _ => NavigationPage::new(
+                    "todos",
+                    "To-dos",
+                    titled("To-dos", None, todos(s, &k), top, &k),
+                )
+                .hide_bar(true),
             }),
         Tab::Pages => NavigationStack::new("pages-nav", &s.pages)
             .bind(|s: &mut State| &mut s.pages)
@@ -899,20 +1001,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     page_title(s, space, page),
                     page_view(s, space, page, &k),
                 )
+                .back_label("Pages")
                 .bar_fill(k.c.page),
                 _ => {
-                    let page =
-                        NavigationPage::new("pages", "Pages", pages(s, &k)).bar_fill(k.c.page);
-                    if !matches!(s.session, Session::SignedIn(_)) {
-                        return page;
-                    }
-                    page.trailing(
+                    let sign_out = matches!(s.session, Session::SignedIn(_)).then(|| {
                         Button::new("Sign out")
                             .variant(ButtonVariant::GhostMuted)
                             .on_press(|s: &mut State| s.leaving = true)
                             .build(&k)
-                            .key("sign-out"),
+                            .key("sign-out")
+                    });
+                    NavigationPage::new(
+                        "pages",
+                        "Pages",
+                        titled("Pages", sign_out, pages(s, &k), top, &k),
                     )
+                    .hide_bar(true)
                 }
             }),
     };
@@ -928,7 +1032,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The tabs ride above the keyboard, which is up from launch and would
     // otherwise hide the way to Pages.
     root = if keyboard > 0.0 {
-        root.child(tab_bar(s, 0.0, &k)).pb(keyboard)
+        root.child(tab_bar(s, 4.0, &k)).pb(keyboard)
     } else {
         root.child(tab_bar(s, bottom, &k))
     };
@@ -954,6 +1058,7 @@ fn sign_out_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .description(lines.join(" "))
         .width(320.0)
         .fit()
+        .close_button(false)
         .open(s.leaving)
         .on_close(close)
         .child(
@@ -999,19 +1104,27 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
     let tab = |tab: Tab, key: &'static str, label: &'static str, icon: &'static Icon| {
         let on = s.tab == tab;
         let color = if on { k.c.text_base } else { k.c.text_muted };
-        row()
+        col()
             .key(key)
             .role("tab")
             .label(label)
             .checked(on)
             .grow(1.0)
             .h(TAB_BAR)
-            .gap(8.0)
-            .center()
-            .child(rune::icon(icon, 18.0).color(color))
+            .pt(4.0)
+            .gap(4.5)
+            .items_center()
+            .child(rune::icon(icon, 26.0).color(color))
             .child(
                 text(label)
-                    .font(if on { k.ty.ui_medium } else { k.ty.ui })
+                    .font(
+                        TextStyle {
+                            size: 10.0,
+                            weight: 500.0,
+                            ..k.ty.small
+                        }
+                        .lh(12.0),
+                    )
                     .color(color),
             )
             .on_press(move |s: &mut State| s.show(tab))
@@ -1021,7 +1134,7 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
         .role("tablist")
         .w_full()
         .pb(bottom)
-        .child(el().w_full().h(1.0).fill(k.c.border_base))
+        .child(el().w_full().h(1.0).fill(k.c.border_strong).hairline())
         .child(
             row()
                 .w_full()
@@ -1044,12 +1157,12 @@ fn scroll(key: &'static str, body: El) -> El {
 fn todos(s: &State, k: &Kit) -> El {
     let c = &k.c;
     let page = s.topic.as_ref().map_or("To-dos", |t| t.title.as_str());
-    let add = col()
-        .key("add")
+    // A plain field sets its own text in by 8.
+    let field = row()
         .w_full()
-        .px(MARGIN)
-        .pt(8.0)
-        .pb(4.0)
+        .h(48.0)
+        .px(MARGIN - 8.0)
+        .items_center()
         .child(
             TextInput::new(&s.draft)
                 .label("Add a to-do")
@@ -1063,6 +1176,7 @@ fn todos(s: &State, k: &Kit) -> El {
                     }
                     tx.focus("draft", false);
                 })
+                .plain()
                 .build(k)
                 .key("draft")
                 .w_full()
@@ -1072,28 +1186,32 @@ fn todos(s: &State, k: &Kit) -> El {
                         tx.focus("draft", false);
                     }
                 }),
-        )
-        .child(
-            row()
-                .key("topic")
-                .role("button")
-                .label(format!("Add to: {page}"))
-                .h(44.0)
-                .gap(4.0)
-                .items_center()
-                .child(text("Add to").font(k.ty.small).color(c.text_muted))
-                .child(
-                    text(page.to_owned())
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                )
-                .child(rune::icon(&glyphs::CHEVRON_RIGHT, 14.0).color(c.text_muted))
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.refresh();
-                    NavigationStack::push(&mut s.todos, Screen::Topics, tx);
-                }),
         );
+    let into = row()
+        .key("topic")
+        .role("button")
+        .label(format!("Add to: {page}"))
+        .w_full()
+        .h(44.0)
+        .px(MARGIN)
+        .gap(8.0)
+        .items_center()
+        .press_fill(c.pressed)
+        .child(text("Add to").font(k.ty.ui).color(c.text_muted))
+        .child(
+            text(page.to_owned())
+                .font(k.ty.ui)
+                .color(c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(rune::icon(&glyphs::CHEVRON_RIGHT, 14.0).color(c.text_muted))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.refresh();
+            NavigationStack::push(&mut s.todos, Screen::Topics, tx);
+        });
+    let add = card(vec![field, into], k).key("add").mt(4.0).mb(12.0);
 
     let shown: Vec<&Todo> = s
         .store
@@ -1136,7 +1254,7 @@ fn todos(s: &State, k: &Kit) -> El {
                     .label(format!("Open {name}"))
                     .w_full()
                     .items_center()
-                    .child(heading(&name, MARGIN, k).pr(4.0).min_w(0.0))
+                    .child(heading(&name, 2.0 * MARGIN, k).pr(4.0).min_w(0.0))
                     .child(
                         rune::icon(&glyphs::CHEVRON_RIGHT, 14.0)
                             .color(c.text_muted)
@@ -1147,9 +1265,7 @@ fn todos(s: &State, k: &Kit) -> El {
                     }),
             );
         }
-        for todo in items {
-            list = list.child(todo_row(todo, k));
-        }
+        list = list.child(card(items.into_iter().map(|t| todo_row(t, k)).collect(), k));
     }
     let mut body = col().w_full().h_full().child(add);
     if let Some(error) = &s.error {
@@ -1179,7 +1295,14 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
                 Some(error) => error.clone(),
                 None => "Only on this iPhone until you sign in.".into(),
             },
-            Some(action("Sign in", "banner/sign-in", State::sign_in)),
+            Some(
+                Button::new("Sign in")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(State::sign_in)
+                    .build(&main_action(k))
+                    .key("banner/sign-in")
+                    .shrink_by(0.0),
+            ),
         ),
         Session::SigningIn(sign_in) => (
             "Finish signing in with Safari.".into(),
@@ -1202,16 +1325,15 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
     let banner = row()
         .key("banner")
         .mx(MARGIN)
-        .mb(8.0)
-        .pl(12.0)
+        .mb(12.0)
+        .pl(MARGIN)
         .pr(8.0)
         .py(8.0)
         .min_h(48.0)
         .gap(12.0)
         .items_center()
-        .radius(8.0)
-        .border(1.0, k.c.border_base)
-        .fill(k.c.bg_base)
+        .radius(CARD)
+        .border(1.0, k.c.border_strong)
         .child(
             text(message)
                 .font(k.ty.small)
@@ -1267,9 +1389,13 @@ fn todo_row(todo: &Todo, k: &Kit) -> El {
         .py(10.0)
         .gap(12.0)
         .items_center()
+        .press_fill(c.pressed)
         .child(check)
         .child(label)
-        .on_press(move |s: &mut State| s.toggle(&key))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.toggle(&key);
+            tx.haptic(Haptic::Impact(ImpactStrength::Light));
+        })
 }
 
 fn topics(s: &State, k: &Kit) -> El {
@@ -1279,41 +1405,49 @@ fn topics(s: &State, k: &Kit) -> El {
             NavigationStack::pop(&mut s.todos, tx);
         }
     };
-    let mut list = col().w_full().px(MARGIN - ROW_INSET).pb(24.0).child(
-        chosen(ListRow::new("To-dos"), s.topic.is_none(), k)
-            .key("choose/none")
-            .on_press(choose(None))
-            .build(k),
-    );
+    let tick = |on: bool| on.then(|| rune::icon(&glyphs::CHECK_SMALL, 22.0).color(k.c.text_base));
+    let inbox = page_row(
+        "choose/none".into(),
+        "To-dos",
+        0,
+        tick(s.topic.is_none()),
+        k,
+    )
+    .on_press(choose(None));
+    let mut list = col().w_full().pt(12.0).pb(24.0).child(card(vec![inbox], k));
     // A viewer can't add to a Space's pages.
     for entry in s.store.spaces.iter().filter(|e| e.space.role != "viewer") {
-        list = list.child(
-            heading(&entry.space.name, ROW_INSET, k).key(format!("space/{}", entry.space.id)),
-        );
-        for page in &entry.pages {
+        let rows: Vec<El> = entry
+            .pages
+            .iter()
             // That's the first row.
-            if is_inbox(&entry.space.kind, &page.path) {
-                continue;
-            }
-            let topic = Topic {
-                space: entry.space.id.clone(),
-                page: page.id.clone(),
-                title: page.title.clone(),
-            };
-            list = list.child(
-                indented(page).child(
-                    chosen(
-                        ListRow::new(page.title.clone()),
-                        s.topic.as_ref() == Some(&topic),
-                        k,
-                    )
-                    .key(format!("choose/{}", page.id))
-                    .on_press(choose(Some(topic)))
-                    .build(k)
-                    .w_full(),
-                ),
-            );
+            .filter(|page| !is_inbox(&entry.space.kind, &page.path))
+            .map(|page| {
+                let topic = Topic {
+                    space: entry.space.id.clone(),
+                    page: page.id.clone(),
+                    title: page.title.clone(),
+                };
+                let on = s.topic.as_ref() == Some(&topic);
+                page_row(
+                    format!("choose/{}", page.id),
+                    &page.title,
+                    depth(page),
+                    tick(on),
+                    k,
+                )
+                .on_press(choose(Some(topic)))
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
         }
+        list = list
+            .child(
+                heading(&entry.space.name, 2.0 * MARGIN, k)
+                    .key(format!("space/{}", entry.space.id)),
+            )
+            .child(card(rows, k));
     }
     if s.store.spaces.is_empty() {
         list = list.child(note("Sign in to choose a page.", k));
@@ -1321,26 +1455,41 @@ fn topics(s: &State, k: &Kit) -> El {
     scroll("topics-scroll", list)
 }
 
-/// Ticks the row that's chosen.
-fn chosen(row: ListRow, on: bool, k: &Kit) -> ListRow {
-    if on {
-        row.trailing(rune::icon(&glyphs::CHECK_SMALL, 20.0).color(k.c.text_base))
-    } else {
-        row
-    }
+/// A page in a list, set in under the page it belongs to.
+fn page_row(key: String, title: &str, depth: usize, trailing: Option<El>, k: &Kit) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(title.to_owned())
+        .w_full()
+        .min_h(48.0)
+        .pl(MARGIN + 16.0 * depth as f32)
+        .pr(MARGIN)
+        .py(10.0)
+        .gap(12.0)
+        .items_center()
+        .press_fill(k.c.pressed)
+        .child(
+            text(title.to_owned())
+                .font(k.ty.body)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .children(trailing)
 }
 
 /// The tree comes from paths: `a/b` sits under `a`.
-fn indented(page: &PageSummary) -> El {
-    let depth = page.path.matches('/').count().min(6);
-    row().w_full().pl(16.0 * depth as f32)
+fn depth(page: &PageSummary) -> usize {
+    page.path.matches('/').count().min(6)
 }
 
 fn pages(s: &State, k: &Kit) -> El {
     if !matches!(s.session, Session::SignedIn(_)) {
         return sign_in(s, k);
     }
-    let mut list = col().w_full().px(MARGIN - ROW_INSET).pb(24.0);
+    let mut list = col().w_full().pb(24.0);
     if let Some(error) = &s.pages_error {
         list = list.child(note(error, k).key("error"));
     } else if s.store.spaces.is_empty() {
@@ -1348,26 +1497,25 @@ fn pages(s: &State, k: &Kit) -> El {
     }
     for entry in &s.store.spaces {
         list = list.child(
-            heading(&entry.space.name, ROW_INSET, k).key(format!("space/{}", entry.space.id)),
+            heading(&entry.space.name, 2.0 * MARGIN, k).key(format!("space/{}", entry.space.id)),
         );
         if entry.pages.is_empty() {
-            list = list.child(note("No pages.", k));
+            list = list.child(note("No pages.", k).px(2.0 * MARGIN));
+            continue;
         }
-        for page in &entry.pages {
+        let rows = entry.pages.iter().map(|page| {
             let (space, id) = (entry.space.id.clone(), page.id.clone());
-            list = list.child(
-                indented(page).child(
-                    ListRow::new(page.title.clone())
-                        .key(format!("page/{}", page.id))
-                        .trailing(rune::icon(&glyphs::CHEVRON_RIGHT, 16.0).color(k.c.text_muted))
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            s.open_page(space.clone(), id.clone(), tx)
-                        })
-                        .build(k)
-                        .w_full(),
-                ),
-            );
-        }
+            let chevron = rune::icon(&glyphs::CHEVRON_RIGHT, 16.0).color(k.c.text_muted);
+            page_row(
+                format!("page/{}", page.id),
+                &page.title,
+                depth(page),
+                Some(chevron),
+                k,
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open_page(space.clone(), id.clone(), tx))
+        });
+        list = list.child(card(rows.collect(), k));
     }
     scroll("pages-scroll", list)
 }
@@ -1381,7 +1529,7 @@ fn sign_in(s: &State, k: &Kit) -> El {
                 "browser" => State::reopen_browser as fn(&mut State),
                 _ => State::sign_in,
             })
-            .build(k)
+            .build(&main_action(k))
             .key(key)
             .w_full()
     };
@@ -1456,7 +1604,7 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
                 source.replace_range(at + 1..at + 2, tick);
             }
             let (task_space, task_page) = (space.clone(), page.id.clone());
-            let mut body = col().w_full().px(MARGIN).pt(8.0).pb(32.0);
+            let mut body = col().w_full().px(MARGIN).pt(16.0).pb(32.0);
             if let Some(error) = &s.pages_error {
                 body = body.child(note(error, k).px(0.0).key("error").color(k.c.text_base));
             }
@@ -1473,10 +1621,11 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
             );
             body.child(
                 Markdown::new(source)
-                    .on_task(move |s: &mut State, _, at, on| {
+                    .on_task_tx(move |s: &mut State, _, at, on, tx| {
                         if let Some(n) = tasks.iter().position(|t| *t == at) {
                             let (space, page) = (task_space.clone(), task_page.clone());
                             s.tick_on_page(space, page, n, tasks.len(), on);
+                            tx.haptic(Haptic::Impact(ImpactStrength::Light));
                         }
                     })
                     .selectable(true)
@@ -1618,6 +1767,8 @@ pub fn run() {
             }),
             ("page", sample_page),
         ],
+        // San Francisco, which iOS keeps under these names.
+        families: ("System Font", ".SF UI Mono"),
         ..AppSpec::new("Notes", (390.0, 844.0), init, view)
     })
     .on_open_url(on_open_url)
