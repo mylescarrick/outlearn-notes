@@ -25,6 +25,7 @@ import {
   toSimple,
   writeRich,
 } from "./rich"
+import { addTodo, checkTodo, todosOf } from "./todos"
 
 // One Space: the single writer for its pages. Edits apply to the pages
 // table at once, so readers see them immediately, and are committed to the
@@ -72,6 +73,9 @@ export type PageSummary = {
   archived: boolean
   updatedAt: string
 }
+
+// Where a to-do added without a page or topic goes.
+const INBOX = { path: "to-dos", title: "To-dos" }
 
 export class NotFound extends Error {}
 export class Invalid extends Error {}
@@ -315,6 +319,20 @@ export class Space extends DurableObject<Env> {
       .toArray()
   }
 
+  // The pages with to-dos, in page tree order.
+  listTodos(includeDone: boolean) {
+    return this.sql
+      .exec<PageRow>("SELECT * FROM pages WHERE archived = 0 ORDER BY path")
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        path: row.path,
+        title: row.title,
+        todos: todosOf(load(row)).filter((t) => t.text.trim() && (includeDone || !t.checked)),
+      }))
+      .filter((page) => page.todos.length > 0)
+  }
+
   async history(ref: string, limit: number) {
     const row = this.row(ref)
     const commits = await this.git().history(row.file, limit)
@@ -517,6 +535,105 @@ export class Space extends DurableObject<Env> {
         return { pageId: row.id, blocks: 1, bytes: 0 }
       },
     )
+  }
+
+  // The page a new to-do goes on: the one named, the top-level page titled
+  // `topic`, or the inbox. `row` is null when that page is still to be made.
+  private todoPage(input: { page?: string; topic?: string }) {
+    if (input.page !== undefined) {
+      const row = this.row(input.page)
+      if (row.archived === 1) throw new Invalid(`The page "${row.path}" is archived.`)
+      return { row, path: row.path, title: row.title }
+    }
+    const top = this.sql
+      .exec<PageRow>("SELECT * FROM pages WHERE archived = 0 AND path NOT LIKE '%/%' ORDER BY path")
+      .toArray()
+    const at = (path: string) => top.find((r) => r.path === path) ?? null
+    if (input.topic === undefined) return { row: at(INBOX.path), ...INBOX }
+    const title = input.topic.trim()
+    const named = top.find((r) => r.title.trim().toLowerCase() === title.toLowerCase())
+    if (named) return { row: named, path: named.path, title: named.title }
+    const slug =
+      title
+        .normalize("NFKD")
+        .replace(/\p{M}/gu, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .slice(0, 60)
+        .replace(/^-|-$/g, "") || "topic"
+    let path = slug
+    for (let n = 2; at(path); n++) path = `${slug}-${n}`
+    return { row: null, path, title }
+  }
+
+  // Adds a to-do to a page, making the page if it's a new topic or the
+  // inbox. `id` is the new block's ID, made by the sender: sending the same
+  // one again adds nothing.
+  async addTodo(
+    actor: Actor,
+    input: { text: string; id?: string; page?: string; topic?: string },
+  ): Promise<{ page: PageSummary; todo: string; added: boolean }> {
+    const { id } = input
+    const sent = () => {
+      if (id === undefined) return null
+      const row = this.sql
+        .exec<PageRow>("SELECT * FROM pages WHERE instr(source, ?) > 0", id)
+        .toArray()
+        .find((r) => load(r).blocks.some((b) => b.id === id))
+      return row ? { page: this.summary(row.id), todo: id, added: false } : null
+    }
+    const before = sent()
+    if (before) return before
+    const target = this.todoPage(input)
+    const files = filesOf(target.row?.file ?? fileFor(target.path, false, true))
+    let todo = ""
+    let added = true
+    const { page } = await this.edit(actor, files, `Add a to-do to ${target.path}`, () => {
+      // Another request may have landed while a handoff commit pushed.
+      const again = sent()
+      if (again) {
+        todo = again.todo
+        added = false
+        return { pageId: again.page.id, blocks: 0, bytes: 0 }
+      }
+      const { row, path, title } = this.todoPage(input)
+      const old = row ? load(row) : null
+      const next: AnyPage = old
+        ? structuredClone(old)
+        : toRich({ id: newPageId(), title, tags: [], extra: {}, blocks: [] })
+      todo = addTodo(next, input.text, id)
+      this.putPage(next, path, false, actor)
+      return { pageId: next.id, ...measure(old, next) }
+    })
+    return { page, todo, added }
+  }
+
+  // Ticks or unticks a to-do. `expect` is its text as the caller read it: a
+  // Markdown task item is known only by its place in its block, so without
+  // it a list that changed could get the wrong item ticked.
+  async setTodo(actor: Actor, ref: string, id: string, checked: boolean, expect: string) {
+    const find = () => {
+      const row = this.row(ref)
+      const page = load(row)
+      const todo = todosOf(page).find((t) => t.id === id)
+      if (!todo || todo.text !== expect) {
+        throw new Invalid(
+          `${CONFLICT} to-do "${id}" ${todo ? "changed" : "was deleted"} since you loaded it.`,
+        )
+      }
+      return { row, page, todo }
+    }
+    const { row, todo } = find()
+    if (todo.checked === checked) return { page: this.summary(row.id), todo: id, checked }
+    const message = `${checked ? "Tick" : "Untick"} a to-do on ${row.path}`
+    const { page } = await this.edit(actor, filesOf(row.file), message, () => {
+      const now = find()
+      const next = structuredClone(now.page)
+      checkTodo(next, id, checked)
+      this.putPage(next, now.row.path, now.row.archived === 1, actor)
+      return { pageId: now.row.id, ...measure(now.page, next) }
+    })
+    return { page, todo: id, checked }
   }
 
   // Sets a page's content back to what it was at a commit.

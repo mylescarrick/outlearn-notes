@@ -14,12 +14,19 @@ import { CONFLICT } from "./space"
 //   POST  /mcp/api/spaces/<space>/pages                create a page {path, title, markdown?}
 //   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
 //   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?}
+//   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
+//   POST  /mcp/api/todos                               add one {text, id?, space?, page? | topic?}
+//   PATCH /mcp/api/todos                               tick one {space, page, todo, checked, expect}
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
 //   GET   /mcp/api/spaces/<space>/attachments/<id>     an attachment and a download URL
 //
 // Writes answer with the page as GET reads it, so the app has the new block
 // IDs. An edit whose `expect` no longer matches its block answers 409.
+//
+// A new to-do goes to the personal Space's To-dos page unless it names a
+// Space, a page or a topic (a top-level page's title, made if it's new). Its
+// `id` is the block's, made by the app: adding the same one twice adds it once.
 
 export const API_PREFIX = "/mcp/api/"
 
@@ -61,6 +68,24 @@ const createBody = z.object({
   format: z.enum(["simple", "rich"]).optional(),
   message: z.string().max(500).optional(),
 })
+const addTodoBody = z.object({
+  text: z.string().min(1).max(2000),
+  // Always 12 characters, so one never meets another block's ID by chance.
+  id: z
+    .string()
+    .regex(/^[a-z0-9]{12}$/)
+    .optional(),
+  space: z.string().default("personal"),
+  page: z.string().optional(),
+  topic: z.string().trim().min(1).max(200).optional(),
+})
+const setTodoBody = z.object({
+  space: z.string(),
+  page: z.string(),
+  todo: z.string(),
+  checked: z.boolean(),
+  expect: z.string(),
+})
 const versionBody = z.object({ message: z.string().max(500).optional() })
 const uploadBody = z.object({
   filename: z.string().min(1).max(200),
@@ -76,7 +101,7 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     .map(decodeURIComponent)
   const [first, space = "", kind] = parts
   const key =
-    parts.length === 1 && (first === "me" || first === "spaces")
+    parts.length === 1 && (first === "me" || first === "spaces" || first === "todos")
       ? first
       : first === "spaces" && kind === "pages"
         ? parts.length === 3
@@ -102,6 +127,19 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
         return Response.json(ops.user)
       case "GET spaces":
         return Response.json(await ops.listSpaces())
+      case "GET todos": {
+        const done = new URL(request.url).searchParams.get("done") === "1"
+        return Response.json(await ops.listTodos(undefined, done))
+      }
+      case "POST todos": {
+        const { space, ...todo } = await body(addTodoBody)
+        const result = await ops.addTodo(space, strip(todo))
+        return Response.json(result, { status: result.added ? 201 : 200 })
+      }
+      case "PATCH todos": {
+        const { space, page, todo, checked, expect } = await body(setTodoBody)
+        return Response.json(await ops.setTodo(space, page, todo, checked, expect))
+      }
       case "GET pages":
         return Response.json(await ops.listPages(space))
       case "POST pages": {
@@ -136,7 +174,7 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     if (message.startsWith(CONFLICT)) return error(409, message)
     if (/^No (page|block|attachment) /.test(message)) return error(404, message)
     if (
-      /^(A page already exists|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(
+      /^(A page already exists|The page "[^"]*" is archived|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(
         message,
       )
     )

@@ -80,7 +80,7 @@ is safer than rewriting a long page. On a rich page, a block replaced with Markd
 Markdown can't say (underline, colour); give the block as JSON in value to keep it. Edits are saved at once and
 committed to the Space's git history in batches; call save_version to commit now with a message.
 To-dos are Markdown task items (- [ ] / - [x]), or {"type":"todo","checked":true,...} on rich
-pages. Link to another page with [text](notes:<pageId>), or a "page" mark on rich pages.
+pages. list_todos gathers them from every page; add_todo files a new one. Link to another page with [text](notes:<pageId>), or a "page" mark on rich pages.
 Tables are GFM tables, or {"type":"table","rows":[[{"text":"Head"}],[{"text":"Cell"}]]} on rich
 pages (the first row is the header). Reorder blocks with a move edit, {"op":"move","block","after"}.
 Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
@@ -237,6 +237,60 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     },
     ({ space, page, archived, message }) =>
       run(() => ops.archivePage(space, page, archived, message)),
+  )
+
+  // ── To-dos ──
+
+  server.registerTool(
+    "list_todos",
+    {
+      description:
+        "List to-dos from the pages of one Space or every Space you can use, grouped by Space and page. Open ones only, unless include_done.",
+      inputSchema: z.object({ space: space.optional(), include_done: z.boolean().default(false) }),
+      annotations: readOnly,
+    },
+    ({ space, include_done }) => run(() => ops.listTodos(space, include_done)),
+  )
+
+  server.registerTool(
+    "add_todo",
+    {
+      description:
+        "Add a to-do to a page. Name the page, or a topic; without either it goes to the Space's To-dos page. Use update_page to add one with formatting or at a certain place.",
+      inputSchema: z.object({
+        space: space.default("personal"),
+        text: z.string().min(1).max(2000).describe("The to-do as plain text, on one line."),
+        page: page.optional(),
+        topic: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe("A top-level page's title. The page is created if there isn't one."),
+      }),
+      annotations: writes,
+    },
+    ({ space, ...input }) => run(() => ops.addTodo(space, strip(input))),
+  )
+
+  server.registerTool(
+    "set_todo",
+    {
+      description: "Tick a to-do from list_todos, or untick it with checked: false.",
+      inputSchema: z.object({
+        space,
+        page,
+        todo: z.string().describe("The to-do's id from list_todos."),
+        expect: z
+          .string()
+          .describe("The to-do's text from list_todos. If it has changed since, this is refused."),
+        checked: z.boolean().default(true),
+      }),
+      annotations: writes,
+    },
+    ({ space, page, todo, checked, expect }) =>
+      run(() => ops.setTodo(space, page, todo, checked, expect)),
   )
 
   server.registerTool(

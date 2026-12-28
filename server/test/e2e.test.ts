@@ -647,3 +647,103 @@ test("an edit stands when the commit it triggers can't push", async () => {
     "Paragraph 2.29",
   )
 })
+
+test("to-dos: added once, listed by Space and page, ticked on their page", async () => {
+  const token = await signIn(origin)
+  const todos = async (method: string, body?: unknown, query = "") => {
+    const res = await fetch(`${origin}/mcp/api/todos${query}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? null : JSON.stringify(body),
+    })
+    return { status: res.status, json: (await res.json()) as any }
+  }
+  const listed = async (query = "") =>
+    (await todos("GET", undefined, query)).json.map((g: any) => [
+      g.space.kind,
+      g.pages.map((p: any) => [p.path, p.title, p.todos.map((t: any) => t.text)]),
+    ])
+  expect(await listed()).toEqual([])
+
+  // Without a page or topic it goes to the To-dos page. A phone that never
+  // heard back sends it again, here twice at once, and it's added once.
+  const passport = { text: " Renew\npassport ", id: "abcdefgh1234" }
+  const sent = await Promise.all([todos("POST", passport), todos("POST", passport)])
+  expect(sent.map((r) => r.status).sort()).toEqual([200, 201])
+  expect(sent.map((r) => r.json.todo)).toEqual(["abcdefgh1234", "abcdefgh1234"])
+
+  // A new topic makes its page; the same topic again uses it. Topics whose
+  // names give one path stay apart.
+  const topic = (await todos("POST", { text: "Plan term 1", topic: "AI & Stratégy" })).json
+  expect(topic.page).toMatchObject({ path: "ai-strategy", title: "AI & Stratégy" })
+  await myles.call("add_todo", { text: "Book room", topic: "ai & stratégy" })
+  const other = (await todos("POST", { text: "Other", topic: "AI strategy" })).json
+  expect(other.page.path).toBe("ai-strategy-2")
+
+  // A simple page in a Team Space, as agents make them.
+  const team = (await myles.call("list_spaces")).json.find((s: any) => s.kind === "team").id
+  await myles.call("create_page", {
+    space: team,
+    path: "plan/release",
+    title: "Release",
+    markdown: "- [ ] same\n- [ ] same\n- [x] done",
+  })
+  await todos("POST", { text: "Check the build", space: team, page: "plan/release" })
+  expect(await listed()).toEqual([
+    [
+      "personal",
+      [
+        ["ai-strategy", "AI & Stratégy", ["Plan term 1", "Book room"]],
+        ["ai-strategy-2", "AI strategy", ["Other"]],
+        ["to-dos", "To-dos", ["Renew passport"]],
+      ],
+    ],
+    ["team", [["plan/release", "Release", ["same", "same", "Check the build"]]]],
+  ])
+
+  // Ticking takes it off the list and changes the page.
+  const release = (await myles.call("list_todos", { space: team })).json[0].pages[0]
+  const second = { space: team, page: release.id, todo: release.todos[1].id }
+  await myles.call("set_todo", { ...second, expect: "same" })
+  expect((await myles.call("read_page", { space: team, page: release.id })).json.markdown).toBe(
+    "- [ ] same\n- [x] same\n- [x] done\n\n- [ ] Check the build",
+  )
+  const tick = { space: "personal", page: "to-dos", todo: "abcdefgh1234", checked: true }
+  expect((await todos("PATCH", { ...tick, expect: "Renew passport" })).status).toBe(200)
+  const inbox = (await myles.call("read_page", { space: "personal", page: "to-dos" })).json
+  expect(inbox).toMatchObject({ format: "rich", markdown: "- [x] Renew passport" })
+  expect(inbox.blocks).toEqual([
+    { id: "abcdefgh1234", rev: 2, type: "todo", checked: true, text: "Renew passport" },
+  ])
+  // A late retry of the add doesn't bring it back.
+  expect((await todos("POST", passport)).json.added).toBe(false)
+  expect((await listed())[0][1]).toHaveLength(2)
+  expect((await listed("?done=1"))[0][1]).toHaveLength(3)
+
+  // Refusals: a stale tick, someone else's Space, a viewer, bad input.
+  expect((await todos("PATCH", { ...tick, checked: false, expect: "Old text" })).status).toBe(409)
+  expect(
+    (await todos("PATCH", { ...second, checked: true, todo: "nope", expect: "x" })).status,
+  ).toBe(409)
+  const sams = (await sam.call("list_spaces")).json.find((s: any) => s.kind === "personal").id
+  expect((await todos("POST", { text: "x", space: sams })).status).toBe(404)
+  expect((await todos("POST", { text: "x", page: "nope" })).status).toBe(404)
+  expect((await todos("POST", { text: "x", page: "to-dos", topic: "To-dos" })).status).toBe(400)
+  expect((await todos("POST", { text: " \n" })).status).toBe(400)
+  await myles.call("add_member", { space: team, email: "sam@example.com", role: "viewer" })
+  expect(
+    await sam.call("add_todo", { space: team, text: "x" }).catch((e: Error) => e.message),
+  ).toContain("viewer")
+
+  // Archiving a page takes its to-dos off the list, and it takes no more.
+  await myles.call("archive_page", { space: "personal", page: "ai-strategy-2" })
+  expect((await listed())[0][1]).toHaveLength(1)
+  const archived = await todos("POST", { text: "x", page: other.page.id })
+  expect(archived.status).toBe(400)
+  expect(archived.json.error).toContain("archived")
+
+  await myles.call("save_version", { space: "personal" })
+  const repo = await clone((await myles.call("list_spaces")).json[0].id)
+  expect(await repo.file("pages/to-dos.json")).toContain('"checked":true')
+  expect(await repo.file("pages/to-dos.md")).toContain("- [x] Renew passport")
+})

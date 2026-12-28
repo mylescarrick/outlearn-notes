@@ -249,6 +249,44 @@ export function operations(user: UserProps, origin: string) {
       return stub.setArchived(actor, page, archived, message)
     },
 
+    // ── To-dos ──
+
+    // The to-dos on the pages of one Space, or of every Space the caller is
+    // in, grouped as the pages are. Spaces and pages without any are left out.
+    async listTodos(spaceId?: string, includeDone = false) {
+      const ids = spaceId
+        ? [spaceId]
+        : ((await this.listSpaces()) as Array<{ id: string }>).map((s) => s.id)
+      const groups = await Promise.all(
+        ids.map(async (id) => {
+          const { space, stub } = await open(id, "viewer")
+          return {
+            space: { id: space.id, kind: space.kind, name: space.name },
+            pages: await stub.listTodos(includeDone),
+          }
+        }),
+      )
+      return groups.filter((g) => g.pages.length > 0)
+    },
+
+    async addTodo(
+      spaceId: string,
+      input: { text: string; id?: string; page?: string; topic?: string },
+    ) {
+      if (input.page !== undefined && input.topic !== undefined) {
+        throw new BadInput("Give either page or topic, not both.")
+      }
+      const text = input.text.replace(/\s+/g, " ").trim()
+      if (!text) throw new BadInput("A to-do needs text.")
+      const { space, stub } = await open(spaceId, "editor")
+      return { space: space.id, ...(await stub.addTodo(actor, { ...input, text })) }
+    },
+
+    async setTodo(spaceId: string, page: string, todo: string, checked: boolean, expect: string) {
+      const { space, stub } = await open(spaceId, "editor")
+      return { space: space.id, ...(await stub.setTodo(actor, page, todo, checked, expect)) }
+    },
+
     // Searches one Space, or every Space the caller is in.
     async search(query: string, spaceId?: string, limit = 20) {
       const ids = spaceId

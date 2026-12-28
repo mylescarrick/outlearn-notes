@@ -427,7 +427,7 @@ export function inlineMarkdown(
 
 // ── Converting simple pages ──
 
-const parseMd = (markdown: string) =>
+export const parseMd = (markdown: string) =>
   fromMarkdown(markdown, {
     extensions: [gfmStrikethrough(), gfmTable(), gfmTaskListItem()],
     mdastExtensions: [
@@ -441,7 +441,7 @@ type Draft = { type: string; [key: string]: unknown }
 
 // Inline Markdown as text and marks, or null for content marks can't hold
 // (an inline image, raw HTML).
-function inline(nodes: Array<PhrasingContent>): Text | null {
+export function inline(nodes: Array<PhrasingContent>): Text | null {
   let text = ""
   const marks: Array<Mark> = []
   const walk = (list: Array<PhrasingContent>, on: Array<Omit<Mark, "from" | "to">>): boolean => {
