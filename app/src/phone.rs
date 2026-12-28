@@ -2,14 +2,16 @@
 //! to read.
 //!
 //! To-dos live in a file on the phone, so adding one needs no connection and
-//! no sign-in. They stay there until the server can take them (the plan's
-//! `add_todo`). The Spaces and page lists are kept in the same file, so the
-//! topic picker works offline too.
+//! no sign-in. Once signed in, [`sync`] sends what changed here and brings back
+//! the to-dos on every page, which is where the server keeps them. The Spaces
+//! and page lists are kept in the same file, so the topic picker works offline
+//! too.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use rune::{
     App, AppSpec, Cx, El, Image, ImageCache, KeyboardDismissMode, ScrollSpec, TextEdit, TextStyle,
@@ -30,6 +32,8 @@ const MARGIN: f32 = 16.0;
 const TAB_BAR: f32 = 50.0;
 /// Where a `ListRow`'s title starts.
 const ROW_INSET: f32 = 10.0;
+/// How long after a sync fails to try again, while the app is open.
+const RETRY: Duration = Duration::from_secs(20);
 
 /// The page a to-do belongs on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,13 +43,187 @@ struct Topic {
     title: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The page the server keeps a to-do on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Place {
+    space: String,
+    page: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Todo {
-    /// Made here, so the server can tell a resend from a second to-do.
+    /// Made here for a new one, so the server can tell a resend from a second
+    /// to-do.
     id: String,
     text: String,
+    /// `None` on the personal Space's To-dos page.
     topic: Option<Topic>,
     done: bool,
+    /// `None` until the server has it.
+    #[serde(default)]
+    at: Option<Place>,
+    /// Whether it's ticked on the server.
+    #[serde(default)]
+    checked: bool,
+    /// Ticked since the list was opened, so still shown, struck through.
+    #[serde(skip)]
+    lingers: bool,
+}
+
+impl Todo {
+    /// Changed here since the server last heard.
+    fn waiting(&self) -> bool {
+        self.at.is_none() || self.done != self.checked
+    }
+
+    /// Tells it from every other: the server's IDs are unique only on a page.
+    fn key(&self) -> String {
+        match &self.at {
+            Some(at) => format!("{}/{}", at.page, self.id),
+            None => self.id.clone(),
+        }
+    }
+
+    /// The same to-do on the server. A page kept as Markdown numbers the to-dos
+    /// in a block, so one sent as `abc` comes back as `abc.0`.
+    fn is(&self, place: &Place, id: &str) -> bool {
+        self.at.as_ref() == Some(place)
+            && (self.id == id || id.strip_suffix(".0") == Some(self.id.as_str()))
+    }
+}
+
+/// What a sync did, for [`merge`] to apply to the to-dos as they are by then.
+#[derive(Default)]
+struct Synced {
+    /// The to-dos the server took, by the ID made here.
+    added: Vec<(String, Place)>,
+    /// The ticks it took or turned down, by key: either way its list is right.
+    settled: Vec<(String, bool)>,
+    /// Every to-do on the server, if it could be read.
+    list: Option<Vec<Todo>>,
+    error: Option<api::Error>,
+}
+
+/// Sends the to-dos added and ticked here, then reads the server's list.
+fn sync(api: &Api, mut todos: Vec<Todo>) -> Synced {
+    let mut out = Synced::default();
+    if let Err(e) = send(api, &mut todos, &mut out) {
+        out.error = Some(e);
+    }
+    out
+}
+
+fn send(api: &Api, todos: &mut [Todo], out: &mut Synced) -> Result<(), api::Error> {
+    for todo in todos.iter_mut().filter(|t| t.at.is_none()) {
+        let page = todo.topic.as_ref().map(|t| (&*t.space, &*t.page));
+        let added = match api.add_todo(&todo.id, &todo.text, page) {
+            // Its page is gone or closed to this person: the To-dos page
+            // takes it.
+            Err(api::Error::Refused(_)) if page.is_some() => {
+                api.add_todo(&todo.id, &todo.text, None)
+            }
+            result => result,
+        };
+        match added {
+            Ok(added) => {
+                let place = Place {
+                    space: added.space,
+                    page: added.page.id,
+                };
+                out.added.push((todo.id.clone(), place.clone()));
+                todo.at = Some(place);
+            }
+            // It stays on the phone; the others still go.
+            Err(e @ api::Error::Refused(_)) => out.error = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut list = server_todos(api.todos()?);
+    for todo in todos.iter().filter(|t| t.at.is_some() && t.waiting()) {
+        // One that's gone, or says something else now, is left as it is there.
+        if let Some(there) = list.iter_mut().find(|t| {
+            let at = t.at.as_ref().expect("the server's have a place");
+            todo.is(at, &t.id) && t.text == todo.text
+        }) && there.checked != todo.done
+        {
+            let at = there.at.as_ref().expect("the server's have a place");
+            match api.set_todo(&at.space, &at.page, &there.id, todo.done, &there.text) {
+                Ok(()) => {
+                    there.checked = todo.done;
+                    there.done = todo.done;
+                }
+                Err(api::Error::Conflict(_)) => {}
+                Err(e @ api::Error::Refused(_)) => out.error = Some(e),
+                Err(e) => {
+                    out.list = Some(list);
+                    return Err(e);
+                }
+            }
+        }
+        out.settled.push((todo.key(), todo.done));
+    }
+    out.list = Some(list);
+    Ok(())
+}
+
+/// Whether a page is where to-dos without a topic go.
+fn is_inbox(kind: &str, path: &str) -> bool {
+    kind == "personal" && path == "to-dos"
+}
+
+fn server_todos(spaces: Vec<api::SpaceTodos>) -> Vec<Todo> {
+    let mut todos = Vec::new();
+    for api::SpaceTodos { space, pages } in spaces {
+        for page in pages {
+            let topic = (!is_inbox(&space.kind, &page.path)).then(|| Topic {
+                space: space.id.clone(),
+                page: page.id.clone(),
+                title: page.title,
+            });
+            todos.extend(page.todos.into_iter().map(|t| Todo {
+                id: t.id,
+                text: t.text,
+                topic: topic.clone(),
+                done: t.checked,
+                at: Some(Place {
+                    space: space.id.clone(),
+                    page: page.id.clone(),
+                }),
+                checked: t.checked,
+                lingers: false,
+            }));
+        }
+    }
+    todos
+}
+
+/// Brings the to-dos up to date with a sync, keeping what was added or ticked
+/// here while it ran.
+fn merge(todos: &mut Vec<Todo>, synced: Synced) {
+    for (id, place) in synced.added {
+        if let Some(todo) = todos.iter_mut().find(|t| t.at.is_none() && t.id == id) {
+            todo.at = Some(place);
+        }
+    }
+    let Some(list) = synced.list else {
+        return;
+    };
+    let mut merged = Vec::new();
+    for mut there in list {
+        let at = there.at.as_ref().expect("the server's have a place");
+        if let Some(here) = todos.iter().find(|t| t.is(at, &there.id)) {
+            let settled = synced.settled.contains(&(here.key(), here.done));
+            if here.waiting() && !settled {
+                there.done = here.done;
+            }
+            there.lingers = here.lingers && there.done;
+        }
+        if !there.done || there.lingers || there.waiting() {
+            merged.push(there);
+        }
+    }
+    merged.extend(todos.drain(..).filter(|t| t.at.is_none()));
+    *todos = merged;
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -114,6 +292,10 @@ enum Msg {
     SignInReady(Result<Arc<SignIn>, String>),
     SignedIn(Result<Arc<Api>, String>),
     Spaces(Result<Vec<SpacePages>, api::Error>),
+    /// A finished sync, and the session it was for.
+    Synced(Arc<Api>, Synced),
+    /// Time to try sending the to-dos again.
+    Retry,
     Page(String, Result<Page, api::Error>),
     /// An image's bytes, by its source as written (`att:<id>`).
     Image(String, Vec<u8>),
@@ -131,8 +313,13 @@ struct State {
     pages: NavigationStackState<Screen>,
     draft: TextEdit,
     topic: Option<Topic>,
-    /// To-dos ticked since the list was opened, still shown struck through.
-    ticked: HashSet<String>,
+    syncing: bool,
+    /// Something changed during the sync, so another follows it.
+    sync_again: bool,
+    /// A [`Msg::Retry`] is on its way.
+    retrying: bool,
+    /// Why the last sync didn't finish.
+    sync_error: Option<String>,
     /// The pages opened, by ID, kept to show again while they reload.
     opened: HashMap<String, Load<Page>>,
     /// The images of pages opened, by source as written.
@@ -168,7 +355,10 @@ fn init() -> State {
         pages: NavigationStackState::new(Screen::Pages),
         draft: TextEdit::default(),
         topic: None,
-        ticked: HashSet::new(),
+        syncing: false,
+        sync_again: false,
+        retrying: false,
+        sync_error: None,
         opened: HashMap::new(),
         images: HashMap::new(),
         cache: None,
@@ -211,47 +401,111 @@ impl State {
         }
     }
 
-    /// Adds what's typed. It stays in the field if it couldn't be saved.
-    fn add(&mut self) {
-        let text = self.draft.text.trim().to_string();
+    /// Adds what's typed, and returns the new to-do's key. It stays in the
+    /// field if it couldn't be saved.
+    fn add(&mut self) -> Option<String> {
+        // As the server keeps it, so ticking can say what it expects there.
+        let text = self.draft.text.split_whitespace().collect::<Vec<_>>();
+        let text = text.join(" ");
         if text.is_empty() {
-            return;
+            return None;
         }
         self.store.todos.push(Todo {
-            id: api::random_token(),
+            id: api::todo_id(),
             text,
             topic: self.topic.clone(),
-            done: false,
+            ..Todo::default()
         });
         if self.save() {
+            self.sync();
             self.draft = TextEdit::default();
             self.draft.focused = true;
+            self.store.todos.last().map(Todo::key)
         } else {
             self.store.todos.pop();
+            None
         }
     }
 
-    fn toggle(&mut self, id: &str) {
-        let Some(todo) = self.store.todos.iter_mut().find(|t| t.id == id) else {
+    fn toggle(&mut self, key: &str) {
+        let Some(i) = self.store.todos.iter().position(|t| t.key() == key) else {
             return;
         };
+        let before = self.store.todos[i].clone();
+        let todo = &mut self.store.todos[i];
         todo.done = !todo.done;
-        let done = todo.done;
-        if !self.save() {
-            if let Some(todo) = self.store.todos.iter_mut().find(|t| t.id == id) {
-                todo.done = !done;
-            }
-        } else if done {
-            self.ticked.insert(id.to_string());
+        todo.lingers = todo.done;
+        if self.save() {
+            self.sync();
         } else {
-            self.ticked.remove(id);
+            self.store.todos[i] = before;
+        }
+    }
+
+    /// Clears the ticked to-dos away, now that the list has been left.
+    fn tidy(&mut self) {
+        for todo in &mut self.store.todos {
+            todo.lingers = false;
+        }
+        self.store.todos.retain(|t| !t.done || t.waiting());
+    }
+
+    /// Sends the to-dos changed here and reads the server's, off the UI
+    /// thread, one sync at a time.
+    fn sync(&mut self) {
+        let Session::SignedIn(api) = &self.session else {
+            return;
+        };
+        // A to-do goes only once it's safe on the phone with its ID.
+        if self.path.is_none() || self.error.is_some() {
+            return;
+        }
+        if self.syncing {
+            self.sync_again = true;
+            return;
+        }
+        self.syncing = true;
+        let (api, todos) = (api.clone(), self.store.todos.clone());
+        self.spawn(move || {
+            let synced = sync(&api, todos);
+            Msg::Synced(api, synced)
+        });
+    }
+
+    fn synced(&mut self, api: &Arc<Api>, synced: Synced) {
+        self.syncing = false;
+        let again = std::mem::take(&mut self.sync_again);
+        // Signed out meanwhile, or in as someone else: not their list.
+        if !matches!(&self.session, Session::SignedIn(now) if Arc::ptr_eq(now, api)) {
+            self.sync();
+            return;
+        }
+        self.sync_error = synced.error.as_ref().map(ToString::to_string);
+        let signed_out = synced.error == Some(api::Error::SignedOut);
+        // What the server refused once it would refuse again.
+        let retry = !matches!(synced.error, None | Some(api::Error::Refused(_)));
+        merge(&mut self.store.todos, synced);
+        self.save();
+        if signed_out {
+            self.failed(api::Error::SignedOut);
+        } else if again {
+            self.sync();
+        } else if retry && !self.retrying {
+            self.retrying = true;
+            self.spawn(|| {
+                std::thread::sleep(RETRY);
+                Msg::Retry
+            });
         }
     }
 
     fn show(&mut self, tab: Tab) {
         if self.tab != tab {
             self.tab = tab;
-            self.ticked.clear();
+            self.tidy();
+        }
+        if tab == Tab::Todos {
+            self.sync();
         }
         if tab == Tab::Pages {
             self.refresh();
@@ -277,7 +531,8 @@ impl State {
         });
     }
 
-    /// Forgets the session and the pages it could read, not the to-dos.
+    /// Forgets the session and what it could read, not the to-dos the server
+    /// hasn't got.
     fn sign_out(&mut self) {
         self.spawn(|| {
             Api::sign_out();
@@ -285,6 +540,8 @@ impl State {
         });
         self.session = Session::SignedOut;
         self.store.spaces.clear();
+        self.store.todos.retain(|t| t.at.is_none());
+        self.sync_error = None;
         self.opened.clear();
         self.images.clear();
         self.topic = None;
@@ -337,6 +594,12 @@ impl State {
                 self.session = Session::SignedIn(api);
                 self.pages_error = None;
                 self.refresh();
+                self.sync();
+            }
+            Msg::Synced(api, synced) => self.synced(&api, synced),
+            Msg::Retry => {
+                self.retrying = false;
+                self.sync();
             }
             Msg::Restored(None) => {
                 if matches!(self.session, Session::Starting) {
@@ -438,6 +701,13 @@ fn setup(s: &mut State, waker: Waker) {
             Ok(store) => {
                 s.store = store;
                 s.path = Some(path);
+                // Build 2's IDs aren't ones the server takes.
+                for todo in &mut s.store.todos {
+                    if todo.at.is_none() && todo.id.len() != 12 {
+                        todo.id = api::todo_id();
+                    }
+                }
+                s.save();
             }
             Err(e) => s.error = Some(format!("Couldn't read the to-dos on this phone: {e}")),
         }
@@ -493,8 +763,9 @@ fn on_open_url(s: &mut State, url: &str, _: &mut Tx) {
 fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
     if visible {
         s.refresh();
+        s.sync();
     } else {
-        s.ticked.clear();
+        s.tidy();
     }
 }
 
@@ -612,7 +883,10 @@ fn todos(s: &State, k: &Kit) -> El {
                 .enter_key_hint(rune::EnterKeyHint::Done)
                 .on_edit(|s: &mut State| &mut s.draft)
                 .on_submit(|s: &mut State, tx: &mut Tx| {
-                    s.add();
+                    if let Some(key) = s.add() {
+                        // It may land below the keyboard.
+                        tx.scroll_into_view(format!("todo/{key}"));
+                    }
                     tx.focus("draft", false);
                 })
                 .build(k)
@@ -646,21 +920,27 @@ fn todos(s: &State, k: &Kit) -> El {
         .store
         .todos
         .iter()
-        .filter(|t| !t.done || s.ticked.contains(&t.id))
+        .filter(|t| !t.done || t.lingers)
         .collect();
     let mut list = col().key("list").w_full().pb(24.0);
     if shown.is_empty() {
         list = list.child(note("Nothing to do.", k));
     }
     // One group per topic: those without one first, then as first used.
+    // By page, whose title may have changed since a to-do was added here.
+    let page = |t: &Todo| t.topic.as_ref().map(|t| t.page.clone());
     let mut topics: Vec<Option<&Topic>> = vec![None];
     for t in &shown {
-        if !topics.contains(&t.topic.as_ref()) {
+        if !topics
+            .iter()
+            .any(|seen| seen.map(|s| s.page.clone()) == page(t))
+        {
             topics.push(t.topic.as_ref());
         }
     }
     for topic in topics {
-        let items: Vec<&&Todo> = shown.iter().filter(|t| t.topic.as_ref() == topic).collect();
+        let on = topic.map(|t| t.page.clone());
+        let items: Vec<&&Todo> = shown.iter().filter(|t| page(t) == on).collect();
         if items.is_empty() {
             continue;
         }
@@ -675,14 +955,29 @@ fn todos(s: &State, k: &Kit) -> El {
             list = list.child(todo_row(todo, k));
         }
     }
-    if !shown.is_empty() {
-        list = list.child(note("Only on this iPhone", k).key("local").pt(20.0));
+    if let Some(status) = status(s) {
+        list = list.child(note(&status, k).key("status").pt(20.0));
     }
     let mut body = col().w_full().h_full().child(add);
     if let Some(error) = &s.error {
         body = body.child(note(error, k).key("error").color(c.text_base));
     }
     body.child(scroll("todos-scroll", list))
+}
+
+/// What hasn't reached the server, and why.
+fn status(s: &State) -> Option<String> {
+    if matches!(s.session, Session::SignedIn(_)) {
+        let error = s.sync_error.as_ref()?;
+        return Some(match s.store.todos.iter().filter(|t| t.waiting()).count() {
+            0 => error.clone(),
+            1 => format!("1 change waiting to send. {error}"),
+            n => format!("{n} changes waiting to send. {error}"),
+        });
+    }
+    let waiting = s.store.todos.iter().any(|t| t.at.is_none() && !t.done);
+    (waiting && matches!(s.session, Session::SignedOut))
+        .then(|| "Only on this iPhone. Sign in under Pages to add these to your notes.".into())
 }
 
 fn todo_row(todo: &Todo, k: &Kit) -> El {
@@ -712,9 +1007,9 @@ fn todo_row(todo: &Todo, k: &Kit) -> El {
     if todo.done {
         label = label.strike(0, todo.text.len(), None);
     }
-    let id = todo.id.clone();
+    let key = todo.key();
     row()
-        .key(format!("todo/{}", todo.id))
+        .key(format!("todo/{key}"))
         .role("checkbox")
         .label(todo.text.clone())
         .checked(todo.done)
@@ -726,7 +1021,7 @@ fn todo_row(todo: &Todo, k: &Kit) -> El {
         .items_center()
         .child(check)
         .child(label)
-        .on_press(move |s: &mut State| s.toggle(&id))
+        .on_press(move |s: &mut State| s.toggle(&key))
 }
 
 fn topics(s: &State, k: &Kit) -> El {
@@ -743,11 +1038,16 @@ fn topics(s: &State, k: &Kit) -> El {
             .on_press(choose(None))
             .build(k),
     );
-    for entry in &s.store.spaces {
+    // A viewer can't add to a Space's pages.
+    for entry in s.store.spaces.iter().filter(|e| e.space.role != "viewer") {
         list = list.child(
             heading(&entry.space.name, ROW_INSET, k).key(format!("space/{}", entry.space.id)),
         );
         for page in &entry.pages {
+            // That's the first row.
+            if is_inbox(&entry.space.kind, &page.path) {
+                continue;
+            }
             let topic = Topic {
                 space: entry.space.id.clone(),
                 page: page.id.clone(),
@@ -959,10 +1259,9 @@ fn sample(s: &mut State) {
             text: text.into(),
             topic,
             done,
+            lingers: done,
+            ..Todo::default()
         });
-        if done {
-            s.ticked.insert(id.into());
-        }
     }
 }
 
@@ -1105,5 +1404,101 @@ mod tests {
             .map(|t| (t.space.as_str(), t.page.as_str()));
         assert_eq!(topic, Some(("sp_personal", "pg_beds")));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    fn on(page: &str, id: &str, text: &str, checked: bool) -> Todo {
+        Todo {
+            id: id.into(),
+            text: text.into(),
+            done: checked,
+            checked,
+            at: Some(Place {
+                space: "sp".into(),
+                page: page.into(),
+            }),
+            ..Todo::default()
+        }
+    }
+
+    fn texts(todos: &[Todo]) -> Vec<(&str, bool)> {
+        todos.iter().map(|t| (t.text.as_str(), t.done)).collect()
+    }
+
+    #[test]
+    fn a_sync_keeps_what_changed_here_while_it_ran() {
+        let new = |id: &str, text: &str| Todo {
+            id: id.into(),
+            text: text.into(),
+            ..Todo::default()
+        };
+        let mut ticked_since = on("pg_a", "same", "Ticked during the sync", false);
+        ticked_since.done = true;
+        ticked_since.lingers = true;
+        let mut todos = vec![
+            new("sentsentsent", "Sent"),
+            // The same block ID on another page is another to-do.
+            on("pg_b", "same", "Other page", false),
+            ticked_since,
+            on("pg_a", "gone", "Deleted on the server", false),
+            new("newnewnewnew", "Added during the sync"),
+        ];
+        let synced = || Synced {
+            added: vec![(
+                "sentsentsent".into(),
+                Place {
+                    space: "sp".into(),
+                    page: "pg_md".into(),
+                },
+            )],
+            settled: vec![],
+            list: Some(vec![
+                on("pg_a", "same", "Ticked during the sync", false),
+                on("pg_a", "old", "Done long ago", true),
+                on("pg_b", "same", "Other page, reworded", false),
+                on("pg_md", "sentsentsent.0", "Sent", false),
+            ]),
+            error: None,
+        };
+        merge(&mut todos, synced());
+        let expected = [
+            ("Ticked during the sync", true),
+            ("Other page, reworded", false),
+            ("Sent", false),
+            ("Added during the sync", false),
+        ];
+        assert_eq!(texts(&todos), expected);
+        let waiting: Vec<bool> = todos.iter().map(Todo::waiting).collect();
+        assert_eq!(waiting, [true, false, false, true]);
+
+        // Without a list, nothing goes but what was sent is known to be.
+        let mut todos = vec![new("sentsentsent", "Sent"), new("newnewnewnew", "New")];
+        merge(
+            &mut todos,
+            Synced {
+                list: None,
+                ..synced()
+            },
+        );
+        let waiting: Vec<bool> = todos.iter().map(Todo::waiting).collect();
+        assert_eq!(waiting, [false, true]);
+    }
+
+    #[test]
+    fn a_tick_the_server_turned_down_comes_undone() {
+        let mut todo = on("pg_a", "a", "Old words", false);
+        todo.done = true;
+        todo.lingers = true;
+        let settled = vec![(todo.key(), true)];
+        let mut todos = vec![todo];
+        merge(
+            &mut todos,
+            Synced {
+                settled,
+                list: Some(vec![on("pg_a", "a", "New words", false)]),
+                ..Synced::default()
+            },
+        );
+        assert_eq!(texts(&todos), [("New words", false)]);
+        assert!(!todos[0].waiting());
     }
 }

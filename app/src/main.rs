@@ -1861,7 +1861,7 @@ impl State {
                         self.segments.clear();
                         self.rebuild();
                     }
-                    Err(api::Error::Other(message)) if message.contains("loses") => {
+                    Err(api::Error::Refused(message)) if message.contains("loses") => {
                         self.convert_refused = Some(message);
                     }
                     Err(error) => {

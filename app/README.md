@@ -70,7 +70,8 @@ The same crate builds the iPhone app (`src/phone.rs`). It opens on **To-dos** wi
 ready; a to-do can go under a page as its topic. **Pages** lists your Spaces and shows a page to
 read. To-dos are kept in a file on the phone
 (`Library/Application Support/education.outlearn.notes/phone.json`), so they work offline and signed
-out, but they aren't sent to the server yet: it has no endpoints for them.
+out. Once you sign in, the phone sends what you added and ticked, and lists the to-dos on every page.
+Without a connection it says what's waiting and tries again.
 
 ```sh
 rustup target add aarch64-apple-ios-sim

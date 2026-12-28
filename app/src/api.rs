@@ -50,6 +50,41 @@ pub struct PageSummary {
     pub title: String,
 }
 
+/// The to-dos on one Space's pages.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SpaceTodos {
+    pub space: TodoSpace,
+    pub pages: Vec<PageTodos>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TodoSpace {
+    pub id: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PageTodos {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub todos: Vec<Todo>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Todo {
+    pub id: String,
+    pub text: String,
+    pub checked: bool,
+}
+
+/// Where a new to-do went.
+#[derive(Deserialize)]
+pub struct AddedTodo {
+    pub space: String,
+    pub page: PageSummary,
+}
+
 #[derive(Deserialize)]
 struct PageList {
     pages: Vec<PageSummary>,
@@ -154,6 +189,8 @@ pub enum Error {
     SignedOut,
     /// Someone else changed the block since it was loaded; nothing was saved.
     Conflict(String),
+    /// The server won't do it (400, 403 or 404), so sending it again won't help.
+    Refused(String),
     Other(String),
 }
 
@@ -161,7 +198,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::SignedOut => f.write_str("Your session ended. Sign in again."),
-            Error::Conflict(message) | Error::Other(message) => f.write_str(message),
+            Error::Conflict(message) | Error::Refused(message) | Error::Other(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -204,6 +243,9 @@ pub struct Api {
     pub server: String,
     client_id: String,
     tokens: Mutex<Tokens>,
+    /// Held while refreshing: each refresh replaces the refresh token, so two
+    /// at once could save one the server has already dropped.
+    refreshing: Mutex<()>,
     http: ureq::Agent,
 }
 
@@ -235,6 +277,7 @@ impl Api {
             server,
             client_id,
             tokens: Mutex::new(tokens),
+            refreshing: Mutex::new(()),
             http: agent(),
         }
     }
@@ -309,7 +352,20 @@ impl Api {
         }
     }
 
-    fn refresh(&self) -> Result<String> {
+    /// The access token held, if it's still good and isn't `stale`.
+    fn held(&self, stale: Option<&str>) -> Option<String> {
+        let tokens = self.tokens.lock().unwrap();
+        let (token, expires) = tokens.access.as_ref()?;
+        (Instant::now() < *expires && stale != Some(token.as_str())).then(|| token.clone())
+    }
+
+    /// Gets a new access token, unless another thread just did. `stale` is
+    /// one the server turned down.
+    fn refresh(&self, stale: Option<&str>) -> Result<String> {
+        let _one = self.refreshing.lock().unwrap();
+        if let Some(token) = self.held(stale) {
+            return Ok(token);
+        }
         let refresh = self
             .tokens
             .lock()
@@ -343,10 +399,9 @@ impl Api {
     }
 
     fn access_token(&self) -> Result<String> {
-        let current = self.tokens.lock().unwrap().access.clone();
-        match current {
-            Some((token, expires)) if Instant::now() < expires => Ok(token),
-            _ => self.refresh(),
+        match self.held(None) {
+            Some(token) => Ok(token),
+            None => self.refresh(None),
         }
     }
 
@@ -378,7 +433,7 @@ impl Api {
             let mut response = sent.map_err(|e| unreachable(&self.server, e))?;
             let status = response.status().as_u16();
             if status == 401 && attempt == 0 {
-                token = self.refresh()?;
+                token = self.refresh(Some(&token))?;
                 continue;
             }
             if status == 401 {
@@ -394,10 +449,10 @@ impl Api {
                     .read_json::<Failure>()
                     .map(|f| f.error)
                     .unwrap_or_else(|_| format!("The server answered {status}."));
-                return Err(if status == 409 {
-                    Error::Conflict(message)
-                } else {
-                    Error::Other(message)
+                return Err(match status {
+                    409 => Error::Conflict(message),
+                    400 | 403 | 404 => Error::Refused(message),
+                    _ => Error::Other(message),
                 });
             }
             return response.body_mut().read_json().map_err(other);
@@ -426,6 +481,38 @@ impl Api {
     /// Page IDs and Space IDs are URL-safe, so they go in the path as is.
     pub fn page(&self, space: &str, page: &str) -> Result<Page> {
         self.get(&format!("spaces/{space}/pages/{page}"))
+    }
+
+    /// Every page's to-dos, done ones too.
+    pub fn todos(&self) -> Result<Vec<SpaceTodos>> {
+        self.get("todos?done=1")
+    }
+
+    /// Adds a to-do to a page, given as its Space and ID, or to the personal
+    /// Space's To-dos page. `id` is the to-do's: adding it again does nothing.
+    pub fn add_todo(&self, id: &str, text: &str, page: Option<(&str, &str)>) -> Result<AddedTodo> {
+        let mut body = serde_json::json!({ "id": id, "text": text });
+        if let Some((space, page)) = page {
+            body["space"] = space.into();
+            body["page"] = page.into();
+        }
+        self.call("todos", Some(("POST", body)))
+    }
+
+    /// Ticks or unticks a to-do. `expect` is its text as last read.
+    pub fn set_todo(
+        &self,
+        space: &str,
+        page: &str,
+        todo: &str,
+        checked: bool,
+        expect: &str,
+    ) -> Result<()> {
+        let body = serde_json::json!({
+            "space": space, "page": page, "todo": todo, "checked": checked, "expect": expect,
+        });
+        self.call::<serde_json::Value>("todos", Some(("PATCH", body)))?;
+        Ok(())
     }
 
     /// Applies block edits, all or none, and returns the page as it is now.
@@ -684,6 +771,17 @@ impl SignIn {
         api.keep(tokens);
         Ok(api)
     }
+}
+
+/// A new to-do's ID, as the server takes them: 12 of a-z and 0-9.
+pub fn todo_id() -> String {
+    const LETTERS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz012345";
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).expect("the OS has randomness");
+    bytes
+        .map(|b| LETTERS[b as usize % 32] as char)
+        .iter()
+        .collect()
 }
 
 pub fn random_token() -> String {
