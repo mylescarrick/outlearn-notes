@@ -682,7 +682,12 @@ export class Space extends DurableObject<Env> {
     let committed: string | null = null
     const big = pending.bytes >= this.policy.maxBytes || pending.blocks >= this.policy.maxBlocks
     if (big && Date.now() >= this.retryAt) {
-      committed = (await this.commitAuthor(actor.userId, "size")).commit
+      // The edit is applied whether or not this commit lands: a failure is
+      // logged, and the changes stay pending for the retry.
+      committed = await this.commitAuthor(actor.userId, "size").then(
+        (r) => r.commit,
+        () => null,
+      )
     }
     await this.schedule()
     return { page: this.summary(pageId), committed, ...(notes?.length ? { notes } : {}) }

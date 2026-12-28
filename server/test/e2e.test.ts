@@ -620,3 +620,30 @@ test("rich pages: JSON blocks with revs, derived Markdown in git, and converting
   expect(moved.json.blocks.at(-1)).toMatchObject({ id: table.id, rev: 1 })
   expect(moved.json.markdown).toEndWith("- b\n\n| A | B |\n| --- | --: |\n| 1 | 2 |")
 })
+
+test("an edit stands when the commit it triggers can't push", async () => {
+  const big = (n: number) =>
+    Array.from({ length: 30 }, (_, i) => `Paragraph ${n}.${i} ${"lorem ipsum ".repeat(8)}`).join(
+      "\n\n",
+    )
+  const space = (await sam.call("list_spaces")).json[0].id
+  const created = (
+    await sam.call("create_page", { space, path: "pushes", title: "Pushes", markdown: big(1) })
+  ).json
+  expect(created.committed).toMatch(/^[0-9a-f]{40}$/)
+
+  // Revoking the Space's tokens makes its next push fail.
+  const { repo } = (await db
+    .prepare("SELECT repo FROM spaces WHERE id = ?")
+    .bind(space)
+    .first<{ repo: string }>())!
+  const bindings = await mf.getBindings<{ ARTIFACTS: Artifacts }>()
+  const handle = await bindings.ARTIFACTS.get(repo)
+  for (const t of (await handle.listTokens()).tokens) await handle.revokeToken(t.id)
+
+  const edited = (await sam.call("update_page", { space, page: "pushes", markdown: big(2) })).json
+  expect(edited.committed).toBeNull()
+  expect((await sam.call("read_page", { space, page: "pushes" })).json.markdown).toContain(
+    "Paragraph 2.29",
+  )
+})
