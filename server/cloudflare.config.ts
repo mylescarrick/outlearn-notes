@@ -15,6 +15,9 @@ export default defineConfig({
     compatibilityDate: "2026-11-23",
     compatibilityFlags: ["nodejs_compat"],
     entrypoint: "./src/server.ts",
+    // Requests and errors, to diagnose a live fault. Without query strings:
+    // they carry sign-in state and the signatures on file links.
+    observability: { enabled: true, redactQueryString: true },
     exports: {
       Space: exports.durableObject({ storage: "sqlite" }),
     },

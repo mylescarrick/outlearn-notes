@@ -3,8 +3,9 @@
  * login, so deploying Notes needs no long-lived API token. The shell's
  * CLOUDFLARE_API_TOKEN is removed first, because cf prefers it over the
  * login. Scripts call `ensureCfLogin` first, which signs in when there is no
- * login or when it holds other scopes than the chosen scope set lists. Revoke
- * the login when the task is done: `bun run cf-login -- --logout`.
+ * login, when it doesn't cover the chosen scope set, or when it isn't one of
+ * the sets below. Revoke the login when the task is done:
+ * `bun run cf-login -- --logout`.
  *
  * Adapted from mylescarrick/portona-deploy scripts/lib/cf.ts, itself from
  * mylescarrick/outlearn26.
@@ -147,21 +148,14 @@ function loginArgs(scopeSet: ScopeSet) {
 }
 
 /**
- * Logged in with exactly the scopes the set lists. A login holding other
- * scopes, such as one made with cf's broad defaults or another set, signs in
- * again.
+ * Logged in with exactly the scopes of a set above that covers this one, so
+ * `debug` also deploys. A login holding other scopes, such as one made with
+ * cf's broad defaults, signs in again.
  */
 async function cfLoggedIn(scopeSet: ScopeSet) {
   const whoami = await cf<{ authenticated?: boolean } | undefined>("auth whoami").catch(() => null)
   if (whoami?.authenticated !== true) return false
   const granted = await grantedScopes()
-  // cf names scopes `user:read` or `access-app.read`; the table shows both
-  // as "<name>  read, write". It never lists `offline`.
-  const wanted = new Set(
-    SCOPE_SETS[scopeSet]
-      .filter((scope) => scope !== "offline")
-      .map((scope) => scope.replace(":", ".")),
-  )
   // An unreadable table (cf changed its output) stops rather than trusting a
   // login whose scopes could be cf's broad defaults.
   if (granted.size === 0) {
@@ -171,7 +165,16 @@ async function cfLoggedIn(scopeSet: ScopeSet) {
         "and grantedScopes in scripts/lib/cf.ts needs updating.",
     )
   }
-  return granted.size === wanted.size && [...granted].every((s) => wanted.has(s))
+  // cf names scopes `user:read` or `access-app.read`; the table shows both
+  // as "<name>  read, write". It never lists `offline`.
+  const listed = (set: ScopeSet) =>
+    SCOPE_SETS[set].filter((s) => s !== "offline").map((s) => s.replace(":", "."))
+  const covers = listed(scopeSet).every((s) => granted.has(s))
+  const ours = (Object.keys(SCOPE_SETS) as Array<ScopeSet>).some((set) => {
+    const scopes = listed(set)
+    return scopes.length === granted.size && scopes.every((s) => granted.has(s))
+  })
+  return covers && ours
 }
 
 /** Granted scopes from `cf auth scopes --all`, which has no JSON output. */
