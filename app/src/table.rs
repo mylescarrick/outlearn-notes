@@ -14,6 +14,12 @@ pub struct Table {
     pub cells: Vec<Vec<TextEdit>>,
     /// Each column's alignment, as the block has it (`null` for none).
     align: Vec<Value>,
+    /// Each column's share of the table's width; they sum to 1.
+    widths: Vec<f32>,
+    /// The widths as a column border's drag began, to restore on cancel.
+    pub resizing: Option<Vec<f32>>,
+    /// Its width on screen, in points, as last laid out.
+    pub px: f32,
     /// When it last changed without being sent since.
     pub changed: Option<f64>,
     /// The cell last focused: its row and column.
@@ -48,10 +54,25 @@ impl Table {
             .cloned()
             .unwrap_or_default();
         align.resize(width, Value::Null);
+        let widths: Vec<f32> = block
+            .rest
+            .get("widths")
+            .and_then(Value::as_array)
+            .map(|w| {
+                w.iter()
+                    .filter_map(Value::as_f64)
+                    .map(|w| w as f32)
+                    .collect()
+            })
+            .filter(|w: &Vec<f32>| w.len() == width && w.iter().all(|w| *w > 0.0))
+            .unwrap_or_else(|| vec![1.0 / width as f32; width]);
         Table {
             block: block.clone(),
             cells,
             align,
+            widths,
+            resizing: None,
+            px: 0.0,
             changed: None,
             focus: None,
         }
@@ -70,6 +91,42 @@ impl Table {
         self.align.get(col).and_then(Value::as_str)
     }
 
+    /// Sets a column's alignment (`None` clears it).
+    pub fn set_align(&mut self, col: usize, align: Option<&str>) {
+        if let Some(a) = self.align.get_mut(col) {
+            *a = align.map_or(Value::Null, |a| Value::String(a.into()));
+        }
+    }
+
+    /// A column's share of the table's width.
+    pub fn col_width(&self, col: usize) -> f32 {
+        self.widths.get(col).copied().unwrap_or(0.0)
+    }
+
+    /// Moves the border after column `col` by `delta` of the table's width,
+    /// from the widths a drag began with; neither column gets narrower than
+    /// `min`.
+    pub fn resize(&mut self, col: usize, delta: f32, min: f32) {
+        let Some(start) = &self.resizing else {
+            return;
+        };
+        let (Some(a), Some(b)) = (start.get(col), start.get(col + 1)) else {
+            return;
+        };
+        let pair = a + b;
+        let min = min.min(pair / 2.0);
+        let left = (a + delta).clamp(min, pair - min);
+        self.widths = start.clone();
+        self.widths[col] = left;
+        self.widths[col + 1] = pair - left;
+    }
+
+    /// Every column as wide as the others.
+    pub fn equal_widths(&mut self) {
+        let n = self.width().max(1);
+        self.widths = vec![1.0 / n as f32; n];
+    }
+
     /// The block's content as the server writes it (`doc::content`).
     pub fn content(&self) -> Value {
         let rows: Vec<Value> = self
@@ -80,6 +137,15 @@ impl Table {
         let mut v = json!({"type": "table", "rows": rows});
         if self.align.iter().any(|a| !a.is_null()) {
             v["align"] = Value::Array(self.align.clone());
+        }
+        // Rounded as the server writes them (`spec/rich-format.md`).
+        let widths: Vec<f64> = self
+            .widths
+            .iter()
+            .map(|w| (*w as f64 * 1000.0).round() / 1000.0)
+            .collect();
+        if widths.iter().any(|w| *w != widths[0]) {
+            v["widths"] = json!(widths);
         }
         v
     }
@@ -104,6 +170,12 @@ impl Table {
             row.insert(at, TextEdit::default());
         }
         self.align.insert(at, Value::Null);
+        // The new column takes an equal share; the others shrink in step.
+        let n = self.width() as f32;
+        for w in &mut self.widths {
+            *w *= (n - 1.0) / n;
+        }
+        self.widths.insert(at, 1.0 / n);
     }
 
     /// Removes a row; the last one stays.
@@ -120,6 +192,10 @@ impl Table {
                 row.remove(at);
             }
             self.align.remove(at);
+            let gone = self.widths.remove(at);
+            for w in &mut self.widths {
+                *w /= 1.0 - gone;
+            }
         }
     }
 }
@@ -212,5 +288,35 @@ mod tests {
             t.content(),
             json!({"type": "table", "rows": [[{"text": "A"}]]})
         );
+    }
+
+    #[test]
+    fn widths_resize_in_pairs_and_follow_column_changes() {
+        let b = block(
+            json!({"id": "t1", "rev": 1, "type": "table", "widths": [0.6, 0.4],
+            "rows": [[{"text": "A"}, {"text": "B"}]]}),
+        );
+        let mut t = Table::of(&b);
+        assert!(t.same_as(&b));
+        // Dragging the border moves width between the two columns only,
+        // from where the drag began, and stops at the narrower's minimum.
+        t.resizing = Some(vec![0.6, 0.4]);
+        t.resize(0, -0.1, 0.1);
+        t.resize(0, -0.2, 0.1);
+        assert_eq!(t.content()["widths"], json!([0.4, 0.6]));
+        t.resize(0, 0.5, 0.1);
+        assert_eq!(t.content()["widths"], json!([0.9, 0.1]));
+        // A new column takes a third; the others keep their proportions.
+        t.resizing = None;
+        t.equal_widths();
+        t.resizing = Some(vec![0.5, 0.5]);
+        t.resize(0, 0.25, 0.1);
+        t.insert_col(2);
+        assert_eq!(t.content()["widths"], json!([0.5, 0.167, 0.333]));
+        // Removing it gives its share back, and equal widths are left out.
+        t.remove_col(2);
+        assert_eq!(t.content()["widths"], json!([0.75, 0.25]));
+        t.equal_widths();
+        assert!(t.content().get("widths").is_none());
     }
 }

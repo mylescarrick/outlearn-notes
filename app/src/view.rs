@@ -3,8 +3,8 @@
 //! formatting bar, and objects (images, tables…) rendered as Markdown.
 
 use rune::{
-    Block, Color, Cx, DragPayload, El, Key, Mark, PayloadHoverPhase, PillStyle, PointerEvent,
-    RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    Block, Color, Cursor, Cx, Drag, DragPayload, El, Key, Mark, PayloadHoverPhase, PillStyle,
+    PointerEvent, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput, glyphs};
@@ -969,7 +969,14 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
         .radius(6.0)
         .border(1.0, c.border_base)
         .clip_rounded(6.0);
-    let frac = 1.0 / t.width().max(1) as f32;
+    {
+        let id = id.clone();
+        grid = grid.on_layout(move |s: &mut State, r| {
+            if let Some(t) = s.table_mut(&id) {
+                t.px = r[2];
+            }
+        });
+    }
     for (r, cells) in t.cells.iter().enumerate() {
         let mut line = row().w_full();
         if r > 0 {
@@ -1021,7 +1028,7 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
             if aligned {
                 field = field.w_fit().min_w(16.0);
             }
-            let mut cell = col().w_frac(frac).min_w(0.0).px(8.0).py(5.0);
+            let mut cell = col().w_frac(t.col_width(ci)).min_w(0.0).px(8.0).py(5.0);
             if ci > 0 {
                 cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], c.border_base);
             }
@@ -1035,6 +1042,37 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
         }
         grid = grid.child(line);
     }
+    // A handle on each border between columns: drag to resize the pair,
+    // double-click to make every column as wide.
+    if editable && t.px > 0.0 {
+        let mut x = 0.0;
+        for ci in 0..t.width().saturating_sub(1) {
+            x += t.col_width(ci) * t.px;
+            let (a, b) = (id.clone(), id.clone());
+            let line = if t.resizing.is_some() {
+                c.border_strong
+            } else {
+                Color::TRANSPARENT
+            };
+            grid = grid.child(
+                row()
+                    .key(format!("col-border/{id}/{ci}"))
+                    .pin(Some(x - 4.0), Some(0.0), None, Some(0.0))
+                    .w(8.0)
+                    .justify_center()
+                    .cursor(Cursor::ResizeColumn)
+                    .label(format!("Resize column {}", ci + 1))
+                    .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                        tx.instant();
+                        s.table_resize(&a, ci, d, tx.clock());
+                    })
+                    .on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.table_equal_widths(&b, tx.clock())
+                    })
+                    .child(el().w(2.0).h_full().fill(line)),
+            );
+        }
+    }
     let mut el = col()
         .key(format!("block/{id}"))
         .w_full()
@@ -1043,7 +1081,14 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
         .gap(4.0)
         .child(grid);
     if editable && s.table_active.as_deref() == Some(id.as_str()) {
-        let mut controls = row().key(format!("table-controls/{id}")).gap(2.0);
+        // They wrap on a narrow page; alignment, for the focused column, sits
+        // apart from the row and column buttons.
+        let mut controls = row()
+            .key(format!("table-controls/{id}"))
+            .w_full()
+            .flex_wrap()
+            .gap(2.0);
+        let mut aligns = row().key(format!("table-align/{id}")).pl(12.0).gap(2.0);
         for (label, op) in [
             ("Row above", TableOp::RowAbove),
             ("Row below", TableOp::RowBelow),
@@ -1052,20 +1097,35 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
             ("Delete row", TableOp::RemoveRow),
             ("Delete column", TableOp::RemoveCol),
             ("Delete table", TableOp::Remove),
+            ("Left", TableOp::Align("left")),
+            ("Centre", TableOp::Align("center")),
+            ("Right", TableOp::Align("right")),
         ] {
             let id = id.clone();
             let key = format!("table-{}/{id}", label.to_lowercase().replace(' ', "-"));
-            controls = controls.child(
-                Button::new(label)
+            // Alignment buttons show the focused column's, as the image
+            // size buttons show its size.
+            let button = match op {
+                TableOp::Align(a) => {
+                    let col = t.focus.map_or(0, |(_, col)| col);
+                    bar_button(k, label, label, t.align(col) == Some(a))
+                }
+                _ => Button::new(label)
                     .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(move |s: &mut State| s.table_op(&id, op))
-                    .build(k)
-                    .key(key)
-                    .focusable(false),
-            );
+                    .variant(ButtonVariant::GhostMuted),
+            };
+            let button = button
+                .on_press(move |s: &mut State| s.table_op(&id, op))
+                .build(k)
+                .key(key)
+                .focusable(false);
+            if matches!(op, TableOp::Align(_)) {
+                aligns = aligns.child(button);
+            } else {
+                controls = controls.child(button);
+            }
         }
-        el = el.child(controls);
+        el = el.child(controls.child(aligns));
     }
     el
 }

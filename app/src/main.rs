@@ -130,6 +130,9 @@ pub enum TableOp {
     RemoveRow,
     RemoveCol,
     Remove,
+    /// The focused column's alignment: `left`, `center`, `right`; the one
+    /// it has already clears it.
+    Align(&'static str),
 }
 
 /// A table asked for with `/table`, shown at once while the server adds it.
@@ -1229,6 +1232,37 @@ impl State {
         }
     }
 
+    /// A drag on the border after column `col`. Up saves; a cancelled drag
+    /// puts the widths back.
+    pub fn table_resize(&mut self, id: &str, col: usize, d: &rune::Drag, clock: f64) {
+        let Some(t) = self.table_mut(id) else {
+            return;
+        };
+        let px = t.px.max(1.0);
+        match d.phase {
+            rune::Phase::Down => {
+                t.resizing = Some((0..t.width()).map(|c| t.col_width(c)).collect());
+            }
+            rune::Phase::Move => t.resize(col, d.dx / px, 48.0 / px),
+            rune::Phase::Up => {
+                if d.cancelled() {
+                    t.resize(col, 0.0, 0.0);
+                } else {
+                    t.changed = Some(clock);
+                }
+                t.resizing = None;
+            }
+        }
+    }
+
+    /// A double click on a column border: every column as wide.
+    pub fn table_equal_widths(&mut self, id: &str, clock: f64) {
+        if let Some(t) = self.table_mut(id) {
+            t.equal_widths();
+            t.changed = Some(clock);
+        }
+    }
+
     pub fn table_focus(&mut self, id: &str, row: usize, col: usize) {
         if let Some(t) = self.table_mut(id) {
             t.focus = Some((row, col));
@@ -1283,6 +1317,11 @@ impl State {
             TableOp::RemoveCol => {
                 t.remove_col(col);
                 (row, col.min(t.width() - 1))
+            }
+            TableOp::Align(a) => {
+                let next = (t.align(col) != Some(a)).then_some(a);
+                t.set_align(col, next);
+                (row, col)
             }
             TableOp::Remove => unreachable!("handled above"),
         };
@@ -2623,6 +2662,38 @@ mod tests {
         let (_, value, _) = rt.state.due_table(100.0).expect("saved at once");
         assert_eq!(value["rows"].as_array().map(Vec::len), Some(4));
         assert_eq!(value["rows"][2][0], serde_json::json!({"text": ""}));
+        assert_eq!(value["widths"], serde_json::json!([0.6, 0.4]));
+
+        // Dragging the border between the columns resizes the pair.
+        let px = rt.state.table("e5f8").expect("the table").px;
+        assert!(px > 100.0, "laid out: {px}");
+        let (bx, by) = rt.find("col-border/e5f8/0").expect("the border");
+        let to = bx - 0.2 * px;
+        rt.pointer_down(bx, by);
+        for step in 1..=10 {
+            rt.pointer_move(bx + (to - bx) * step as f32 / 10.0, by);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(to, by);
+        rt.frame(1.0 / 60.0);
+        let (_, value, _) = rt.state.due_table(100.0).expect("resized");
+        assert_eq!(value["widths"], serde_json::json!([0.4, 0.6]));
+        // The focused column's alignment: Centre, then Centre again clears it.
+        tap(&mut rt, "table-centre/e5f8");
+        let (_, value, _) = rt.state.due_table(100.0).expect("aligned");
+        assert_eq!(value["align"], serde_json::json!([null, "center"]));
+        tap(&mut rt, "table-centre/e5f8");
+        let (_, value, _) = rt.state.due_table(100.0).expect("aligned");
+        assert!(value.get("align").is_none());
+        // A double click on the border makes the columns equal again.
+        let (bx, by) = rt.find("col-border/e5f8/0").expect("the border");
+        for _ in 0..2 {
+            rt.pointer_down(bx, by);
+            rt.pointer_up(bx, by);
+        }
+        rt.frame(1.0 / 60.0);
+        let (_, value, _) = rt.state.due_table(100.0).expect("equal");
+        assert!(value.get("widths").is_none());
     }
 
     #[test]

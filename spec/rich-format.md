@@ -48,14 +48,17 @@ for rich pages: the server writes a derived Markdown file next to each one, in t
 | `code` | `lang?`, `text` | a fenced block |
 | `rule` | | `---` |
 | `image` | `attachment`, `caption?`, `width?` (0–1 of the column) | `![caption](att:id)` |
-| `table` | `align?`, `rows` | a GFM table; the first row is the header |
+| `table` | `align?`, `widths?`, `rows` | a GFM table; the first row is the header |
 | `markdown` | `text` | the text as is (HTML, anything else from a simple page) |
 
 A `table`'s `rows` is a list of rows, each a list of cells `{"text", "marks?"}` (marks as on text
 blocks). A cell is one line: writers turn a line break in a cell into a space. Every row has as
 many cells as the widest row (writers pad with `{"text": ""}`), and there is at least one row of
 one cell. `align` has one entry per column, `"left"`, `"center"`, `"right"` or `null`, and is left
-out when every entry is `null`. In the Markdown, a `|` in a cell is written `\|`, in code too.
+out when every entry is `null`. `widths` has one entry per column, its share of the table's width:
+positive, to 3 decimals and summing to 1 (writers scale them only when the sum is off by more
+than 0.01). It is left out when every column is as wide, and dropped when it doesn't have one
+entry per column; Markdown can't say it. In the Markdown, a `|` in a cell is written `\|`, in code too.
 
 A reader keeps a block of an unknown `type` as it is and shows it as unsupported; the Markdown
 for it is a comment, `<!-- unsupported block: <type> -->`.
@@ -104,7 +107,7 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
   source. A GFM table becomes a `table`, unless a cell holds something marks can't say (an image,
   HTML), when it stays Markdown.
 - **Rich → simple** writes the derived Markdown as the page and drops the `.json`. Underline,
-  colour (in table cells too), captions and widths are lost; the server lists what would be lost before it converts.
+  colour (in table cells too), captions, image widths and table widths are lost; the server lists what would be lost before it converts.
 
 ## Fixtures
 

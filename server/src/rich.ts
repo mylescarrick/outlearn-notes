@@ -32,7 +32,7 @@ export type RichBlock = Base &
     | { type: "code"; lang?: string; text: string }
     | { type: "rule" }
     | { type: "image"; attachment: string; caption?: string; width?: number }
-    | { type: "table"; align?: Array<Align>; rows: Array<Array<Cell>> }
+    | { type: "table"; align?: Array<Align>; widths?: Array<number>; rows: Array<Array<Cell>> }
     | { type: "markdown"; text: string }
     // A block from a newer writer, kept as is.
     | { type: string; [key: string]: unknown }
@@ -61,6 +61,7 @@ const KEY_ORDER = [
   "caption",
   "width",
   "align",
+  "widths",
   "rows",
   "text",
   "marks",
@@ -156,6 +157,20 @@ function normalizeTable(b: Record<string, unknown>) {
   while (known.length < width) known.push(null)
   if (known.some((a) => a !== null)) b.align = known
   else delete b.align
+  b.widths = normalizeWidths(b.widths, width)
+  if (b.widths === undefined) delete b.widths
+}
+
+// Each column's share of the table's width, to 3 decimals, summing to 1
+// (scaled only when they're off by more than rounding). Left out when they
+// don't fit the columns, or are all equal.
+function normalizeWidths(widths: unknown, columns: number) {
+  if (!Array.isArray(widths) || widths.length !== columns) return undefined
+  if (!widths.every((w) => typeof w === "number" && Number.isFinite(w) && w > 0)) return undefined
+  const sum = (widths as Array<number>).reduce((a, w) => a + w, 0)
+  const scale = Math.abs(sum - 1) > 0.01 ? 1 / sum : 1
+  const out = (widths as Array<number>).map((w) => Math.round(w * scale * 1000) / 1000)
+  return out.every((w) => w === out[0]) || out.some((w) => w <= 0) ? undefined : out
 }
 
 const orderMark = (m: Mark): Mark => {
@@ -604,6 +619,7 @@ export function losses(page: RichPage): Array<string> {
       if (m.type === "color") lost.add("text colour")
     }
     if (b.type === "image" && (b as { width?: number }).width) lost.add("image widths")
+    if (b.type === "table" && (b as { widths?: Array<number> }).widths) lost.add("table widths")
     if (
       !TEXT_TYPES.has(b.type) &&
       !["code", "rule", "image", "table", "markdown"].includes(b.type)

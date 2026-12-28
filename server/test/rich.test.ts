@@ -163,9 +163,29 @@ test("marks are merged, clipped and sorted on write", () => {
   })
 })
 
+test("table widths are shares of the table, rounded, and left out when equal or ill-fitting", () => {
+  const widths = (w: unknown) =>
+    readRich(
+      JSON.stringify({
+        format: "rich",
+        version: 1,
+        id: "pg_aaaaaaaa",
+        title: "T",
+        blocks: [{ id: "aaaa", type: "table", widths: w, rows: [[{ text: "a" }, { text: "b" }]] }],
+      }),
+    ).blocks[0] as { widths?: Array<number> }
+  // Off by more than rounding: scaled to sum to 1.
+  expect(widths([2, 1]).widths).toEqual([0.667, 0.333])
+  // Off only by rounding: rounded, not scaled, so a writer's values stay put.
+  expect(widths([0.6004, 0.3999]).widths).toEqual([0.6, 0.4])
+  for (const dropped of [[0.5, 0.5], [1], [0.7, 0.3, 0.1], [1.3, -0.3], "wide"]) {
+    expect(widths(dropped)).not.toHaveProperty("widths")
+  }
+})
+
 test("converting back to simple lists what would be lost", async () => {
   const page = readRich(await Bun.file(join(dir, "basic.json")).text())
-  expect(losses(page).sort()).toEqual(["image widths", "text colour", "underline"])
+  expect(losses(page).sort()).toEqual(["image widths", "table widths", "text colour", "underline"])
 })
 
 test("a block of an unknown type survives and shows as a comment", () => {
