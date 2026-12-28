@@ -14,12 +14,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use rune::{
-    App, AppSpec, Cx, El, Image, ImageCache, KeyboardDismissMode, ScrollSpec, TextEdit, TextStyle,
-    Tx, Waker, col, el, row, text,
+    App, AppSpec, Cx, El, Icon, Image, ImageCache, KeyboardDismissMode, ScrollSpec, TextEdit,
+    TextStyle, Tx, Waker, col, el, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, ListRow, Markdown, NavigationPage, NavigationStack,
-    NavigationStackState, TextInput, glyphs,
+    Button, ButtonVariant, ControlSize, Dialog, Kit, ListRow, Markdown, MarkdownStyle,
+    NavigationPage, NavigationStack, NavigationStackState, TextInput, glyphs,
 };
 use serde::{Deserialize, Serialize};
 
@@ -282,13 +282,16 @@ enum Session {
     /// Looking for a saved session.
     Starting,
     SignedOut,
-    /// Waiting for the browser.
+    /// Waiting for the browser: `None` until there's a page for it to open.
     SigningIn(Option<Arc<SignIn>>),
+    /// The browser has answered; swapping its code for a session.
+    Finishing,
     SignedIn(Arc<Api>),
 }
 
 enum Msg {
-    Restored(Option<Arc<Api>>),
+    /// The saved session, or else the sign-in the browser hasn't answered.
+    Restored(Option<Arc<Api>>, Option<Arc<SignIn>>),
     SignInReady(Result<Arc<SignIn>, String>),
     SignedIn(Result<Arc<Api>, String>),
     Spaces(Result<Vec<SpacePages>, api::Error>),
@@ -297,6 +300,8 @@ enum Msg {
     /// Time to try sending the to-dos again.
     Retry,
     Page(String, Result<Page, api::Error>),
+    /// A tick on a page, by its ID, and the page as it is after.
+    Ticked(String, Result<(), api::Error>, Result<Page, api::Error>),
     /// An image's bytes, by its source as written (`att:<id>`).
     Image(String, Vec<u8>),
 }
@@ -322,6 +327,8 @@ struct State {
     sync_error: Option<String>,
     /// The pages opened, by ID, kept to show again while they reload.
     opened: HashMap<String, Load<Page>>,
+    /// The to-do being ticked on a page: the page's ID, and which one.
+    ticking: Option<(String, usize)>,
     /// The images of pages opened, by source as written.
     images: HashMap<String, Image>,
     cache: Option<ImageCache>,
@@ -334,6 +341,13 @@ struct State {
     pages_error: Option<String>,
     /// The browser has a sign-in to open.
     open: Option<String>,
+    /// The browser's answer, when it's what launched the app: it waits for
+    /// the sign-in it answers to be read.
+    answer: Option<String>,
+    /// Whether to-dos may be typed as soon as the list shows: at launch.
+    ready: bool,
+    /// Asking whether to sign out.
+    leaving: bool,
     send: Sender<Msg>,
     receive: Receiver<Msg>,
     waker: Option<Waker>,
@@ -360,12 +374,16 @@ fn init() -> State {
         retrying: false,
         sync_error: None,
         opened: HashMap::new(),
+        ticking: None,
         images: HashMap::new(),
         cache: None,
         decoding: 0,
         error: None,
         pages_error: None,
         open: None,
+        answer: None,
+        ready: true,
+        leaving: false,
         send,
         receive,
         waker: None,
@@ -516,6 +534,8 @@ impl State {
         let server = match api::normalize_server(&self.server.text) {
             Ok(server) => server,
             Err(error) => {
+                // The address is typed there.
+                self.show(Tab::Pages);
                 self.pages_error = Some(error);
                 return;
             }
@@ -524,11 +544,58 @@ impl State {
         self.session = Session::SigningIn(None);
         self.spawn(move || {
             Msg::SignInReady(
-                SignIn::begin(&server, "Notes for iPhone", REDIRECT)
+                SignIn::begin(&server, "Outlearn Notes for iPhone", REDIRECT)
+                    .inspect(SignIn::keep)
                     .map(Arc::new)
                     .map_err(|e| e.to_string()),
             )
         });
+    }
+
+    /// Opens the sign-in page again, for when its tab has gone.
+    fn reopen_browser(&mut self) {
+        if let Session::SigningIn(Some(sign_in)) = &self.session {
+            self.open = Some(sign_in.authorize.clone());
+            if let Some(wake) = &self.waker {
+                wake();
+            }
+        }
+    }
+
+    fn cancel_sign_in(&mut self) {
+        self.session = Session::SignedOut;
+        rune::task::spawn("notes-forget", SignIn::forget).ok();
+    }
+
+    /// Takes the browser's answer to a sign-in.
+    fn answered(&mut self, url: &str) {
+        let sign_in = match &self.session {
+            Session::Starting => {
+                self.answer = Some(url.to_owned());
+                return;
+            }
+            Session::SigningIn(Some(sign_in)) => sign_in.clone(),
+            Session::SignedOut => {
+                self.pages_error = Some("That sign-in is no longer under way. Try again.".into());
+                return;
+            }
+            _ => return,
+        };
+        match sign_in.code(url) {
+            None => {}
+            Some(Ok(code)) => {
+                self.session = Session::Finishing;
+                self.spawn(move || {
+                    let result = sign_in.finish(&code);
+                    SignIn::forget();
+                    Msg::SignedIn(result.map(Arc::new).map_err(|e| e.to_string()))
+                });
+            }
+            Some(Err(error)) => {
+                self.cancel_sign_in();
+                self.pages_error = Some(error.to_string());
+            }
+        }
     }
 
     /// Forgets the session and what it could read, not the to-dos the server
@@ -536,7 +603,7 @@ impl State {
     fn sign_out(&mut self) {
         self.spawn(|| {
             Api::sign_out();
-            Msg::Restored(None)
+            Msg::Restored(None, None)
         });
         self.session = Session::SignedOut;
         self.store.spaces.clear();
@@ -581,6 +648,36 @@ impl State {
         NavigationStack::push(&mut self.pages, Screen::Page { space, page }, tx);
     }
 
+    /// Opens a page from the to-do list, on the Pages tab.
+    fn show_page(&mut self, space: String, page: String, tx: &mut Tx) {
+        if !matches!(self.session, Session::SignedIn(_)) {
+            return;
+        }
+        self.show(Tab::Pages);
+        self.pages = NavigationStackState::new(Screen::Pages);
+        self.open_page(space, page, tx);
+    }
+
+    /// Ticks the `n`th of the `count` to-dos on the page open. It shows at
+    /// once, and the page is read again after.
+    fn tick_on_page(&mut self, space: String, page: String, n: usize, count: usize, on: bool) {
+        let Session::SignedIn(api) = &self.session else {
+            return;
+        };
+        // One at a time on a page: the next is counted from what the last left.
+        if self.ticking.is_some() {
+            return;
+        }
+        self.pages_error = None;
+        self.ticking = Some((page.clone(), n));
+        let api = api.clone();
+        self.spawn(move || {
+            let ticked = api.set_nth_todo(&space, &page, n, count, on);
+            let now = api.page(&space, &page);
+            Msg::Ticked(page, ticked, now)
+        });
+    }
+
     fn failed(&mut self, error: api::Error) {
         if error == api::Error::SignedOut {
             self.session = Session::SignedOut;
@@ -590,7 +687,7 @@ impl State {
 
     fn receive(&mut self, msg: Msg) {
         match msg {
-            Msg::Restored(Some(api)) | Msg::SignedIn(Ok(api)) => {
+            Msg::Restored(Some(api), _) | Msg::SignedIn(Ok(api)) => {
                 self.session = Session::SignedIn(api);
                 self.pages_error = None;
                 self.refresh();
@@ -601,9 +698,15 @@ impl State {
                 self.retrying = false;
                 self.sync();
             }
-            Msg::Restored(None) => {
+            Msg::Restored(None, sign_in) => {
                 if matches!(self.session, Session::Starting) {
-                    self.session = Session::SignedOut;
+                    self.session = match sign_in {
+                        Some(sign_in) => Session::SigningIn(Some(sign_in)),
+                        None => Session::SignedOut,
+                    };
+                }
+                if let Some(url) = self.answer.take() {
+                    self.answered(&url);
                 }
             }
             Msg::SignInReady(result) => {
@@ -642,6 +745,16 @@ impl State {
                     self.opened.insert(id, Load::Failed(error.to_string()));
                 }
                 self.failed(error);
+            }
+            Msg::Ticked(id, ticked, page) => {
+                self.ticking = None;
+                if let Ok(page) = page {
+                    self.opened.insert(id, Load::Ready(page));
+                }
+                match ticked {
+                    Ok(()) => self.sync(),
+                    Err(error) => self.failed(error),
+                }
             }
             Msg::Image(src, bytes) => {
                 if let Some(cache) = &self.cache {
@@ -682,10 +795,11 @@ impl State {
         }
     }
 
-    /// The Space's name, for a to-do's heading.
-    fn space_name(&self, id: &str) -> Option<&str> {
+    /// A Team Space's name, for a to-do's heading. The personal Space goes
+    /// without saying.
+    fn team_name(&self, id: &str) -> Option<&str> {
         let found = self.store.spaces.iter().find(|s| s.space.id == id)?;
-        Some(&found.space.name)
+        (found.space.kind != "personal").then_some(&*found.space.name)
     }
 }
 
@@ -712,7 +826,10 @@ fn setup(s: &mut State, waker: Waker) {
             Err(e) => s.error = Some(format!("Couldn't read the to-dos on this phone: {e}")),
         }
     }
-    s.spawn(|| Msg::Restored(Api::restore().map(Arc::new)));
+    s.spawn(|| match Api::restore() {
+        Some(api) => Msg::Restored(Some(Arc::new(api)), None),
+        None => Msg::Restored(None, SignIn::kept().map(Arc::new)),
+    });
 }
 
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
@@ -735,29 +852,8 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The browser's answer to a sign-in.
 fn on_open_url(s: &mut State, url: &str, _: &mut Tx) {
-    let Session::SigningIn(Some(sign_in)) = &s.session else {
-        return;
-    };
-    match sign_in.code(url) {
-        None => {}
-        Some(Ok(code)) => {
-            let sign_in = sign_in.clone();
-            s.spawn(move || {
-                Msg::SignedIn(
-                    sign_in
-                        .finish(&code)
-                        .map(Arc::new)
-                        .map_err(|e| e.to_string()),
-                )
-            });
-        }
-        Some(Err(error)) => {
-            s.session = Session::SignedOut;
-            s.pages_error = Some(error.to_string());
-        }
-    }
+    s.answered(url);
 }
 
 fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
@@ -771,17 +867,29 @@ fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     // rune-kit's type is sized for a desktop; 1.2 brings body text to 17 pt.
-    let k = Kit::neutral(cx.system_dark())
+    let mut k = Kit::neutral(cx.system_dark())
         .with_touch_controls(true)
         .with_text_scale(1.2 * cx.system_text_scale());
+    if !cx.system_dark() {
+        // Warm paper, not the kit's blue grey.
+        k.c.page = rune::hex("#f8f7f4").expect("a colour");
+        k.c.layer_01 = k.c.page;
+        k.c.bg_deep = k.c.page;
+    }
+    // The stack's page shadow shows along the screen's edge even at rest.
+    let mut flat = k.clone();
+    flat.elevation.floating.clear();
     let [_, _, bottom, _] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
     let stack = match s.tab {
         Tab::Todos => NavigationStack::new("todos-nav", &s.todos)
             .bind(|s: &mut State| &mut s.todos)
             .page(|screen| match screen {
-                Screen::Topics => NavigationPage::new("topics", "Topic", topics(s, &k)),
-                _ => NavigationPage::new("todos", "To-dos", todos(s, &k)),
+                Screen::Topics => NavigationPage::new("topics", "Add to", topics(s, &k))
+                    .bar_fill(k.c.page)
+                    // Choosing one leads back to typing.
+                    .focus_return("draft"),
+                _ => NavigationPage::new("todos", "To-dos", todos(s, &k)).bar_fill(k.c.page),
             }),
         Tab::Pages => NavigationStack::new("pages-nav", &s.pages)
             .bind(|s: &mut State| &mut s.pages)
@@ -790,43 +898,107 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     format!("page/{page}"),
                     page_title(s, space, page),
                     page_view(s, space, page, &k),
-                ),
+                )
+                .bar_fill(k.c.page),
                 _ => {
-                    let page = NavigationPage::new("pages", "Pages", pages(s, &k));
+                    let page =
+                        NavigationPage::new("pages", "Pages", pages(s, &k)).bar_fill(k.c.page);
                     if !matches!(s.session, Session::SignedIn(_)) {
                         return page;
                     }
                     page.trailing(
                         Button::new("Sign out")
                             .variant(ButtonVariant::GhostMuted)
-                            .on_press(|s: &mut State| s.sign_out())
+                            .on_press(|s: &mut State| s.leaving = true)
                             .build(&k)
                             .key("sign-out"),
                     )
                 }
             }),
     };
-    let root = col().w_full().h_full().fill(k.c.bg_base).child(
+    let mut root = col().w_full().h_full().fill(k.c.page).child(
         col().key("screen").w_full().grow(1.0).min_h(0.0).child(
             stack
                 .with_cx(cx)
                 .pad_bottom_safe_area(false)
                 .reduced_motion(cx.is_reduced_motion())
-                .build(&k),
+                .build(&flat),
         ),
     );
     // The tabs ride above the keyboard, which is up from launch and would
     // otherwise hide the way to Pages.
-    if keyboard > 0.0 {
+    root = if keyboard > 0.0 {
         root.child(tab_bar(s, 0.0, &k)).pb(keyboard)
     } else {
         root.child(tab_bar(s, bottom, &k))
-    }
+    };
+    let mut layer = Vec::new();
+    sign_out_dialog(s, &k, &mut layer);
+    root.children(layer)
 }
 
+fn sign_out_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let unsent = s
+        .store
+        .todos
+        .iter()
+        .filter(|t| t.at.is_some() && t.waiting())
+        .count();
+    let mut lines = vec!["Your notes stay on the server.".to_owned()];
+    if unsent > 0 {
+        let ticks = if unsent == 1 { "tick" } else { "ticks" };
+        lines.push(format!("{unsent} {ticks} not sent yet will be lost."));
+    }
+    let close = |s: &mut State| s.leaving = false;
+    Dialog::alert("sign-out-dialog", "Sign out?")
+        .description(lines.join(" "))
+        .width(320.0)
+        .fit()
+        .open(s.leaving)
+        .on_close(close)
+        .child(
+            row()
+                .w_full()
+                .padding(16.0)
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(close)
+                        .build(k)
+                        .key("stay"),
+                )
+                .child(
+                    Button::new("Sign out")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| {
+                            s.leaving = false;
+                            s.sign_out();
+                        })
+                        .build(k)
+                        .key("leave"),
+                ),
+        )
+        .build(k, layer);
+}
+
+/// Lucide's list-checks and file-text.
+static TODOS_ICON: Icon = Icon {
+    name: "notes-todos",
+    view: 24.0,
+    body: r#"<path d="M13 5h8M13 12h8M13 19h8M3 17l2 2 4-4M3 7l2 2 4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static PAGES_ICON: Icon = Icon {
+    name: "notes-pages",
+    view: 24.0,
+    body: r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7zM14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
-    let tab = |tab: Tab, key: &'static str, label: &'static str| {
+    let tab = |tab: Tab, key: &'static str, label: &'static str, icon: &'static Icon| {
         let on = s.tab == tab;
+        let color = if on { k.c.text_base } else { k.c.text_muted };
         row()
             .key(key)
             .role("tab")
@@ -834,11 +1006,13 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
             .checked(on)
             .grow(1.0)
             .h(TAB_BAR)
+            .gap(8.0)
             .center()
+            .child(rune::icon(icon, 18.0).color(color))
             .child(
                 text(label)
                     .font(if on { k.ty.ui_medium } else { k.ty.ui })
-                    .color(if on { k.c.text_base } else { k.c.text_muted }),
+                    .color(color),
             )
             .on_press(move |s: &mut State| s.show(tab))
     };
@@ -851,8 +1025,8 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
         .child(
             row()
                 .w_full()
-                .child(tab(Tab::Todos, "tab/todos", "To-dos"))
-                .child(tab(Tab::Pages, "tab/pages", "Pages")),
+                .child(tab(Tab::Todos, "tab/todos", "To-dos", &TODOS_ICON))
+                .child(tab(Tab::Pages, "tab/pages", "Pages", &PAGES_ICON)),
         )
 }
 
@@ -869,7 +1043,7 @@ fn scroll(key: &'static str, body: El) -> El {
 
 fn todos(s: &State, k: &Kit) -> El {
     let c = &k.c;
-    let topic = s.topic.as_ref().map_or("To-dos", |t| t.title.as_str());
+    let page = s.topic.as_ref().map_or("To-dos", |t| t.title.as_str());
     let add = col()
         .key("add")
         .w_full()
@@ -892,19 +1066,24 @@ fn todos(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key("draft")
                 .w_full()
-                .on_mount(|_: &mut State, tx: &mut Tx| tx.focus("draft", false)),
+                // Coming back from Pages is to look, so the keyboard stays down.
+                .on_mount(|s: &mut State, tx: &mut Tx| {
+                    if std::mem::take(&mut s.ready) {
+                        tx.focus("draft", false);
+                    }
+                }),
         )
         .child(
             row()
                 .key("topic")
                 .role("button")
-                .label(format!("Topic: {topic}"))
+                .label(format!("Add to: {page}"))
                 .h(44.0)
                 .gap(4.0)
                 .items_center()
-                .child(text("Topic").font(k.ty.small).color(c.text_muted))
+                .child(text("Add to").font(k.ty.small).color(c.text_muted))
                 .child(
-                    text(topic.to_owned())
+                    text(page.to_owned())
                         .font(k.ty.small_medium)
                         .color(c.text_base)
                         .truncate(),
@@ -945,39 +1124,106 @@ fn todos(s: &State, k: &Kit) -> El {
             continue;
         }
         if let Some(topic) = topic {
-            let name = match s.space_name(&topic.space) {
+            let name = match s.team_name(&topic.space) {
                 Some(space) => format!("{space} · {}", topic.title),
                 None => topic.title.clone(),
             };
-            list = list.child(heading(&name, MARGIN, k).key(format!("topic/{}", topic.page)));
+            let (space, page) = (topic.space.clone(), topic.page.clone());
+            list = list.child(
+                row()
+                    .key(format!("topic/{}", topic.page))
+                    .role("button")
+                    .label(format!("Open {name}"))
+                    .w_full()
+                    .items_center()
+                    .child(heading(&name, MARGIN, k).pr(4.0).min_w(0.0))
+                    .child(
+                        rune::icon(&glyphs::CHEVRON_RIGHT, 14.0)
+                            .color(c.text_muted)
+                            .mt(16.0),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.show_page(space.clone(), page.clone(), tx)
+                    }),
+            );
         }
         for todo in items {
             list = list.child(todo_row(todo, k));
         }
     }
-    if let Some(status) = status(s) {
-        list = list.child(note(&status, k).key("status").pt(20.0));
-    }
     let mut body = col().w_full().h_full().child(add);
     if let Some(error) = &s.error {
         body = body.child(note(error, k).key("error").color(c.text_base));
     }
+    if let Some(banner) = banner(s, k) {
+        body = body.child(banner);
+    }
     body.child(scroll("todos-scroll", list))
 }
 
-/// What hasn't reached the server, and why.
-fn status(s: &State) -> Option<String> {
-    if matches!(s.session, Session::SignedIn(_)) {
-        let error = s.sync_error.as_ref()?;
-        return Some(match s.store.todos.iter().filter(|t| t.waiting()).count() {
-            0 => error.clone(),
-            1 => format!("1 change waiting to send. {error}"),
-            n => format!("{n} changes waiting to send. {error}"),
-        });
-    }
-    let waiting = s.store.todos.iter().any(|t| t.at.is_none() && !t.done);
-    (waiting && matches!(s.session, Session::SignedOut))
-        .then(|| "Only on this iPhone. Sign in under Pages to add these to your notes.".into())
+/// Whether to-dos are reaching the server, when they aren't, and what to do
+/// about it. Above the list, where neither the keyboard nor a long list hides
+/// it.
+fn banner(s: &State, k: &Kit) -> Option<El> {
+    let action = |label: &str, key: &str, act: fn(&mut State)| {
+        Button::new(label)
+            .on_press(move |s: &mut State| act(s))
+            .build(k)
+            .key(key.to_owned())
+            .shrink_by(0.0)
+    };
+    let (message, button) = match &s.session {
+        Session::Starting => return None,
+        Session::SignedOut => (
+            match &s.pages_error {
+                Some(error) => error.clone(),
+                None => "Only on this iPhone until you sign in.".into(),
+            },
+            Some(action("Sign in", "banner/sign-in", State::sign_in)),
+        ),
+        Session::SigningIn(sign_in) => (
+            "Finish signing in with Safari.".into(),
+            sign_in
+                .is_some()
+                .then(|| action("Open Safari", "banner/browser", State::reopen_browser)),
+        ),
+        Session::Finishing => ("Signing in…".into(), None),
+        Session::SignedIn(_) => {
+            let error = s.sync_error.as_ref()?;
+            let waiting = s.store.todos.iter().filter(|t| t.waiting()).count();
+            let message = match waiting {
+                0 => error.clone(),
+                1 => format!("1 change waiting to send. {error}"),
+                n => format!("{n} changes waiting to send. {error}"),
+            };
+            (message, Some(action("Retry", "banner/retry", State::sync)))
+        }
+    };
+    let banner = row()
+        .key("banner")
+        .mx(MARGIN)
+        .mb(8.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(8.0)
+        .min_h(48.0)
+        .gap(12.0)
+        .items_center()
+        .radius(8.0)
+        .border(1.0, k.c.border_base)
+        .fill(k.c.bg_base)
+        .child(
+            text(message)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    Some(match button {
+        Some(button) => banner.child(button),
+        None => banner,
+    })
 }
 
 fn todo_row(todo: &Todo, k: &Kit) -> El {
@@ -996,7 +1242,9 @@ fn todo_row(todo: &Todo, k: &Kit) -> El {
             },
         );
     if todo.done {
-        check = check.child(rune::icon(&glyphs::CHECK_SMALL, 14.0).color(c.text_muted));
+        check = check
+            .fill(c.layer_03)
+            .child(rune::icon(&glyphs::CHECK_SMALL, 14.0).color(c.text_muted));
     }
     let mut label = text(todo.text.clone())
         .font(k.ty.body)
@@ -1031,10 +1279,9 @@ fn topics(s: &State, k: &Kit) -> El {
             NavigationStack::pop(&mut s.todos, tx);
         }
     };
-    let mut list = col().w_full().px(8.0).pb(24.0).child(
-        ListRow::new("To-dos")
+    let mut list = col().w_full().px(MARGIN - ROW_INSET).pb(24.0).child(
+        chosen(ListRow::new("To-dos"), s.topic.is_none(), k)
             .key("choose/none")
-            .selected(s.topic.is_none())
             .on_press(choose(None))
             .build(k),
     );
@@ -1055,20 +1302,32 @@ fn topics(s: &State, k: &Kit) -> El {
             };
             list = list.child(
                 indented(page).child(
-                    ListRow::new(page.title.clone())
-                        .key(format!("choose/{}", page.id))
-                        .selected(s.topic.as_ref() == Some(&topic))
-                        .on_press(choose(Some(topic)))
-                        .build(k)
-                        .w_full(),
+                    chosen(
+                        ListRow::new(page.title.clone()),
+                        s.topic.as_ref() == Some(&topic),
+                        k,
+                    )
+                    .key(format!("choose/{}", page.id))
+                    .on_press(choose(Some(topic)))
+                    .build(k)
+                    .w_full(),
                 ),
             );
         }
     }
     if s.store.spaces.is_empty() {
-        list = list.child(note("Sign in under Pages to choose a page.", k));
+        list = list.child(note("Sign in to choose a page.", k));
     }
     scroll("topics-scroll", list)
+}
+
+/// Ticks the row that's chosen.
+fn chosen(row: ListRow, on: bool, k: &Kit) -> ListRow {
+    if on {
+        row.trailing(rune::icon(&glyphs::CHECK_SMALL, 20.0).color(k.c.text_base))
+    } else {
+        row
+    }
 }
 
 /// The tree comes from paths: `a/b` sits under `a`.
@@ -1081,7 +1340,7 @@ fn pages(s: &State, k: &Kit) -> El {
     if !matches!(s.session, Session::SignedIn(_)) {
         return sign_in(s, k);
     }
-    let mut list = col().w_full().px(8.0).pb(24.0);
+    let mut list = col().w_full().px(MARGIN - ROW_INSET).pb(24.0);
     if let Some(error) = &s.pages_error {
         list = list.child(note(error, k).key("error"));
     } else if s.store.spaces.is_empty() {
@@ -1100,7 +1359,7 @@ fn pages(s: &State, k: &Kit) -> El {
                 indented(page).child(
                     ListRow::new(page.title.clone())
                         .key(format!("page/{}", page.id))
-                        .chevron()
+                        .trailing(rune::icon(&glyphs::CHEVRON_RIGHT, 16.0).color(k.c.text_muted))
                         .on_press(move |s: &mut State, tx: &mut Tx| {
                             s.open_page(space.clone(), id.clone(), tx)
                         })
@@ -1114,44 +1373,57 @@ fn pages(s: &State, k: &Kit) -> El {
 }
 
 fn sign_in(s: &State, k: &Kit) -> El {
-    let mut card = col().w_full().px(MARGIN).pt(16.0).gap(16.0);
+    let button = |label: &str, key: &'static str| {
+        Button::new(label)
+            .control_size(ControlSize::Large)
+            .variant(ButtonVariant::Contrast)
+            .on_press(match key {
+                "browser" => State::reopen_browser as fn(&mut State),
+                _ => State::sign_in,
+            })
+            .build(k)
+            .key(key)
+            .w_full()
+    };
+    let line = |message: &str| note(message, k).px(0.0);
+    let mut card = col().w_full().px(MARGIN).pt(8.0).gap(12.0);
     match &s.session {
-        Session::Starting => return card.child(note("Opening…", k)),
-        Session::SigningIn(_) => {
-            card = card.child(note("Finish signing in in Safari.", k)).child(
+        Session::Starting => return card.child(line("Opening…")),
+        Session::Finishing => return card.child(line("Signing in…")),
+        Session::SigningIn(sign_in) => {
+            card = card.child(line("Finish signing in with Safari."));
+            if sign_in.is_some() {
+                card = card.child(button("Open Safari", "browser"));
+            }
+            return card.child(
                 Button::new("Cancel")
                     .control_size(ControlSize::Large)
-                    .on_press(|s: &mut State| s.session = Session::SignedOut)
+                    .on_press(|s: &mut State| s.cancel_sign_in())
                     .build(k)
-                    .key("cancel"),
+                    .key("cancel")
+                    .w_full(),
             );
         }
-        _ => {
-            card = card
-                .child(
-                    TextInput::new(&s.server)
-                        .label("Server")
-                        .placeholder("https://notes.example.com")
-                        .on_edit(|s: &mut State| &mut s.server)
-                        .on_submit(|s: &mut State, _: &mut Tx| s.sign_in())
-                        .build(k)
-                        .key("server")
-                        .w_full(),
-                )
-                .child(
-                    Button::new("Sign in")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Large)
-                        .on_press(|s: &mut State| s.sign_in())
-                        .build(k)
-                        .key("sign-in"),
-                );
-        }
+        _ => {}
     }
-    if let Some(error) = &s.pages_error {
-        card = card.child(note(error, k).key("error").color(k.c.text_base));
+    card = card.child(match &s.pages_error {
+        Some(error) => line(error).key("error").color(k.c.text_base),
+        None => line("Sign in to read your pages and send your to-dos to them."),
+    });
+    // A build made for one server doesn't ask for it.
+    if option_env!("NOTES_PUBLIC_URL").is_none() {
+        card = card.child(
+            TextInput::new(&s.server)
+                .label("Server")
+                .placeholder("https://notes.example.com")
+                .on_edit(|s: &mut State| &mut s.server)
+                .on_submit(|s: &mut State, _: &mut Tx| s.sign_in())
+                .build(k)
+                .key("server")
+                .w_full(),
+        );
     }
-    card
+    card.child(button("Sign in", "sign-in"))
 }
 
 fn page_title(s: &State, space: &str, page: &str) -> String {
@@ -1170,8 +1442,43 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
         Some(Load::Failed(error)) => note(error, k),
         Some(Load::Ready(page)) => {
             let (space, images) = (space.to_owned(), s.images.clone());
-            col().w_full().px(MARGIN).pt(8.0).pb(32.0).child(
-                Markdown::new(doc::markdown(page))
+            let mut source = doc::markdown_below_title(page);
+            let tasks = doc::tasks(&source);
+            if let Some((on, n)) = &s.ticking
+                && *on == page.id
+                && let Some(at) = tasks.get(*n)
+            {
+                let tick = if source[at + 1..].starts_with(' ') {
+                    "x"
+                } else {
+                    " "
+                };
+                source.replace_range(at + 1..at + 2, tick);
+            }
+            let (task_space, task_page) = (space.clone(), page.id.clone());
+            let mut body = col().w_full().px(MARGIN).pt(8.0).pb(32.0);
+            if let Some(error) = &s.pages_error {
+                body = body.child(note(error, k).px(0.0).key("error").color(k.c.text_base));
+            }
+            // To-dos look and tick as they do on the list, with room for a thumb.
+            let style = MarkdownStyle::from_kit(k).list(34.0, 12.0).task_checkbox(
+                22.0,
+                11.0,
+                0.0,
+                None,
+                k.c.layer_03,
+                k.c.text_muted,
+                k.c.page,
+                k.c.text_muted,
+            );
+            body.child(
+                Markdown::new(source)
+                    .on_task(move |s: &mut State, _, at, on| {
+                        if let Some(n) = tasks.iter().position(|t| *t == at) {
+                            let (space, page) = (task_space.clone(), task_page.clone());
+                            s.tick_on_page(space, page, n, tasks.len(), on);
+                        }
+                    })
                     .selectable(true)
                     .images(move |src| images.get(src).cloned())
                     .on_link_tx(move |s: &mut State, url: &str, tx: &mut Tx| {
@@ -1181,7 +1488,7 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
                             None => drop(tx.open_url(url)),
                         }
                     })
-                    .build(k),
+                    .render(&style),
             )
         }
     };

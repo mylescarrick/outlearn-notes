@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 
 /// The Keychain item holding the session: its account is the server URL.
 const KEYCHAIN_SERVICE: &str = "education.outlearn.notes.session";
+/// The Keychain item holding a sign-in the browser hasn't answered.
+const PENDING_SERVICE: &str = "education.outlearn.notes.sign-in";
 /// How long the browser sign-in may take.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -515,6 +517,33 @@ impl Api {
         Ok(())
     }
 
+    /// Ticks or unticks the `n`th of a page's `count` to-dos, counting as they
+    /// read down it. Refused as a conflict if the page doesn't match that any
+    /// more.
+    pub fn set_nth_todo(
+        &self,
+        space: &str,
+        page: &str,
+        n: usize,
+        count: usize,
+        checked: bool,
+    ) -> Result<()> {
+        let changed = || Error::Conflict("The page has changed. Try again.".into());
+        let todos: Vec<Todo> = self
+            .todos()?
+            .into_iter()
+            .filter(|s| s.space.id == space)
+            .flat_map(|s| s.pages)
+            .filter(|p| p.id == page)
+            .flat_map(|p| p.todos)
+            .collect();
+        let todo = todos.get(n).ok_or_else(changed)?;
+        if todos.len() != count || todo.checked == checked {
+            return Err(changed());
+        }
+        self.set_todo(space, page, &todo.id, checked, &todo.text)
+    }
+
     /// Applies block edits, all or none, and returns the page as it is now.
     /// `title`, when given, renames the page too.
     pub fn edit(
@@ -669,6 +698,7 @@ fn cache_path(space: &str, id: &str) -> Option<std::path::PathBuf> {
 
 /// A sign-in under way: the browser has `authorize` to open, and its answer
 /// comes back on the redirect.
+#[derive(Serialize, Deserialize)]
 pub struct SignIn {
     pub authorize: String,
     server: String,
@@ -690,7 +720,7 @@ impl SignIn {
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
             }))
-            .map_err(|e| Error::Other(format!("Couldn't reach {server}: {e}")))?;
+            .map_err(|e| unreachable(server, e))?;
         if !response.status().is_success() {
             return Err(Error::Other(format!(
                 "Registering the app failed: {}",
@@ -733,6 +763,25 @@ impl SignIn {
         })
     }
 
+    /// Keeps this in the Keychain, so the answer still counts if the app is
+    /// closed while the person is in the browser or fetching a code.
+    pub fn keep(&self) {
+        let bytes = serde_json::to_vec(self).expect("serializes");
+        if let Err(e) = Credentials::system().write(PENDING_SERVICE, &self.server, &bytes) {
+            eprintln!("notes: couldn't keep the sign-in under way: {e:?}");
+        }
+    }
+
+    /// The sign-in kept, if the browser hasn't answered it.
+    pub fn kept() -> Option<SignIn> {
+        let found = Credentials::system().read(PENDING_SERVICE).ok()??;
+        serde_json::from_slice(found.secret()).ok()
+    }
+
+    pub fn forget() {
+        Credentials::system().delete(PENDING_SERVICE).ok();
+    }
+
     /// The code in a redirect's URL; `None` if it isn't one.
     pub fn code(&self, url: &str) -> Option<Result<String>> {
         parse_callback(url, &self.state)
@@ -759,7 +808,7 @@ impl SignIn {
                 ("code_verifier", self.verifier.as_str()),
                 ("resource", api.resource().as_str()),
             ])
-            .map_err(other)?;
+            .map_err(|e| unreachable(&self.server, e))?;
         if !response.status().is_success() {
             let body = response.body_mut().read_to_string().unwrap_or_default();
             return Err(Error::Other(format!(

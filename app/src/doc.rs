@@ -510,6 +510,33 @@ pub fn markdown(page: &api::Page) -> String {
     out.join("\n\n")
 }
 
+/// A page's Markdown without a first heading that only repeats its title, for
+/// a screen that shows the title already.
+pub fn markdown_below_title(page: &api::Page) -> String {
+    let all = markdown(page);
+    let (first, rest) = all.split_once('\n').unwrap_or((&all, ""));
+    match first.strip_prefix("# ") {
+        Some(heading) if heading.trim() == page.title.trim() => rest.trim_start().to_owned(),
+        _ => all,
+    }
+}
+
+/// Where the `[` of each task item is in some Markdown, leaving out empty
+/// ones as the server does.
+pub fn tasks(markdown: &str) -> Vec<usize> {
+    use pulldown_cmark::{Event, Options, Parser};
+    Parser::new_ext(markdown, Options::ENABLE_TASKLISTS)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::TaskListMarker(_)))
+        .map(|(_, range)| range)
+        .filter(|range| {
+            let after = markdown[range.end..].lines().next().unwrap_or("");
+            !after.trim().is_empty()
+        })
+        .map(|range| range.start)
+        .collect()
+}
+
 /// The attachments a page shows as images (`att:<id>`).
 pub fn images(page: &api::Page) -> Vec<String> {
     use pulldown_cmark::{Event, Parser, Tag};
@@ -744,5 +771,33 @@ mod tests {
             assert!(markdown.contains(expected), "{expected}\n---\n{markdown}");
         }
         assert_eq!(images(&page), ["att:at_5h2k8d0w"]);
+    }
+
+    /// The phone tells the server which to-do it means by its place among
+    /// them, so an empty one, which the server leaves out, mustn't count.
+    #[test]
+    fn a_pages_tasks_are_counted_as_the_server_counts_them() {
+        let page: api::Page = serde_json::from_value(serde_json::json!({
+            "id": "pg", "path": "shed", "title": "Shed", "updatedAt": "", "format": "rich",
+            "blocks": [
+                { "id": "a", "type": "heading", "level": 1, "text": "Shed" },
+                { "id": "b", "type": "todo", "text": "Buy [x] timber" },
+                { "id": "c", "type": "todo", "text": "Oak", "level": 1, "checked": true },
+                { "id": "d", "type": "todo", "text": "" },
+                { "id": "e", "type": "code", "text": "- [ ] not one" },
+                { "id": "f", "type": "markdown", "text": "1. [ ] Paint\n2. [x] Hang door" },
+                { "id": "g", "type": "todo", "text": "Sweep" },
+            ],
+        }))
+        .unwrap();
+        let source = markdown_below_title(&page);
+        assert!(!source.contains("# Shed"));
+        let found: Vec<&str> = tasks(&source)
+            .into_iter()
+            .map(|at| source[at..].lines().next().unwrap())
+            .collect();
+        assert_eq!(found.len(), 5, "{found:?} in {source}");
+        assert!(found[0].starts_with("[ ] Buy") && found[4] == "[ ] Sweep");
+        assert_eq!(found[1..4], ["[x] Oak", "[ ] Paint", "[x] Hang door"]);
     }
 }

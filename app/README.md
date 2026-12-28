@@ -67,17 +67,21 @@ in without Access.
 ## On an iPhone
 
 The same crate builds the iPhone app (`src/phone.rs`). It opens on **To-dos** with the add field
-ready; a to-do can go under a page as its topic. **Pages** lists your Spaces and shows a page to
-read. To-dos are kept in a file on the phone
-(`Library/Application Support/education.outlearn.notes/phone.json`), so they work offline and signed
-out. Once you sign in, the phone sends what you added and ticked, and lists the to-dos on every page.
-Without a connection it says what's waiting and tries again.
+ready; **Add to** files a to-do under a page, and a page's heading in the list opens that page.
+**Pages** lists your Spaces and shows a page to read, where its to-dos can be ticked too. To-dos are
+kept in a file on the phone (`Library/Application Support/education.outlearn.notes/phone.json`), so
+they work offline and signed out. Once you sign in, the phone sends what you added and ticked, and
+lists the to-dos on every page. A banner above the list says when they aren't reaching the server,
+because you're signed out, partway through signing in or offline, and offers the next step.
 
 ```sh
 rustup target add aarch64-apple-ios-sim
 NOTES_PUBLIC_URL=https://<your notes host> app/scripts/bundle-ios.sh sim out
 xcrun simctl install booted out/Notes.app && xcrun simctl launch booted education.outlearn.notes
 ```
+
+A build with `NOTES_PUBLIC_URL` set signs in to that server; without it, the sign-in screen asks for
+the address.
 
 `app/scripts/testflight-ios.sh <build-number> out` signs the app and uploads it for TestFlight with an
 App Store Connect API key; its header lists the variables it needs.
@@ -87,7 +91,8 @@ App Store Connect API key; its header lists the variables it needs.
 The app signs in the way an MCP client does: dynamic client registration, then the authorization
 code flow with PKCE, with the code arriving on a loopback redirect
 (`http://127.0.0.1:<random port>/callback`, RFC 8252), or on an iPhone, where the browser is Safari,
-on the app's own scheme (`education.outlearn.notes:/callback`). Its tokens are bound to the `<server>/mcp`
+on the app's own scheme (`education.outlearn.notes:/callback`). The iPhone app keeps a sign-in under
+way in the Keychain, so Safari's answer still counts if iOS closed the app meanwhile. Its tokens are bound to the `<server>/mcp`
 resource, which covers `/mcp/api/`. Access tokens live an hour and refresh on their own.
 
 ## Checking it without a window
