@@ -23,14 +23,12 @@ jobs:
       # which needs only git.
       - run: bun test
 
+  # On macOS because the app runs only there and on iOS: Rune's Linux crates
+  # don't build at the pinned revision.
   app:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # Rune's Linux link libraries, as in Rune's own Linux CI.
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
       # The toolchain pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

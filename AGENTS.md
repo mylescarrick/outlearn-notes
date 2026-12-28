@@ -34,7 +34,7 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   it). After pushing `main` to `origin`, push it to `github` too: `git push github main`.
   Pushing needs Myles's approval, as for `origin`.
 - `.github/workflows/ci.yml` runs on every push to `main` and every pull request: the server's
-  `bun check` and `bun test`, and the app's clippy and tests on Linux.
+  `bun check` and `bun test`, and the app's clippy and tests on macOS.
 - `.github/workflows/release.yml` runs on a `v*` tag pushed to `github`, which must match
   `app/Cargo.toml`'s version. It reruns CI, builds an ad-hoc-signed `Notes.app` on macOS
   (`app/scripts/bundle-mac.sh`) and attaches the zip to a GitHub release. If the tag is the
