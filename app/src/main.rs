@@ -149,13 +149,15 @@ pub struct TableDue {
 }
 
 /// What's dragged to reorder a page: a block's ID.
-pub struct Moving(pub String);
+pub struct Moving(pub Vec<String>);
 
 /// Edits that wait for every unsaved change to land, so the blocks they
 /// name are the server's.
 enum Queued {
+    /// Blocks in page order, the first going after `after` and each of
+    /// the rest after the one before it.
     Move {
-        block: String,
+        blocks: Vec<String>,
         after: Option<String>,
     },
     /// A new table after the block at the caret.
@@ -1004,17 +1006,28 @@ impl State {
         }
         let pending = self.pending();
         if !pending && !self.queued.is_empty() {
-            let edit = match self.queued.remove(0) {
-                Queued::Move { block, after } => Edit::Move { block, after },
-                Queued::Table => Edit::InsertBlocks {
+            let edits = match self.queued.remove(0) {
+                // One request, so the blocks move together or not at all.
+                Queued::Move { blocks, after } => {
+                    let afters = std::iter::once(after).chain(blocks.iter().cloned().map(Some));
+                    blocks
+                        .iter()
+                        .zip(afters)
+                        .map(|(block, after)| Edit::Move {
+                            block: block.clone(),
+                            after,
+                        })
+                        .collect()
+                }
+                Queued::Table => vec![Edit::InsertBlocks {
                     after: self.insert_after(),
                     values: vec![serde_json::json!({"type": "table", "rows": [
                         [{"text": ""}, {"text": ""}],
                         [{"text": ""}, {"text": ""}],
                     ]})],
-                },
+                }],
             };
-            self.send(vec![edit]);
+            self.send(edits);
             return true;
         }
         if !pending && let Some((to, force)) = self.convert_due.take() {
@@ -1349,29 +1362,43 @@ impl State {
         None
     }
 
-    /// The block at run `key`'s caret, when everything in the run is saved
-    /// (so the caret's block is the server's): what its grip drags.
-    pub fn grip_block(&self, key: usize) -> Option<&Base> {
-        let run = self.run(key)?;
+    /// The blocks a grip beside run `key`'s caret drags: the caret's block,
+    /// or every block a selection touches, in page order. Only once
+    /// everything in the run is saved, so they're the server's blocks.
+    pub fn grip_blocks(&self, key: usize) -> Vec<&Base> {
+        let Some(run) = self.run(key) else {
+            return Vec::new();
+        };
         let written = run.written();
         let saved = run.changed.is_none()
             && written.len() == run.base.len()
             && written.iter().zip(&run.base).all(|(w, b)| *w == b.canon);
         if !saved {
-            return None;
+            return Vec::new();
         }
-        let line = run.edit.line_of_byte(run.edit.focus);
-        let g = run
-            .block_lines()
-            .iter()
-            .rposition(|lines| lines.start <= line)?;
-        run.base.get(g)
+        let groups = run.block_lines();
+        let group_of = |byte: usize| {
+            let line = run.edit.line_of_byte(byte);
+            groups.iter().rposition(|lines| lines.start <= line)
+        };
+        let (Some(a), Some(b)) = (group_of(run.edit.anchor), group_of(run.edit.focus)) else {
+            return Vec::new();
+        };
+        let (from, to) = (a.min(b), a.max(b));
+        run.base
+            .get(from..=to.min(run.base.len().saturating_sub(1)))
+            .map(|bases| bases.iter().collect())
+            .unwrap_or_default()
     }
 
-    /// `block` was dropped on segment `i`: below it or above it, or in a
-    /// run, after the block at byte `offset` (above the run at its top).
-    /// The move waits for unsaved edits, then goes to the server.
-    pub fn dropped(&mut self, block: &str, i: usize, below: bool, offset: Option<usize>) {
+    /// `blocks` (in page order) were dropped on segment `i`: below it or
+    /// above it, or in a run, after the block at byte `offset` (above the
+    /// run at its top). The move waits for unsaved edits, then goes to the
+    /// server.
+    pub fn dropped(&mut self, blocks: &[String], i: usize, below: bool, offset: Option<usize>) {
+        let Some(block) = blocks.first() else {
+            return;
+        };
         self.drop_hint = None;
         if !self.can_edit() || i >= self.segments.len() {
             return;
@@ -1394,12 +1421,15 @@ impl State {
             (segment, _) if below => segment.first_id().map(String::from),
             _ => self.anchor(i),
         };
-        // Dropped on itself, or where it already is.
+        // Dropped on itself (or among the blocks dragged), or where it
+        // already is.
         let at = self
             .segments
             .iter()
             .position(|s| s.first_id() == Some(block));
-        if after.as_deref() == Some(block) || at.is_some_and(|at| self.anchor(at) == after) {
+        if after.as_ref().is_some_and(|a| blocks.contains(a))
+            || at.is_some_and(|at| self.anchor(at) == after)
+        {
             return;
         }
         for segment in &mut self.segments {
@@ -1410,7 +1440,7 @@ impl State {
             }
         }
         self.queued.push(Queued::Move {
-            block: block.to_string(),
+            blocks: blocks.to_vec(),
             after,
         });
     }
@@ -2296,6 +2326,17 @@ fn main() {
                 s.table_focus("e5f8", 1, 1);
                 s.focus_due = Some("cell/e5f8/1/1".into());
             }),
+            // Three blocks selected, so the grip drags them all.
+            ("selecting", |s| {
+                rich_sample(s);
+                if let Some(Segment::Run(run)) = s.segments.first_mut() {
+                    let (one, two) = (run.edit.text.find("one"), run.edit.text.find("two"));
+                    run.edit
+                        .set_selection(one.unwrap_or(0), two.unwrap_or(0) + 3);
+                    s.active = Some(run.key);
+                    s.focus_due = Some(format!("run/{}", run.key));
+                }
+            }),
             ("dropping", |s| {
                 rich_sample(s);
                 let at = s
@@ -2615,7 +2656,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         // It goes after the last block above the code: the nested to-do.
         assert!(matches!(&rt.state.queued[..],
-            [Queued::Move { block, after }] if block == "e5f8" && after.as_deref() == Some("f6a2")));
+            [Queued::Move { blocks, after }] if blocks == &["e5f8"] && after.as_deref() == Some("f6a2")));
         assert_eq!(rt.state.drop_hint, None);
         rt.state.queued.clear();
 
@@ -2647,9 +2688,62 @@ mod tests {
         rt.frame(1.0 / 60.0);
         // Onto the table's top half: after the block above the table.
         assert!(matches!(&rt.state.queued[..],
-            [Queued::Move { block, after }] if block == "b2e6" && after.as_deref() == Some("e5f7")));
+            [Queued::Move { blocks, after }] if blocks == &["b2e6"] && after.as_deref() == Some("e5f7")));
         assert_eq!(rt.state.grip_held, None);
         rt.state.queued.clear();
+
+        // A selection across blocks drags them all, in page order, though it
+        // was made upwards: from "two" back into "one".
+        tap(&mut rt, &format!("run/{first}"));
+        rt.update(|s, _| {
+            let e = s.run_edit(first);
+            let (one, two) = (e.text.find("one").unwrap(), e.text.find("two").unwrap());
+            e.set_selection(two + 2, one + 1);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ids: Vec<String> = rt
+            .state
+            .grip_blocks(first)
+            .iter()
+            .map(|b| b.id.clone())
+            .collect();
+        assert_eq!(ids, ["b2e4", "b2e5", "b2e6"]);
+        let (gx, gy) = rt
+            .find("grip/b2e4")
+            .expect("a grip beside the caret's line");
+        let (_, cy) = rt.find("block/c3d5").expect("the code block");
+        let to = cy + 10.0;
+        rt.pointer_move(gx, gy);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(gx, gy);
+        for step in 1..=10 {
+            rt.pointer_move(gx, gy + (to - gy) * step as f32 / 10.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(gx, to);
+        rt.frame(1.0 / 60.0);
+        // Onto the code block's bottom half: all three go after it.
+        assert!(matches!(&rt.state.queued[..],
+            [Queued::Move { blocks, after }] if blocks == &["b2e4", "b2e5", "b2e6"]
+                && after.as_deref() == Some("c3d5")));
+        rt.state.queued.clear();
+        // Dropped on one of themselves ("nested"), they stay put.
+        let i = rt
+            .state
+            .segments
+            .iter()
+            .position(|seg| matches!(seg, Segment::Run(r) if r.key == first))
+            .expect("the run");
+        let nested = rt
+            .state
+            .run_edit(first)
+            .text
+            .find("nested")
+            .expect("nested");
+        rt.state.dropped(&ids, i, true, Some(nested));
+        assert!(rt.state.queued.is_empty());
 
         // Typing in a cell saves the whole table, based on its rev.
         tap(&mut rt, "cell/e5f8/1/1");

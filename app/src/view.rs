@@ -811,16 +811,21 @@ fn reorderable(
     let mut gutter = col().w(GUTTER).h_full().items_center();
     match segment {
         Segment::Run(run) => {
-            if let (Some((key, y, h)), Some(base)) = (grip, s.grip_block(run.key))
+            let bases = s.grip_blocks(run.key);
+            if let (Some((key, y, h)), Some(base)) = (grip, bases.first())
                 && key == run.key
             {
-                let label: String = base.text.chars().take(40).collect();
+                let label: String = match bases.len() {
+                    1 => base.text.chars().take(40).collect(),
+                    n => format!("{n} blocks"),
+                };
                 gutter = gutter.child(
                     handle(label)
                         .key(format!("grip/{}", base.id))
                         .draggable(move |s: &State| {
-                            s.grip_block(key)
-                                .map(|b| DragPayload::new(Moving(b.id.clone())))
+                            let ids: Vec<String> =
+                                s.grip_blocks(key).iter().map(|b| b.id.clone()).collect();
+                            (!ids.is_empty()).then(|| DragPayload::new(Moving(ids)))
                         })
                         .on_pointer_move_local(move |s: &mut State, _, _| {
                             s.grip_held = Some((key, y, h))
@@ -844,7 +849,7 @@ fn reorderable(
             gutter = gutter.child(
                 handle(label)
                     .key(format!("grip/{id}"))
-                    .drag_payload(Moving(id))
+                    .drag_payload(Moving(vec![id]))
                     .pt(6.0),
             );
         }
