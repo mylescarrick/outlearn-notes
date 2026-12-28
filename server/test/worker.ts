@@ -84,8 +84,11 @@ const b64url = (bytes: Uint8Array) =>
 
 // The whole OAuth flow a client runs: register, authorize (as the dev login),
 // approve, and exchange the code. Returns the access token.
-export async function signIn(origin: string, email?: string) {
-  const redirect = "http://127.0.0.1:9999/callback"
+export async function signIn(
+  origin: string,
+  email?: string,
+  redirect = "http://127.0.0.1:9999/callback",
+) {
   const reg = await fetch(`${origin}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -116,9 +119,10 @@ export async function signIn(origin: string, email?: string) {
   if (consent.status !== 200)
     throw new Error(`authorize: ${consent.status} ${await consent.text()}`)
   // Browsers apply form-action to the redirect after Allow, so the client's
-  // origin must be in it.
+  // origin must be in it, or its scheme when it's a native app's own.
   const csp = consent.headers.get("content-security-policy") ?? ""
-  if (!csp.includes(`form-action 'self' ${new URL(redirect).origin};`)) {
+  const { origin: client, protocol } = new URL(redirect)
+  if (!csp.includes(`form-action 'self' ${client === "null" ? protocol : client};`)) {
     throw new Error(`consent page form-action blocks the redirect: ${csp}`)
   }
   const approved = await fetch(authorize, {

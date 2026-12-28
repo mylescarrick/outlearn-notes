@@ -3,8 +3,9 @@
 //! The app signs in the way an MCP client does: it registers itself
 //! (dynamic client registration), opens `/authorize` in the browser, where
 //! Cloudflare Access signs the person in, and receives the code on a
-//! loopback redirect (`http://127.0.0.1:<port>/callback`, RFC 8252), with
-//! PKCE. Its tokens are bound to the `<server>/mcp` resource, which covers
+//! redirect (RFC 8252), with PKCE: `http://127.0.0.1:<port>/callback` on the
+//! Mac, and the app's own scheme on iOS, which stops an app that's behind
+//! the browser from listening. Its tokens are bound to the `<server>/mcp` resource, which covers
 //! the API under `/mcp/api/`. The refresh token and client ID stay in the
 //! Keychain; the access token only in memory.
 //!
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The Keychain item holding the session: its account is the server URL.
-const KEYCHAIN_SERVICE: &str = "com.mylescarrick.notes.session";
+const KEYCHAIN_SERVICE: &str = "education.outlearn.notes.session";
 /// How long the browser sign-in may take.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -34,7 +35,7 @@ pub struct Me {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Space {
     pub id: String,
     pub kind: String,
@@ -42,7 +43,7 @@ pub struct Space {
     pub role: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PageSummary {
     pub id: String,
     pub path: String,
@@ -171,6 +172,12 @@ fn other(e: impl std::fmt::Display) -> Error {
     Error::Other(e.to_string())
 }
 
+/// A request that got no answer, usually for want of a connection.
+fn unreachable(server: &str, e: ureq::Error) -> Error {
+    eprintln!("notes: no answer from {server}: {e}");
+    Error::Other("Couldn't reach the server. Check your connection.".into())
+}
+
 /// What the Keychain keeps.
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -257,97 +264,23 @@ impl Api {
         Some(Api::new(server, saved.client_id, tokens))
     }
 
-    /// Signs in through the browser. `opened` gets the sign-in URL once the
-    /// browser has been asked to open it, so the app can show it too.
+    /// Signs in through the browser on the Mac. `opened` gets the sign-in URL
+    /// once the browser has been asked to open it, so the app can show it too.
     pub fn sign_in(server: &str, opened: impl FnOnce(&str)) -> Result<Api> {
-        let http = agent();
         let listener = TcpListener::bind("127.0.0.1:0").map_err(other)?;
         let redirect = format!(
             "http://127.0.0.1:{}/callback",
             listener.local_addr().map_err(other)?.port()
         );
-
-        let mut response = http
-            .post(format!("{server}/register"))
-            .send_json(serde_json::json!({
-                "client_name": "Notes for Mac",
-                "redirect_uris": [redirect],
-                "token_endpoint_auth_method": "none",
-                "grant_types": ["authorization_code", "refresh_token"],
-                "response_types": ["code"],
-            }))
-            .map_err(|e| Error::Other(format!("Couldn't reach {server}: {e}")))?;
-        if !response.status().is_success() {
-            return Err(Error::Other(format!(
-                "Registering the app failed: {}",
-                response.status()
-            )));
-        }
-        #[derive(Deserialize)]
-        struct Registered {
-            client_id: String,
-        }
-        let client_id = response
-            .body_mut()
-            .read_json::<Registered>()
-            .map_err(other)?
-            .client_id;
-
-        let verifier = random_token();
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let state = random_token();
-        let resource = format!("{server}/mcp");
-        let authorize = url::Url::parse_with_params(
-            &format!("{server}/authorize"),
-            [
-                ("response_type", "code"),
-                ("client_id", client_id.as_str()),
-                ("redirect_uri", redirect.as_str()),
-                ("state", state.as_str()),
-                ("code_challenge", challenge.as_str()),
-                ("code_challenge_method", "S256"),
-                ("resource", resource.as_str()),
-            ],
-        )
-        .map_err(other)?;
-        // macOS only, like the app.
+        let sign_in = SignIn::begin(server, "Notes for Mac", &redirect)?;
         std::process::Command::new("open")
-            .arg(authorize.as_str())
+            .arg(&sign_in.authorize)
             .spawn()
             .map_err(other)?;
-        eprintln!("notes: sign in at {authorize}");
-        opened(authorize.as_str());
-
-        let code = wait_for_code(&listener, &state)?;
-        let mut response = http
-            .post(format!("{server}/token"))
-            .send_form([
-                ("grant_type", "authorization_code"),
-                ("code", code.as_str()),
-                ("redirect_uri", redirect.as_str()),
-                ("client_id", client_id.as_str()),
-                ("code_verifier", verifier.as_str()),
-                ("resource", resource.as_str()),
-            ])
-            .map_err(other)?;
-        if !response.status().is_success() {
-            let body = response.body_mut().read_to_string().unwrap_or_default();
-            return Err(Error::Other(format!(
-                "Signing in failed: {} {body}",
-                response.status()
-            )));
-        }
-        let tokens: TokenResponse = response.body_mut().read_json().map_err(other)?;
-        let api = Api::new(
-            server.to_string(),
-            client_id,
-            Tokens {
-                access: None,
-                refresh: None,
-            },
-        );
-        api.keep(tokens);
-        Ok(api)
+        eprintln!("notes: sign in at {}", sign_in.authorize);
+        opened(&sign_in.authorize);
+        let code = wait_for_code(&listener, &sign_in)?;
+        sign_in.finish(&code)
     }
 
     /// Forgets the session here and in the Keychain.
@@ -393,7 +326,7 @@ impl Api {
                 ("client_id", self.client_id.as_str()),
                 ("resource", self.resource().as_str()),
             ])
-            .map_err(other)?;
+            .map_err(|e| unreachable(&self.server, e))?;
         let status = response.status().as_u16();
         if status == 400 || status == 401 {
             return Err(Error::SignedOut);
@@ -442,7 +375,7 @@ impl Api {
                     .header("authorization", &auth)
                     .send_json(json),
             };
-            let mut response = sent.map_err(other)?;
+            let mut response = sent.map_err(|e| unreachable(&self.server, e))?;
             let status = response.status().as_u16();
             if status == 401 && attempt == 0 {
                 token = self.refresh()?;
@@ -469,7 +402,7 @@ impl Api {
             }
             return response.body_mut().read_json().map_err(other);
         }
-        unreachable!("the loop returns")
+        std::unreachable!("the loop returns")
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -632,7 +565,7 @@ impl Api {
     }
 }
 
-/// Where an attachment is cached: `~/Library/Caches/com.mylescarrick.notes/attachments/<space>/<id>`.
+/// Where an attachment is cached: `~/Library/Caches/education.outlearn.notes/attachments/<space>/<id>`.
 fn cache_path(space: &str, id: &str) -> Option<std::path::PathBuf> {
     let safe = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !safe(space) || !safe(id) {
@@ -641,20 +574,126 @@ fn cache_path(space: &str, id: &str) -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         std::path::PathBuf::from(home)
-            .join("Library/Caches/com.mylescarrick.notes/attachments")
+            .join("Library/Caches/education.outlearn.notes/attachments")
             .join(space)
             .join(id),
     )
 }
 
-fn random_token() -> String {
+/// A sign-in under way: the browser has `authorize` to open, and its answer
+/// comes back on the redirect.
+pub struct SignIn {
+    pub authorize: String,
+    server: String,
+    client_id: String,
+    redirect: String,
+    state: String,
+    verifier: String,
+}
+
+impl SignIn {
+    /// Registers the app with the server.
+    pub fn begin(server: &str, client_name: &str, redirect: &str) -> Result<SignIn> {
+        let mut response = agent()
+            .post(format!("{server}/register"))
+            .send_json(serde_json::json!({
+                "client_name": client_name,
+                "redirect_uris": [redirect],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            }))
+            .map_err(|e| Error::Other(format!("Couldn't reach {server}: {e}")))?;
+        if !response.status().is_success() {
+            return Err(Error::Other(format!(
+                "Registering the app failed: {}",
+                response.status()
+            )));
+        }
+        #[derive(Deserialize)]
+        struct Registered {
+            client_id: String,
+        }
+        let client_id = response
+            .body_mut()
+            .read_json::<Registered>()
+            .map_err(other)?
+            .client_id;
+
+        let verifier = random_token();
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = random_token();
+        let authorize = url::Url::parse_with_params(
+            &format!("{server}/authorize"),
+            [
+                ("response_type", "code"),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect),
+                ("state", state.as_str()),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+                ("resource", format!("{server}/mcp").as_str()),
+            ],
+        )
+        .map_err(other)?;
+        Ok(SignIn {
+            authorize: authorize.into(),
+            server: server.into(),
+            client_id,
+            redirect: redirect.into(),
+            state,
+            verifier,
+        })
+    }
+
+    /// The code in a redirect's URL; `None` if it isn't one.
+    pub fn code(&self, url: &str) -> Option<Result<String>> {
+        parse_callback(url, &self.state)
+    }
+
+    /// Exchanges the code for a session, and keeps it in the Keychain.
+    pub fn finish(&self, code: &str) -> Result<Api> {
+        let api = Api::new(
+            self.server.clone(),
+            self.client_id.clone(),
+            Tokens {
+                access: None,
+                refresh: None,
+            },
+        );
+        let mut response = api
+            .http
+            .post(format!("{}/token", self.server))
+            .send_form([
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", self.redirect.as_str()),
+                ("client_id", self.client_id.as_str()),
+                ("code_verifier", self.verifier.as_str()),
+                ("resource", api.resource().as_str()),
+            ])
+            .map_err(other)?;
+        if !response.status().is_success() {
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            return Err(Error::Other(format!(
+                "Signing in failed: {} {body}",
+                response.status()
+            )));
+        }
+        let tokens: TokenResponse = response.body_mut().read_json().map_err(other)?;
+        api.keep(tokens);
+        Ok(api)
+    }
+}
+
+pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the OS has randomness");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Serves the loopback redirect until it brings this sign-in's code.
-fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
+fn wait_for_code(listener: &TcpListener, sign_in: &SignIn) -> Result<String> {
     listener.set_nonblocking(true).map_err(other)?;
     let deadline = Instant::now() + SIGN_IN_TIMEOUT;
     loop {
@@ -675,7 +714,7 @@ fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
         let n = stream.read(&mut buf).unwrap_or(0);
         let request = String::from_utf8_lossy(&buf[..n]);
         let target = request.split_whitespace().nth(1).unwrap_or("/");
-        let outcome = parse_callback(target, state);
+        let outcome = sign_in.code(&format!("http://127.0.0.1{target}"));
         let (status, message) = match &outcome {
             None => ("404 Not Found", "Not found."),
             Some(Ok(_)) => ("200 OK", "You're signed in. Return to Notes."),
@@ -701,8 +740,8 @@ fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
 /// The code from a redirect to `/callback`, or `None` for any other path
 /// (a browser's favicon request). A redirect for another sign-in (a
 /// different `state`) is an error.
-fn parse_callback(target: &str, state: &str) -> Option<Result<String>> {
-    let url = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+fn parse_callback(url: &str, state: &str) -> Option<Result<String>> {
+    let url = url::Url::parse(url).ok()?;
     if url.path() != "/callback" {
         return None;
     }
@@ -734,18 +773,28 @@ mod tests {
     #[test]
     fn the_callback_takes_only_this_sign_ins_code() {
         assert_eq!(
-            parse_callback("/callback?code=u%3Ag%3Asecret&state=s1", "s1"),
+            parse_callback(
+                "http://127.0.0.1:9/callback?code=u%3Ag%3Asecret&state=s1",
+                "s1"
+            ),
             Some(Ok("u:g:secret".into()))
         );
         assert!(matches!(
-            parse_callback("/callback?code=c&state=other", "s1"),
+            parse_callback("http://127.0.0.1:9/callback?code=c&state=other", "s1"),
             Some(Err(_))
         ));
         assert_eq!(
-            parse_callback("/callback?error=access_denied&state=s1", "s1"),
+            parse_callback(
+                "http://127.0.0.1:9/callback?error=access_denied&state=s1",
+                "s1"
+            ),
             Some(Err(Error::Other("Sign-in was denied.".into())))
         );
-        assert_eq!(parse_callback("/favicon.ico", "s1"), None);
+        assert_eq!(
+            parse_callback("education.outlearn.notes:/callback?code=c&state=s1", "s1"),
+            Some(Ok("c".into()))
+        );
+        assert_eq!(parse_callback("http://127.0.0.1:9/favicon.ico", "s1"), None);
     }
 
     #[test]

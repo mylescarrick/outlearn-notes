@@ -442,6 +442,143 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
     }
 }
 
+/// A page as Markdown, to read. Underline and colour drop out, as in the
+/// Markdown the server derives (`spec/rich-format.md`).
+pub fn markdown(page: &api::Page) -> String {
+    if !page.is_rich() {
+        let blocks: Vec<&str> = page.blocks.iter().map(|b| b.text.as_str()).collect();
+        return blocks.join("\n\n");
+    }
+    let mut out: Vec<String> = Vec::new();
+    // Text blocks convert together, so a list stays one list.
+    let mut run: Vec<Value> = Vec::new();
+    let flush = |run: &mut Vec<Value>, out: &mut Vec<String>| {
+        out.extend(
+            crate::rich::groups(&doc_of(run))
+                .into_iter()
+                .map(|g| g.text),
+        );
+        run.clear();
+    };
+    let mut after_todo = false;
+    for b in &page.blocks {
+        let mut value = content(b);
+        link_pages(&mut value);
+        let todo = b.kind() == "todo";
+        if editable(b) && !todo {
+            run.push(value);
+            after_todo = false;
+            continue;
+        }
+        flush(&mut run, &mut out);
+        let field = |key: &str| b.rest.get(key).and_then(Value::as_str).unwrap_or("");
+        match b.kind() {
+            "todo" => {
+                let level = b.rest.get("level").and_then(Value::as_u64).unwrap_or(0);
+                let ticked = b.rest.get("checked").and_then(Value::as_bool) == Some(true);
+                let item = format!(
+                    "{}- [{}] {}",
+                    "  ".repeat(level.min(3) as usize),
+                    if ticked { "x" } else { " " },
+                    line(&value)
+                );
+                match out.last_mut() {
+                    Some(list) if after_todo => *list = format!("{list}\n{item}"),
+                    _ => out.push(item),
+                }
+            }
+            "code" => {
+                let fence = if b.text.contains("```") {
+                    "~~~~"
+                } else {
+                    "```"
+                };
+                out.push(format!("{fence}{}\n{}\n{fence}", field("lang"), b.text));
+            }
+            "image" => out.push(format!(
+                "![{}](att:{})",
+                field("caption"),
+                field("attachment")
+            )),
+            "table" => out.push(table(&value)),
+            "markdown" => out.push(b.text.clone()),
+            kind => out.push(format!("*Unsupported block: {kind}*")),
+        }
+        after_todo = todo;
+    }
+    flush(&mut run, &mut out);
+    out.join("\n\n")
+}
+
+/// The attachments a page shows as images (`att:<id>`).
+pub fn images(page: &api::Page) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    Parser::new(&markdown(page))
+        .filter_map(|event| match event {
+            Event::Start(Tag::Image { dest_url, .. }) if dest_url.starts_with("att:") => {
+                Some(dest_url.into_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Turns a block's `page` marks into `notes:` links.
+fn link_pages(value: &mut Value) {
+    for mark in value
+        .get_mut("marks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if mark["type"] == "page" {
+            let url = format!("notes:{}", mark["page"].as_str().unwrap_or(""));
+            mark["type"] = "link".into();
+            mark["url"] = url.into();
+        }
+    }
+}
+
+/// A to-do's or cell's text and marks as one line of Markdown.
+fn line(value: &Value) -> String {
+    let mut paragraph = value.clone();
+    paragraph["type"] = "paragraph".into();
+    crate::rich::groups(&doc_of(&[paragraph]))
+        .into_iter()
+        .map(|g| g.text.replace('\n', " "))
+        .collect()
+}
+
+fn table(value: &Value) -> String {
+    let mut lines = Vec::new();
+    for (i, row) in value["rows"].as_array().into_iter().flatten().enumerate() {
+        let cells: Vec<String> = row
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|cell| {
+                let mut cell = cell.clone();
+                link_pages(&mut cell);
+                // Text has its pipes escaped already; code doesn't.
+                line(&cell).replace("\\|", "|").replace('|', "\\|")
+            })
+            .collect();
+        lines.push(format!("| {} |", cells.join(" | ")));
+        if i == 0 {
+            let rule: Vec<&str> = (0..cells.len())
+                .map(|c| match value["align"][c].as_str() {
+                    Some("left") => ":--",
+                    Some("center") => ":-:",
+                    Some("right") => "--:",
+                    _ => "---",
+                })
+                .collect();
+            lines.push(format!("| {} |", rule.join(" | ")));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +718,31 @@ mod tests {
             serde_json::to_value(&edits[0]).unwrap(),
             json!({"op": "replace", "block": "09c1", "value": {"type": "paragraph", "text": "Changed"}, "rev": 4})
         );
+    }
+
+    #[test]
+    fn a_rich_page_reads_as_markdown() {
+        let page = api::Page {
+            id: "pg_1".into(),
+            path: "p".into(),
+            title: "P".into(),
+            tags: vec![],
+            updated_at: String::new(),
+            updated_by: None,
+            format: "rich".into(),
+            blocks: fixture(),
+        };
+        let markdown = super::markdown(&page);
+        for expected in [
+            "# Notes app\n\nPlain, **bold**, red and underlined ✓.",
+            "See the [plan](notes:pg_zz99yy88) and [example.com](https://example.com).",
+            "- [x] Ship slice 5\n  - [ ] `[ ]` is text, not a box",
+            "```ts\nconst a = 1\n\nconst b = 2\n```",
+            "![Diagram](att:at_5h2k8d0w)",
+            "| Slice | Blocks |\n| --- | --: |\n| **Tables** | a \\| b |",
+        ] {
+            assert!(markdown.contains(expected), "{expected}\n---\n{markdown}");
+        }
+        assert_eq!(images(&page), ["att:at_5h2k8d0w"]);
     }
 }

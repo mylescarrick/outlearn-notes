@@ -10,8 +10,8 @@ name = "notes"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01", features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3ccce1a84a1a757aa3db4a3dcabcbffa04e9def1" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3ccce1a84a1a757aa3db4a3dcabcbffa04e9def1", features = ["markdown"] }
 base64 = "0.22"
 getrandom = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }

@@ -8,6 +8,8 @@
 //! and when the editor loses focus; ⌘S also saves a version. Images upload by
 //! drag and drop, paste or Insert image.
 //!
+//! On iOS, and with NOTES_PHONE=1, it is the iPhone app instead (`phone`).
+//!
 //! `cargo run -p notes-app` opens the window. Headless, with sample data:
 //! `cargo run -p notes-app -- --snap out.png --scene page`.
 
@@ -15,6 +17,7 @@
 
 mod api;
 mod doc;
+mod phone;
 mod rich;
 mod slash;
 mod table;
@@ -2243,6 +2246,9 @@ fn focused_sample(s: &mut State) {
 }
 
 fn main() {
+    if cfg!(target_os = "ios") || std::env::var_os("NOTES_PHONE").is_some() {
+        return phone::run();
+    }
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),

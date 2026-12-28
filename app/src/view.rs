@@ -550,7 +550,7 @@ fn format_bar(s: &State, k: &Kit, line: (f32, f32)) -> El {
                     .radius(k.radius.sm)
                     .fill(if on { k.c.layer_03 } else { k.c.layer_01 })
                     .child(swatch)
-                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         s.format(tx, &move |e| {
                             e.set_color(if on { None } else { Some(code) })
                         })
@@ -562,7 +562,7 @@ fn format_bar(s: &State, k: &Kit, line: (f32, f32)) -> El {
     bar = bar
         .child(
             bar_button(k, "link", "Link", linked)
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     s.link_at = Some(line);
                     s.toggle_link(tx)
                 })
@@ -609,7 +609,7 @@ fn format_button(
     change: impl Fn(&mut TextEdit) + 'static,
 ) -> El {
     bar_button(k, key, label, active)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.format(tx, &change))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.format(tx, &change))
         .build(k)
         .key(format!("fmt/{key}"))
         .focusable(false)
@@ -703,7 +703,7 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit, bar: Option<(usize, f
         let spacer = el()
             .w_full()
             .h(gap)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.run_edit(key).set_caret(at);
                 tx.focus(format!("run/{key}"), false);
             });
@@ -826,7 +826,7 @@ fn reorderable(
                             s.grip_held = Some((key, y, h))
                         })
                         // A click without a drag gives the run its focus back.
-                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             s.grip_held = None;
                             tx.focus(format!("run/{key}"), false);
                         })
@@ -1066,7 +1066,7 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
                         tx.instant();
                         s.table_resize(&a, ci, d, tx.clock());
                     })
-                    .on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    .on_double_press(move |s: &mut State, tx: &mut Tx| {
                         s.table_equal_widths(&b, tx.clock())
                     })
                     .child(el().w(2.0).h_full().fill(line)),
@@ -1189,7 +1189,7 @@ fn menu_view(s: &State, key: usize, k: &Kit) -> Option<(usize, usize, El)> {
                 })
                 .hover_fill(c.layer_02)
                 .child(text(label).font(k.ty.ui).color(c.text_base).truncate())
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| s.menu_choose(i, tx)),
+                .on_press(move |s: &mut State, tx: &mut Tx| s.menu_choose(i, tx)),
         );
     }
     Some((query.range.end, rows, row().w_full().pt(4.0).child(list)))
@@ -1216,7 +1216,7 @@ fn block_view(id: &str, source: &str, editable: bool, s: &State, k: &Kit) -> El 
     }
     let id = id.to_owned();
     el.hover_fill(k.c.layer_01)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             s.start_edit(&id);
             tx.focus("editor", false);
         })

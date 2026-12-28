@@ -23,7 +23,7 @@ cat >"$app/Contents/Info.plist" <<EOF
 <dict>
   <key>CFBundleName</key><string>Notes</string>
   <key>CFBundleDisplayName</key><string>Notes</string>
-  <key>CFBundleIdentifier</key><string>com.mylescarrick.notes</string>
+  <key>CFBundleIdentifier</key><string>education.outlearn.notes</string>
   <key>CFBundleExecutable</key><string>notes</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>

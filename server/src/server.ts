@@ -53,6 +53,8 @@ export default {
       tokenEndpoint: "/token",
       clientRegistrationEndpoint: "/register",
       accessTokenTTL: 3600,
+      // The iPhone app's redirect: education.outlearn.notes:/callback (RFC 8252).
+      allowPrivateUseRedirectUris: true,
       resourceMetadata: { resource: `${env.PUBLIC_URL}/mcp`, resource_name: "Notes" },
     })
     return provider.fetch(request, env, ctx)

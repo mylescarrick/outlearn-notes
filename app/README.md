@@ -42,7 +42,7 @@ shown so you can copy it. Viewers can't edit.
 image**. Each uploads to the Space (`POST /mcp/api/spaces/<space>/attachments`, then the signed
 upload URL) and goes in as `![name](att:<id>)` after the block at the caret (an image block on a rich page). Images on a page
 download through short-lived signed URLs and are cached in
-`~/Library/Caches/com.mylescarrick.notes/attachments`, since an attachment never changes.
+`~/Library/Caches/education.outlearn.notes/attachments`, since an attachment never changes.
 
 It reads through the server's JSON API (`server/src/api.ts`, under `/mcp/api/`), never from
 Artifacts directly, so every read goes through the same operations and role checks as the MCP
@@ -59,16 +59,34 @@ NOTES_SERVER=https://<your notes host> cargo run -p notes-app
 `NOTES_SERVER` only fills in the server field; you can type it instead. Click **Sign in**: the
 browser opens the server's `/authorize` page behind Cloudflare Access, and after **Allow** the app
 has your Spaces. The session (a refresh token and the app's client ID) stays in the Keychain under
-`com.mylescarrick.notes.session`, so the next launch opens signed in. **Sign out** deletes it.
+`education.outlearn.notes.session`, so the next launch opens signed in. **Sign out** deletes it.
 
 Against `bun run dev` instead, use `NOTES_SERVER=http://localhost:5173`; the dev login signs you
 in without Access.
+
+## On an iPhone
+
+The same crate builds the iPhone app (`src/phone.rs`). It opens on **To-dos** with the add field
+ready; a to-do can go under a page as its topic. **Pages** lists your Spaces and shows a page to
+read. To-dos are kept in a file on the phone
+(`Library/Application Support/education.outlearn.notes/phone.json`), so they work offline and signed
+out, but they aren't sent to the server yet: it has no endpoints for them.
+
+```sh
+rustup target add aarch64-apple-ios-sim
+NOTES_PUBLIC_URL=https://<your notes host> app/scripts/bundle-ios.sh sim out
+xcrun simctl install booted out/Notes.app && xcrun simctl launch booted education.outlearn.notes
+```
+
+`app/scripts/testflight-ios.sh <build-number> out` signs the app and uploads it for TestFlight with an
+App Store Connect API key; its header lists the variables it needs.
 
 ## How sign-in works
 
 The app signs in the way an MCP client does: dynamic client registration, then the authorization
 code flow with PKCE, with the code arriving on a loopback redirect
-(`http://127.0.0.1:<random port>/callback`, RFC 8252). Its tokens are bound to the `<server>/mcp`
+(`http://127.0.0.1:<random port>/callback`, RFC 8252), or on an iPhone, where the browser is Safari,
+on the app's own scheme (`education.outlearn.notes:/callback`). Its tokens are bound to the `<server>/mcp`
 resource, which covers `/mcp/api/`. Access tokens live an hour and refresh on their own.
 
 ## Checking it without a window

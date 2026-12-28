@@ -47,12 +47,17 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   version bump, or the release falls back to an older cache.
 - Code is dual-licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
 
-## The app (`app/`, macOS only)
+## The app (`app/`, macOS and iPhone)
 
 - Build and run it on a Mac satellite: `cargo build -p notes-app`, `cargo test -p notes-app`, and
   headless checks with `./target/debug/notes --scene page --snap out.png --scale 2`.
-- Rune is pinned to one `dev` rev in `app/Cargo.toml` and the root `Cargo.toml`'s
-  `[patch.crates-io]`; change them together.
+- On iOS the same binary is the iPhone app (`app/src/phone.rs`): To-dos first, kept in a file on
+  the phone, and pages to read. `NOTES_PHONE=1 ./target/debug/notes` previews it on a Mac, with
+  scenes `todos`, `empty`, `topics`, `signed-out` and `page`. `app/scripts/bundle-ios.sh sim <dir>`
+  builds it for the simulator, `device` for a phone (unsigned). `app/scripts/testflight-ios.sh`
+  signs and uploads it, which needs Myles's approval each time.
+- Rune is pinned to one `dev` rev in `app/Cargo.toml`. Don't move it to `c05c58d` or later until
+  Rune's editor keeps `notes:` links: from there, editing a page deletes them.
 - The app reads only through the server's JSON API (`server/src/api.ts`), never Artifacts.
 - In an orb, `cf dev` listens on `[::1]` only, while a Mac port forward connects to 127.0.0.1;
   relay 127.0.0.1:5173 to `[::1]:5173` in the orb to point the app at the local server.

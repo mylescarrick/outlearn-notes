@@ -64,6 +64,12 @@ async function clone(spaceId: string) {
   }
 }
 
+test("the iPhone app signs in through its own scheme", async () => {
+  const token = await signIn(origin, undefined, "education.outlearn.notes:/callback")
+  const me = await fetch(`${origin}/mcp/api/me`, { headers: { authorization: `Bearer ${token}` } })
+  expect(me.status).toBe(200)
+})
+
 test("first sign-in creates a personal Space; /mcp needs a token", async () => {
   const spaces = (await myles.call("list_spaces")).json
   expect(spaces).toEqual([expect.objectContaining({ kind: "personal", role: "owner", members: 1 })])

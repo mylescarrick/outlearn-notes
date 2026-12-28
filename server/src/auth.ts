@@ -51,8 +51,8 @@ async function identify(request: Request): Promise<{ email: string; name: string
   }
 }
 
-// `formTarget` is the origin the consent form's POST redirects to: browsers
-// apply form-action to that redirect too, so 'self' alone blocks it.
+// `formTarget` is the CSP source for where the consent form's POST redirects:
+// browsers apply form-action to that redirect too, so 'self' alone blocks it.
 const page = (title: string, body: string, status = 200, formTarget?: string) =>
   new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
@@ -62,12 +62,18 @@ const page = (title: string, body: string, status = 200, formTarget?: string) =>
       status,
       headers: {
         "content-type": "text/html; charset=utf-8",
-        "content-security-policy":
-          `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${formTarget ? ` ${formTarget}` : ""}; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${formTarget ? ` ${formTarget}` : ""}; frame-ancestors 'none'`,
         "cache-control": "no-store",
       },
     },
   )
+
+// A native app's private-use scheme has no origin ("null"), so the scheme
+// itself is the CSP source.
+const formTargetOf = (redirectUri: string) => {
+  const url = new URL(redirectUri)
+  return url.origin === "null" ? url.protocol : url.origin
+}
 
 const escape = (s: string) =>
   s.replace(
@@ -104,7 +110,7 @@ export async function handleAuthorize(request: Request, helpers: OAuthHelpers): 
 <form method="post"><button name="decision" value="allow">Allow</button> <button class="secondary" name="decision" value="deny">Deny</button></form>`,
       200,
       // A registered redirect URI, checked by parseAuthRequest.
-      new URL(authRequest.redirectUri).origin,
+      formTargetOf(authRequest.redirectUri),
     )
   }
   if (request.method !== "POST") return new Response("Method not allowed", { status: 405 })

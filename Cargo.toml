@@ -5,17 +5,6 @@ members = ["app"]
 [workspace.package]
 edition = "2024"
 
-# Rune pins one `dev` revision. Cargo doesn't inherit a git dependency's
-# [patch.crates-io], so every patch in Rune's root Cargo.toml is repeated here
-# at the same URL and rev as `rune` and `rune-kit` in app/Cargo.toml. To bump
-# Rune, change all of them together (crates/rune/README.md, "Bumping Rune").
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "7b09698beec3f15107d7970187dd22cbfc801b01" }
+# Rune pins one `dev` revision, in app/Cargo.toml. It stops just before Rune's
+# c05c58d, whose editor drops links that aren't http, https, mailto or tel:
+# that would strip our `notes:` page links from a page when it's edited.
