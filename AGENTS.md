@@ -23,7 +23,8 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
 - `bun run dev` starts `cf dev` and applies migrations to its local D1. In an orb it runs as the
   `notes-dev` service (`amp orb services ensure`); `.agents/setup` prepares a fresh orb.
 - `bun run deploy` deploys with the Amp project's `NOTES_*` environment variables and refuses
-  without them. Deploying needs Myles's approval and `bun run cf-login` first.
+  without them. Deploying needs `bun run cf-login` first; Myles approving that sign-in covers the
+  batch's deploys ("Cloudflare access" below).
 - `bun run types` regenerates `.cloudflare/types` after changing `cloudflare.config.ts`.
 
 ## GitHub mirror, CI and releases
@@ -68,7 +69,18 @@ Adapted from portona-deploy and outlearn26.
   Access, for setting up `/authorize`; `debug` (`--scopes debug`) adds Workers logs and tail.
 - In an orb, `cf-login` prints an `ACTION REQUIRED cloudflare-login` line with a link and code, and
   exits 75. Show the link and code to the user, wait for them to approve, then rerun it.
-- Revoke the login when the task is done, every time: `bun run cf-login -- --logout`.
+- Keep one login for a whole batch of dev work, so Myles approves one code rather than one per
+  deploy. Before asking, work out what the batch needs and sign in once with the smallest scope set
+  that covers all of it: changing sets needs a new approval. Leave it signed in between the batch's
+  deploys, fixes and checks, including while waiting for Myles.
+- Revoke the login when the batch is complete: `bun run cf-login -- --logout`. It's complete when
+  no Cloudflare work is left in what Myles asked for or agreed to do next, when he says so, or
+  before the thread is archived. If you can't tell, ask him. Say in your reply whether the login is
+  still open or revoked.
+- Myles approving a batch's sign-in also approves its server deploys by hand (`bun run deploy`, and
+  the add-only migrations it needs), so don't ask before each one. When you show the code, say what
+  the batch will deploy. Deploy only that batch's work, once `bun check` and `bun test` pass, and
+  tell him what went live. Anything outside the batch, a release tag, and a push still need his yes.
 - Run cf with `CLOUDFLARE_API_TOKEN` unset (`env -u CLOUDFLARE_API_TOKEN`, as `bun run deploy`
   does), because cf prefers a token over the login. Never run `cf auth login --force` or
   `cf auth logout` by hand while another task may hold the default login.

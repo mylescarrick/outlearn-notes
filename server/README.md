@@ -91,7 +91,7 @@ Normally a release deploys (below). To deploy a change by hand:
 2. Apply new migrations, if any: `env -u CLOUDFLARE_API_TOKEN bunx cf d1 list`, then
    `env -u CLOUDFLARE_API_TOKEN bunx cf d1 migrations apply <database-id>`.
 3. `bun run deploy`. It refuses to deploy unless all four variables are set.
-4. `bun run cf-login -- --logout`.
+4. `bun run cf-login -- --logout`, once the batch of work that needs the login is complete.
 
 `URL_SIGNING_KEY` is a Worker secret that only signs 15-minute attachment links. Nobody keeps a
 copy; if it's ever needed again (a new deployment, or a rotation), generate 32 random bytes,
