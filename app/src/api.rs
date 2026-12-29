@@ -87,6 +87,34 @@ pub struct AddedTodo {
     pub page: PageSummary,
 }
 
+/// A request to the assistant, and how it went.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    /// `running`, `done` or `failed`.
+    pub status: String,
+    pub answer: Option<String>,
+    /// The pages the answer came from.
+    pub sources: Vec<PageRef>,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageRef {
+    pub id: String,
+    pub title: String,
+}
+
+/// Something the assistant changed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    /// `todo` (added), `tick`, `untick` or `page` (created).
+    pub kind: String,
+    pub text: String,
+    pub page: PageRef,
+    /// `made`, `undone`, or `kept` when undoing found it changed since.
+    pub state: String,
+}
+
 #[derive(Deserialize)]
 struct PageList {
     pages: Vec<PageSummary>,
@@ -284,8 +312,7 @@ impl Api {
         }
     }
 
-    /// Signed in to a server that never answers.
-    #[cfg(test)]
+    /// Signed in to a server that never answers, for scenes and tests.
     pub fn unreachable() -> Api {
         let tokens = Tokens {
             access: Some(("token".into(), Instant::now() + Duration::from_secs(3600))),
@@ -509,6 +536,26 @@ impl Api {
             body["page"] = page.into();
         }
         self.call("todos", Some(("POST", body)))
+    }
+
+    /// Asks the assistant. `id` is made here: sending the same one again never
+    /// runs it twice. One that takes long comes back `running`.
+    pub fn ask(&self, id: &str, text: &str) -> Result<Turn> {
+        let body = serde_json::json!({ "id": id, "text": text });
+        self.call("assistant", Some(("POST", body)))
+    }
+
+    /// A request to the assistant, waiting a while if it's still running.
+    pub fn turn(&self, id: &str) -> Result<Turn> {
+        self.call(&format!("assistant/{id}"), None)
+    }
+
+    /// Takes back what a request changed.
+    pub fn undo(&self, id: &str) -> Result<Turn> {
+        self.call(
+            &format!("assistant/{id}/undo"),
+            Some(("POST", serde_json::json!({}))),
+        )
     }
 
     /// Ticks or unticks a to-do. `expect` is its text as last read.

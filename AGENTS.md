@@ -53,7 +53,7 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   headless checks with `./target/debug/notes --scene page --snap out.png --scale 2`.
 - On iOS the same binary is the iPhone app (`app/src/phone.rs`): To-dos first, kept in a file on
   the phone and synced with `/mcp/api/todos`, and pages to read. `NOTES_PHONE=1 ./target/debug/notes` previews it on a Mac, with
-  scenes `todos`, `empty`, `topics`, `signed-out` and `page`. `app/scripts/bundle-ios.sh sim <dir>`
+  scenes `todos`, `empty`, `topics`, `ask`, `ask-empty`, `signed-out` and `page`. `app/scripts/bundle-ios.sh sim <dir>`
   builds it for the simulator, `device` for a phone (unsigned). `app/scripts/testflight-ios.sh`
   signs and uploads it, which needs Myles's approval each time.
 - Rune is pinned to one `dev` rev in `app/Cargo.toml`. Don't move it to `c05c58d` or later until

@@ -1,11 +1,11 @@
-//! Notes for iPhone: a To-dos list that's ready to type into, and your pages
-//! to read.
+//! Notes for iPhone: a To-dos list that's ready to type into, an assistant to
+//! ask, and your pages to read.
 //!
 //! To-dos live in a file on the phone, so adding one needs no connection and
 //! no sign-in. Once signed in, [`sync`] sends what changed here and brings back
 //! the to-dos on every page, which is where the server keeps them. The Spaces
 //! and page lists are kept in the same file, so the topic picker works offline
-//! too.
+//! too. So are requests to the assistant, which go once there's a connection.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,11 +20,11 @@ use rune::{
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, DialogMetrics, Kit, Markdown, MarkdownStyle,
     NavigationPage, NavigationStack, NavigationStackState, PaletteFocus, PaletteSeed, Radius,
-    TextInput, glyphs,
+    TextArea, TextInput, glyphs,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::api::{self, Api, Page, PageSummary, SignIn, Space};
+use crate::api::{self, Api, Page, PageSummary, SignIn, Space, Turn};
 use crate::{Load, doc};
 
 /// The scheme is the bundle ID; `bundle-ios.sh` registers it.
@@ -259,6 +259,31 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
     *todos = merged;
 }
 
+/// A request to the assistant.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Ask {
+    /// Made here, so the server can tell a resend from a second request.
+    id: String,
+    text: String,
+    /// `None` until the server has answered.
+    turn: Option<Turn>,
+    /// Why the server wouldn't take it, or undo it.
+    error: Option<String>,
+}
+
+impl Ask {
+    /// Still to be sent or answered.
+    fn waiting(&self) -> bool {
+        match &self.turn {
+            None => self.error.is_none(),
+            Some(turn) => turn.status == "running" && self.error.is_none(),
+        }
+    }
+}
+
+/// How many answered requests the phone keeps.
+const ASKS_KEPT: usize = 20;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct SpacePages {
     space: Space,
@@ -270,6 +295,9 @@ struct SpacePages {
 struct Store {
     todos: Vec<Todo>,
     spaces: Vec<SpacePages>,
+    /// Oldest first.
+    #[serde(default)]
+    asks: Vec<Ask>,
 }
 
 impl Store {
@@ -300,6 +328,7 @@ impl Store {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Todos,
+    Ask,
     Pages,
 }
 
@@ -335,6 +364,10 @@ enum Msg {
     Page(String, Result<Page, api::Error>),
     /// A tick on a page, by its ID, and the page as it is after.
     Ticked(String, Result<(), api::Error>, Result<Page, api::Error>),
+    /// The answer to a request, by its ID, and the session it was for.
+    Answered(Arc<Api>, String, Result<Turn, api::Error>),
+    /// A request with its changes taken back.
+    Undone(String, Result<Turn, api::Error>),
     /// An image's bytes, by its source as written (`att:<id>`).
     Image(String, Vec<u8>),
 }
@@ -358,6 +391,13 @@ struct State {
     retrying: bool,
     /// Why the last sync didn't finish.
     sync_error: Option<String>,
+    ask: TextEdit,
+    /// A request is with the server.
+    asking: bool,
+    /// Why the last request didn't reach the server; it'll be sent again.
+    ask_error: Option<String>,
+    /// The request being undone, by ID.
+    undoing: Option<String>,
     /// The pages opened, by ID, kept to show again while they reload.
     opened: HashMap<String, Load<Page>>,
     /// The ticks made on pages that the server hasn't answered, in order: the
@@ -407,6 +447,10 @@ fn init() -> State {
         sync_again: false,
         retrying: false,
         sync_error: None,
+        ask: TextEdit::default(),
+        asking: false,
+        ask_error: None,
+        undoing: None,
         opened: HashMap::new(),
         ticks: Vec::new(),
         images: HashMap::new(),
@@ -543,13 +587,128 @@ impl State {
             self.failed(api::Error::SignedOut);
         } else if again {
             self.sync();
-        } else if retry && !self.retrying {
+        } else if retry {
+            self.retry();
+        }
+    }
+
+    /// Tries what hasn't reached the server again in a while.
+    fn retry(&mut self) {
+        if !self.retrying {
             self.retrying = true;
             self.spawn(|| {
                 std::thread::sleep(RETRY);
                 Msg::Retry
             });
         }
+    }
+
+    /// Asks the assistant what's typed. It stays in the field if it couldn't
+    /// be saved.
+    fn ask(&mut self) {
+        let text = self.ask.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let before = self.store.asks.clone();
+        self.store.asks.push(Ask {
+            id: api::todo_id(),
+            text,
+            turn: None,
+            error: None,
+        });
+        let asks = &mut self.store.asks;
+        while asks.len() > ASKS_KEPT
+            && let Some(old) = asks.iter().position(|a| !a.waiting())
+        {
+            asks.remove(old);
+        }
+        if self.save() {
+            self.ask = TextEdit::default();
+            self.send_ask();
+        } else {
+            self.store.asks = before;
+        }
+    }
+
+    /// Sends the first request waiting, or asks how it went if the server has
+    /// it, one at a time.
+    fn send_ask(&mut self) {
+        let Session::SignedIn(api) = &self.session else {
+            return;
+        };
+        if self.asking || self.path.is_none() {
+            return;
+        }
+        let Some(ask) = self.store.asks.iter().find(|a| a.waiting()).cloned() else {
+            return;
+        };
+        self.asking = true;
+        let api = api.clone();
+        self.spawn(move || {
+            let result = match ask.turn {
+                None => api.ask(&ask.id, &ask.text),
+                Some(_) => api.turn(&ask.id),
+            };
+            Msg::Answered(api, ask.id, result)
+        });
+    }
+
+    fn answered_ask(&mut self, api: &Arc<Api>, id: &str, result: Result<Turn, api::Error>) {
+        self.asking = false;
+        // Signed out meanwhile, or in as someone else: not their answer.
+        if !matches!(&self.session, Session::SignedIn(now) if Arc::ptr_eq(now, api)) {
+            self.send_ask();
+            return;
+        }
+        self.ask_error = None;
+        let ask = self.store.asks.iter_mut().find(|a| a.id == id);
+        match result {
+            Ok(turn) => {
+                let changed = turn.status != "running" && !turn.changes.is_empty();
+                if let Some(ask) = ask {
+                    ask.turn = Some(turn);
+                }
+                self.save();
+                if changed {
+                    self.changed_there();
+                }
+            }
+            Err(error @ (api::Error::Refused(_) | api::Error::Conflict(_))) => {
+                if let Some(ask) = ask {
+                    ask.error = Some(error.to_string());
+                }
+                self.save();
+            }
+            Err(api::Error::SignedOut) => return self.failed(api::Error::SignedOut),
+            Err(error) => {
+                self.ask_error = Some(error.to_string());
+                return self.retry();
+            }
+        }
+        self.send_ask();
+    }
+
+    /// Takes back what a request changed.
+    fn undo(&mut self, id: String) {
+        let Session::SignedIn(api) = &self.session else {
+            return;
+        };
+        if self.undoing.is_some() {
+            return;
+        }
+        let api = api.clone();
+        self.undoing = Some(id.clone());
+        self.spawn(move || {
+            let result = api.undo(&id);
+            Msg::Undone(id, result)
+        });
+    }
+
+    /// Reads the to-dos and pages again after the assistant changed some.
+    fn changed_there(&mut self) {
+        self.sync();
+        self.refresh();
     }
 
     fn show(&mut self, tab: Tab) {
@@ -643,7 +802,9 @@ impl State {
         self.session = Session::SignedOut;
         self.store.spaces.clear();
         self.store.todos.retain(|t| t.at.is_none());
+        self.store.asks.retain(|a| a.turn.is_none());
         self.sync_error = None;
+        self.ask_error = None;
         self.opened.clear();
         self.images.clear();
         self.ticks.clear();
@@ -742,11 +903,29 @@ impl State {
                 self.pages_error = None;
                 self.refresh();
                 self.sync();
+                self.send_ask();
             }
             Msg::Synced(api, synced) => self.synced(&api, synced),
             Msg::Retry => {
                 self.retrying = false;
                 self.sync();
+                self.send_ask();
+            }
+            Msg::Answered(api, id, result) => self.answered_ask(&api, &id, result),
+            Msg::Undone(id, result) => {
+                self.undoing = None;
+                let signed_out = result == Err(api::Error::SignedOut);
+                if let Some(ask) = self.store.asks.iter_mut().find(|a| a.id == id) {
+                    match result {
+                        Ok(turn) => (ask.turn, ask.error) = (Some(turn), None),
+                        Err(error) => ask.error = Some(error.to_string()),
+                    }
+                }
+                self.save();
+                if signed_out {
+                    self.failed(api::Error::SignedOut);
+                }
+                self.changed_there();
             }
             Msg::Restored(None, sign_in) => {
                 if matches!(self.session, Session::Starting) {
@@ -917,6 +1096,7 @@ fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
     if visible {
         s.refresh();
         s.sync();
+        s.send_ask();
     } else {
         s.tidy();
     }
@@ -1033,6 +1213,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     flat.elevation.floating.clear();
     let [top, _, bottom, _] = cx.safe_area();
     let keyboard = cx.keyboard_inset();
+    // The tabs ride above the keyboard, which is up from launch and would
+    // otherwise hide the way to Pages.
+    let root = |screen: El| {
+        let root = col().w_full().h_full().fill(k.c.page).child(
+            col()
+                .key("screen")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(screen),
+        );
+        let root = if keyboard > 0.0 {
+            root.child(tab_bar(s, 4.0, &k)).pb(keyboard)
+        } else {
+            root.child(tab_bar(s, bottom, &k))
+        };
+        let mut layer = Vec::new();
+        sign_out_dialog(s, &k, &mut layer);
+        root.children(layer)
+    };
     let stack = match s.tab {
         Tab::Todos => NavigationStack::new("todos-nav", &s.todos)
             .bind(|s: &mut State| &mut s.todos)
@@ -1048,6 +1248,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .hide_bar(true),
             }),
+        Tab::Ask => return root(titled("Ask", None, ask_view(s, &k), top, &k)),
         Tab::Pages => NavigationStack::new("pages-nav", &s.pages)
             .bind(|s: &mut State| &mut s.pages)
             .page(|screen| match screen {
@@ -1075,25 +1276,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }
             }),
     };
-    let mut root = col().w_full().h_full().fill(k.c.page).child(
-        col().key("screen").w_full().grow(1.0).min_h(0.0).child(
-            stack
-                .with_cx(cx)
-                .pad_bottom_safe_area(false)
-                .reduced_motion(cx.is_reduced_motion())
-                .build(&flat),
-        ),
-    );
-    // The tabs ride above the keyboard, which is up from launch and would
-    // otherwise hide the way to Pages.
-    root = if keyboard > 0.0 {
-        root.child(tab_bar(s, 4.0, &k)).pb(keyboard)
-    } else {
-        root.child(tab_bar(s, bottom, &k))
-    };
-    let mut layer = Vec::new();
-    sign_out_dialog(s, &k, &mut layer);
-    root.children(layer)
+    root(
+        stack
+            .with_cx(cx)
+            .pad_bottom_safe_area(false)
+            .reduced_motion(cx.is_reduced_motion())
+            .build(&flat),
+    )
 }
 
 fn sign_out_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
@@ -1143,11 +1332,16 @@ fn sign_out_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// Lucide's list-checks and file-text.
+/// Lucide's list-checks, sparkles and file-text.
 static TODOS_ICON: Icon = Icon {
     name: "notes-todos",
     view: 24.0,
     body: r#"<path d="M13 5h8M13 12h8M13 19h8M3 17l2 2 4-4M3 7l2 2 4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static ASK_ICON: Icon = Icon {
+    name: "notes-ask",
+    view: 24.0,
+    body: r#"<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594zM20 2v4M22 4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 static PAGES_ICON: Icon = Icon {
     name: "notes-pages",
@@ -1194,6 +1388,7 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
             row()
                 .w_full()
                 .child(tab(Tab::Todos, "tab/todos", "To-dos", &TODOS_ICON))
+                .child(tab(Tab::Ask, "tab/ask", "Ask", &ASK_ICON))
                 .child(tab(Tab::Pages, "tab/pages", "Pages", &PAGES_ICON)),
         )
 }
@@ -1348,6 +1543,7 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
         Session::SignedOut => (
             match &s.pages_error {
                 Some(error) => error.clone(),
+                None if s.tab == Tab::Ask => "Sign in to ask about your notes.".into(),
                 None => "Only on this iPhone until you sign in.".into(),
             },
             Some(
@@ -1451,6 +1647,191 @@ fn todo_row(todo: &Todo, k: &Kit) -> El {
             s.toggle(&key);
             tx.haptic(Haptic::Impact(ImpactStrength::Light));
         })
+}
+
+/// The assistant: what to ask, then the requests made, newest first.
+fn ask_view(s: &State, k: &Kit) -> El {
+    let field = TextArea::new(&s.ask)
+        .label("Ask or add anything")
+        .placeholder("Ask or add anything")
+        .auto_grow(1, 6)
+        .on_edit(|s: &mut State| &mut s.ask)
+        .plain()
+        .width(None)
+        .build(k)
+        .key("ask")
+        .w_full();
+    let send = Button::new("Ask")
+        .variant(ButtonVariant::Contrast)
+        .disabled(s.ask.text.trim().is_empty())
+        .on_press(|s: &mut State| s.ask())
+        .build(&main_action(k))
+        .key("ask/send");
+    let box_ = col()
+        .w_full()
+        .px(MARGIN - 8.0)
+        .py(8.0)
+        .gap(4.0)
+        .child(field)
+        .child(row().w_full().justify_end().child(send));
+    let mut body = col()
+        .w_full()
+        .h_full()
+        .child(card(vec![box_], k).mt(4.0).mb(12.0));
+    if let Some(error) = &s.error {
+        body = body.child(note(error, k).key("error").color(k.c.text_base));
+    }
+    if !matches!(s.session, Session::SignedIn(_))
+        && let Some(banner) = banner(s, k)
+    {
+        body = body.child(banner);
+    }
+    let mut list = col().key("asks").w_full().pb(24.0).gap(24.0);
+    if s.store.asks.is_empty() {
+        list = list.child(note(
+            "Add several to-dos in one go, find something in your notes, or start a page. It works in your personal Space, and you can undo what it changes.",
+            k,
+        ));
+    }
+    let sending = s.store.asks.iter().find(|a| a.waiting()).map(|a| &a.id);
+    for ask in s.store.asks.iter().rev() {
+        list = list.child(ask_row(s, ask, sending == Some(&ask.id), k));
+    }
+    body.child(scroll("ask-scroll", list))
+}
+
+/// One request, its answer, what it changed and where it looked.
+fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let asked = row().w_full().px(MARGIN).justify_end().child(
+        text(ask.text.clone())
+            .font(k.ty.body)
+            .color(c.text_base)
+            .wrap()
+            .max_w(300.0)
+            .px(14.0)
+            .py(8.0)
+            .radius(18.0)
+            .fill(c.layer_03),
+    );
+    let mut item = col()
+        .key(format!("ask/{}", ask.id))
+        .w_full()
+        .gap(8.0)
+        .child(asked);
+    if ask.waiting() {
+        let status = match (&s.session, &s.ask_error) {
+            (Session::SignedIn(_), None) if sending => "Working on it…".into(),
+            (Session::SignedIn(_), Some(error)) if sending => format!("Waiting to send. {error}"),
+            _ => "Waiting to send.".into(),
+        };
+        return item.child(note(&status, k).py(0.0));
+    }
+    let Some(turn) = &ask.turn else {
+        let error = ask.error.as_deref().unwrap_or_default();
+        return item.child(note(error, k).py(0.0).color(c.text_base));
+    };
+    if let Some(answer) = turn.answer.as_ref().filter(|a| !a.is_empty()) {
+        item = item.child(
+            col().w_full().px(MARGIN).child(
+                Markdown::new(answer.clone())
+                    .selectable(true)
+                    .render(&MarkdownStyle::from_kit(k)),
+            ),
+        );
+    }
+    let personal = s.store.spaces.iter().find(|e| e.space.kind == "personal");
+    let space = personal.map_or("personal".to_owned(), |e| e.space.id.clone());
+    let open = |page: &api::PageRef| {
+        let (space, page) = (space.clone(), page.id.clone());
+        move |s: &mut State, tx: &mut Tx| s.show_page(space.clone(), page.clone(), tx)
+    };
+    let mut rows = Vec::new();
+    for (i, change) in turn.changes.iter().enumerate() {
+        let on = &change.page.title;
+        let what = match (&*change.state, &*change.kind) {
+            ("undone", _) => "Undone".into(),
+            ("kept", _) => "Changed since, so not undone".into(),
+            (_, "page") => "New page".into(),
+            (_, "tick") => format!("Ticked on {on}"),
+            (_, "untick") => format!("Unticked on {on}"),
+            _ => format!("Added to {on}"),
+        };
+        rows.push(
+            result_row(
+                format!("change/{}/{i}", ask.id),
+                &change.text,
+                &what,
+                change.state == "undone",
+                k,
+            )
+            .on_press(open(&change.page)),
+        );
+    }
+    for page in &turn.sources {
+        rows.push(
+            result_row(
+                format!("source/{}/{}", ask.id, page.id),
+                &page.title,
+                "Open page",
+                false,
+                k,
+            )
+            .on_press(open(page)),
+        );
+    }
+    if !rows.is_empty() {
+        item = item.child(card(rows, k));
+    }
+    if let Some(error) = &ask.error {
+        item = item.child(note(error, k).py(0.0).color(c.text_base));
+    }
+    if turn.changes.iter().any(|change| change.state == "made") {
+        let id = ask.id.clone();
+        let undoing = s.undoing.as_ref() == Some(&ask.id);
+        item = item.child(
+            row().w_full().px(MARGIN).child(
+                Button::new(if undoing { "Undoing…" } else { "Undo" })
+                    .disabled(s.undoing.is_some())
+                    .on_press(move |s: &mut State| s.undo(id.clone()))
+                    .build(k)
+                    .key(format!("undo/{}", ask.id)),
+            ),
+        );
+    }
+    item
+}
+
+/// A page or to-do the assistant found or changed, which opens its page.
+fn result_row(key: String, title: &str, what: &str, gone: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let mut name = text(title.to_owned())
+        .font(k.ty.body)
+        .color(if gone { c.text_faint } else { c.text_base })
+        .wrap();
+    if gone {
+        name = name.strike(0, title.len(), None);
+    }
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{title}. {what}"))
+        .w_full()
+        .min_h(48.0)
+        .px(MARGIN)
+        .py(8.0)
+        .gap(12.0)
+        .items_center()
+        .press_fill(c.pressed)
+        .child(
+            col().grow(1.0).min_w(0.0).child(name).child(
+                text(what.to_owned())
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            ),
+        )
+        .child(rune::icon(&glyphs::CHEVRON_RIGHT, 14.0).color(c.text_muted))
 }
 
 fn topics(s: &State, k: &Kit) -> El {
@@ -1769,6 +2150,72 @@ fn sample(s: &mut State) {
     }
 }
 
+fn sample_asks(s: &mut State) {
+    sample(s);
+    s.tab = Tab::Ask;
+    s.session = Session::SignedIn(Arc::new(Api::unreachable()));
+    let page = |id: &str, title: &str| api::PageRef {
+        id: id.into(),
+        title: title.into(),
+    };
+    let change = |text: &str, page: api::PageRef, state: &str| api::Change {
+        kind: "todo".into(),
+        text: text.into(),
+        page,
+        state: state.into(),
+    };
+    let ask = |id: &str, text: &str, answer: &str, sources, changes| Ask {
+        id: id.into(),
+        text: text.into(),
+        turn: Some(Turn {
+            status: "done".into(),
+            answer: Some(answer.into()),
+            sources,
+            changes,
+        }),
+        error: None,
+    };
+    s.store.asks = vec![
+        ask(
+            "a",
+            "Remind me to buy stakes and twine",
+            "Added both.",
+            vec![],
+            vec![
+                change("Buy stakes", page("pg_garden", "Garden"), "kept"),
+                change("Buy twine", page("pg_garden", "Garden"), "undone"),
+            ],
+        ),
+        ask(
+            "b",
+            "How deep are the raised beds?",
+            "They're 40 cm deep, with a gravel layer underneath.",
+            vec![page("pg_beds", "Raised beds")],
+            vec![],
+        ),
+        ask(
+            "c",
+            "Ring the nursery by Thursday, and I need sunscreen",
+            "Added both to-dos.",
+            vec![],
+            vec![
+                change(
+                    "Ring the nursery by Thursday",
+                    page("pg_garden", "Garden"),
+                    "made",
+                ),
+                change("Buy sunscreen", page("pg_todos", "To-dos"), "made"),
+            ],
+        ),
+        Ask {
+            id: "d".into(),
+            text: "Which seeds did I order last spring?".into(),
+            turn: None,
+            error: None,
+        },
+    ];
+}
+
 fn sample_page(s: &mut State) {
     sample(s);
     #[derive(Deserialize)]
@@ -1812,6 +2259,11 @@ pub fn run() {
             ("signed-out", |s| {
                 s.session = Session::SignedOut;
                 s.tab = Tab::Pages;
+            }),
+            ("ask", sample_asks),
+            ("ask-empty", |s| {
+                s.session = Session::SignedOut;
+                s.tab = Tab::Ask;
             }),
             ("page", sample_page),
         ],
@@ -1875,6 +2327,79 @@ mod tests {
         tap(&mut rt, "tab/pages");
         tap(&mut rt, "tab/todos");
         assert!(rt.find(&format!("todo/{first}")).is_none());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_request_is_kept_until_the_server_answers_and_can_be_undone() {
+        let path = scratch("ask");
+        let mut s = init();
+        s.path = Some(path.clone());
+        s.tab = Tab::Ask;
+        let api = Arc::new(Api::unreachable());
+        let mut rt = runtime(s);
+        tap(&mut rt, "ask");
+        rt.key(KeyEvent::from(Key::Text("Buy milk and eggs".into())));
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "ask/send");
+        assert_eq!(rt.state.ask.text, "");
+        let kept = Store::load(&path).expect("reads").asks;
+        assert_eq!(kept.len(), 1);
+        let id = kept[0].id.clone();
+
+        // Signed in, but out of reach: it's still to go, under the same ID.
+        rt.state.session = Session::SignedIn(api.clone());
+        let answer = |s: &mut State, result| {
+            s.asking = true;
+            s.receive(Msg::Answered(api.clone(), id.clone(), result));
+        };
+        rt.update(|s, _| answer(s, Err(api::Error::Other("No connection.".into()))));
+        assert!(rt.state.store.asks[0].waiting() && rt.state.retrying);
+
+        let turn = |status: &str, state: &str| Turn {
+            status: status.into(),
+            answer: Some("Added it.".into()),
+            sources: vec![],
+            changes: vec![api::Change {
+                kind: "todo".into(),
+                text: "Buy milk".into(),
+                page: api::PageRef {
+                    id: "pg_todos".into(),
+                    title: "To-dos".into(),
+                },
+                state: state.into(),
+            }],
+        };
+        let undo = format!("undo/{id}");
+        // Still running there: no undoing yet, and it asks again at once.
+        rt.update(|s, _| answer(s, Ok(turn("running", "made"))));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.asking && rt.find(&undo).is_none());
+        rt.update(|s, _| answer(s, Ok(turn("done", "made"))));
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.asking);
+        tap(&mut rt, &undo);
+        assert_eq!(rt.state.undoing.as_deref(), Some(&*id));
+        rt.update(|s, _| s.receive(Msg::Undone(id.clone(), Ok(turn("done", "undone")))));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&undo).is_none());
+        let kept = Store::load(&path).expect("reads").asks;
+        assert_eq!(kept[0].turn, Some(turn("done", "undone")));
+
+        // One the server won't take doesn't hold up the next.
+        for text in ["Refused", "Next"] {
+            rt.state.ask = TextEdit::new(text.to_owned());
+            rt.state.ask();
+        }
+        let refused = rt.state.store.asks[1].id.clone();
+        rt.state.receive(Msg::Answered(
+            api.clone(),
+            refused,
+            Err(api::Error::Refused("Too long.".into())),
+        ));
+        let waiting: Vec<bool> = rt.state.store.asks.iter().map(Ask::waiting).collect();
+        assert_eq!(waiting, [false, false, true]);
+        assert!(rt.state.asking);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

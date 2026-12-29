@@ -68,6 +68,8 @@ in without Access.
 
 The same crate builds the iPhone app (`src/phone.rs`). It opens on **To-dos** with the add field
 ready; **Add to** files a to-do under a page, and a page's heading in the list opens that page.
+**Ask** sends what you type or dictate to your assistant (`server/src/assistant.ts`) and lists what it
+answered, changed and read, with Undo; a request made offline is kept and sent later.
 **Pages** lists your Spaces and shows a page to read, where its to-dos can be ticked too. To-dos are
 kept in a file on the phone (`Library/Application Support/education.outlearn.notes/phone.json`), so
 they work offline and signed out. Once you sign in, the phone sends what you added and ticked, and
