@@ -23,6 +23,16 @@ const BREAK = /^ {0,3}([-*_])( *\1){2,} *$/
 
 export const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
 
+// A page path's last part, made from a title.
+export const slugOf = (title: string, fallback: string) =>
+  title
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 60)
+    .replace(/^-|-$/g, "") || fallback
+
 export class FormatError extends Error {}
 
 const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"

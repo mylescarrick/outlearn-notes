@@ -1,0 +1,173 @@
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { mcpClient, signIn, startWorker } from "./worker"
+
+// The assistant end to end, over the app's API: Pi in its Durable Object with
+// a scripted model (test/worker.ts), changing real pages.
+
+setDefaultTimeout(30_000)
+const { origin } = await startWorker({ policy: { pauseMs: 60_000 } })
+const token = await signIn(origin)
+const myles = await mcpClient(origin, token)
+const sam = await mcpClient(origin, await signIn(origin, "sam@example.com"))
+
+const api = async (method: string, path = "", body?: unknown, auth = token) => {
+  const res = await fetch(`${origin}/mcp/api/assistant${path}`, {
+    method,
+    headers: { authorization: `Bearer ${auth}`, "content-type": "application/json" },
+    body: body === undefined ? null : JSON.stringify(body),
+  })
+  return { status: res.status, json: (await res.json()) as any }
+}
+type Script = { calls?: Array<[string, object]>; answer?: string; fail?: boolean; wait?: number }
+let asked = 0
+const newId = () => `ask${String(++asked).padStart(9, "0")}`
+const ask = async (script: Script, id = newId()) =>
+  (await api("POST", "", { id, text: JSON.stringify(script) })).json
+const undo = async (turn: { id: string }) => (await api("POST", `/${turn.id}/undo`)).json
+const todos = async (space = "personal") =>
+  ((await myles.call("list_todos", { space, include_done: true })).json[0]?.pages ?? []).flatMap(
+    (p: any) => p.todos.map((t: any) => [p.title, t.text, t.checked]),
+  )
+const states = (turn: any) => turn.changes.map((c: any) => [c.kind, c.text, c.state])
+
+test("adds to-dos once under its own name, and undoes the request", async () => {
+  await myles.call("add_todo", { text: "Mine" })
+  const script: Script = {
+    calls: [
+      ["add_todo", { text: "Ring the bus company by Thursday", new_topic: "Year 9 camp" }],
+      ["add_todo", { text: "Buy sunscreen" }],
+    ],
+    answer: "Added both.",
+  }
+  const id = newId()
+  const turn = await ask(script, id)
+  expect(turn).toMatchObject({ id, status: "done", answer: "Added both." })
+  const both = [
+    ["Year 9 camp", "Ring the bus company by Thursday", false],
+    ["To-dos", "Buy sunscreen", false],
+  ]
+  expect((await todos()).sort()).toEqual([["To-dos", "Mine", false], ...both].sort())
+  // A phone that never heard back sends it again.
+  expect(await ask(script, id)).toEqual(turn)
+  expect(await todos()).toHaveLength(3)
+
+  await myles.call("save_version", { space: "personal" })
+  const history = (await myles.call("page_history", { space: "personal", page: "to-dos" })).json
+  expect(history.commits.map((c: any) => c.author)).toEqual([expect.not.stringMatching(/^Assis/)])
+  expect(history.pendingChanges.map((c: any) => c.author)).toEqual([
+    expect.stringMatching(/^Assistant for /),
+  ])
+
+  expect(states(await undo(turn))).toEqual([
+    ["todo", "Ring the bus company by Thursday", "undone"],
+    ["todo", "Buy sunscreen", "undone"],
+  ])
+  expect(await todos()).toEqual([["To-dos", "Mine", false]])
+  // The topic it made goes too, and can be made and undone again.
+  const paths = async () =>
+    (await myles.call("list_pages", { space: "personal" })).json.pages.map((p: any) => p.path)
+  expect(await paths()).toEqual(["to-dos"])
+  await undo(await ask(script))
+  expect(await paths()).toEqual(["to-dos"])
+})
+
+test("undo keeps what has been changed since", async () => {
+  const turn = await ask({
+    calls: [
+      ["add_todo", { text: "Ticked since" }],
+      ["add_todo", { text: "Left alone" }],
+      ["create_page", { title: "Camp ideas", body: "Canoes." }],
+    ],
+  })
+  const [inbox] = (await myles.call("list_todos", { space: "personal" })).json[0].pages
+  const todo = inbox.todos.find((t: any) => t.text === "Ticked since")
+  await myles.call("set_todo", {
+    space: "personal",
+    page: inbox.id,
+    todo: todo.id,
+    expect: todo.text,
+  })
+  const page = (await myles.call("read_page", { space: "personal", page: "camp-ideas" })).json
+  await myles.call("update_page", {
+    space: "personal",
+    page: page.id,
+    edits: [{ op: "insert", after: page.blocks.at(-1).id, text: "And kayaks." }],
+  })
+  expect(states(await undo(turn))).toEqual([
+    ["todo", "Ticked since", "kept"],
+    ["todo", "Left alone", "undone"],
+    ["page", "Camp ideas", "kept"],
+  ])
+  expect((await todos()).map((t: any) => t[1])).toEqual(["Mine", "Ticked since"])
+  expect(
+    (await myles.call("read_page", { space: "personal", page: "camp-ideas" })).json.markdown,
+  ).toBe("# Camp ideas\n\nCanoes.\n\nAnd kayaks.")
+})
+
+test("ticks a to-do on a Markdown page, and unticks it on undo", async () => {
+  await myles.call("create_page", {
+    space: "personal",
+    path: "shed",
+    title: "Shed",
+    markdown: "- [ ] Oil the mower\n- [x] Sweep",
+  })
+  const shed = (
+    await myles.call("list_todos", { space: "personal", include_done: true })
+  ).json[0].pages.find((p: any) => p.title === "Shed")
+  const tick = (n: number, ticked: boolean): [string, object] => [
+    "set_todo",
+    { page: shed.id, todo: shed.todos[n].id, text: shed.todos[n].text, ticked },
+  ]
+  // Sweep is ticked already, so that's no change to undo.
+  const turn = await ask({ calls: [tick(0, true), tick(1, true)] })
+  expect(states(turn)).toEqual([["tick", "Oil the mower", "made"]])
+  const markdown = async () =>
+    (await myles.call("read_page", { space: "personal", page: "shed" })).json.markdown
+  expect(await markdown()).toBe("- [x] Oil the mower\n- [x] Sweep")
+  await undo(turn)
+  expect(await markdown()).toBe("- [ ] Oil the mower\n- [x] Sweep")
+})
+
+test("answers link only pages in your own Space, and it can't reach a Team Space", async () => {
+  const team = (await myles.call("create_team_space", { name: "Camp team" })).json.id
+  const secret = (
+    await myles.call("create_page", { space: team, path: "bus", title: "Bus", markdown: "Kiama" })
+  ).json.page.id
+  const shed = (await myles.call("read_page", { space: "personal", page: "shed" })).json.id
+  const turn = await ask({
+    calls: [
+      ["search_notes", { query: "kiama" }],
+      ["read_page", { page: secret }],
+      ["add_todo", { text: "Leak", page: secret }],
+    ],
+    answer: `See [Shed](notes:${shed}), [Bus](notes:${secret}) and [none](notes:pg_none).`,
+  })
+  expect(turn).toMatchObject({
+    answer: "See Shed, Bus and none.",
+    sources: [{ id: shed, title: "Shed" }],
+    changes: [],
+  })
+  expect(await todos(team)).toEqual([])
+})
+
+test("requests are private, and one that fails or takes long says so", async () => {
+  const failed = await ask({ fail: true })
+  expect(failed).toMatchObject({ status: "failed", changes: [] })
+  // A failure doesn't hold up the next one; two at once keep their own changes.
+  const [slow, quick] = await Promise.all([
+    ask({ wait: 1000, calls: [["add_todo", { text: "Slow" }]] }),
+    Bun.sleep(300).then(() => ask({ calls: [["add_todo", { text: "Quick" }]] })),
+  ])
+  expect([states(slow), states(quick)]).toEqual([
+    [["todo", "Slow", "made"]],
+    [["todo", "Quick", "made"]],
+  ])
+  expect((await api("GET", `/${slow.id}`)).json).toEqual(slow)
+
+  const sams = await signIn(origin, "sam@example.com")
+  expect((await api("GET", `/${slow.id}`, undefined, sams)).status).toBe(404)
+  expect((await api("POST", `/${slow.id}/undo`, undefined, sams)).status).toBe(404)
+  expect((await sam.call("list_todos")).json).toEqual([])
+  expect((await api("POST", "", { id: "short", text: "x" })).status).toBe(400)
+  expect((await api("POST", "", { id: newId(), text: " " })).status).toBe(400)
+})

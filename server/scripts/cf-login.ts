@@ -5,6 +5,7 @@
  *   bun run cf-login                     deploy scopes: Workers, D1, R2, KV and Artifacts
  *   bun run cf-login -- --scopes access  also Cloudflare Access (apps, policies)
  *   bun run cf-login -- --scopes debug   also reading Workers logs
+ *   bun run cf-login -- --scopes ai      also calling Workers AI from cf dev
  *   bun run cf-login -- --logout         revoke it when the whole sequence of work is done
  */
 import { parseArgs } from "node:util"

@@ -6,6 +6,7 @@ import type { UserProps } from "./env"
 import { notesServer } from "./mcp"
 import { handleFiles, operations } from "./ops"
 
+export { Assistant } from "./assistant"
 export { Space } from "./space"
 
 // /mcp needs an OAuth access token; the provider checks it and passes the

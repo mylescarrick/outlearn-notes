@@ -68,6 +68,9 @@ export const SCOPE_SETS = {
   ],
   // Deploying, plus reading the Workers' logs and live tail, for debugging.
   debug: [...DEPLOY_SCOPES, "workers-observability.read", "workers-tail.read"],
+  // Deploying, plus calling Workers AI (by way of AI Gateway) from `cf dev`,
+  // to try the assistant with its real model.
+  ai: [...DEPLOY_SCOPES, "ai.read", "ai.write", "aig.run"],
 } as const satisfies Record<string, ReadonlyArray<string>>
 export type ScopeSet = keyof typeof SCOPE_SETS
 

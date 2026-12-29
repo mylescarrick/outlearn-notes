@@ -71,7 +71,8 @@ Adapted from portona-deploy and outlearn26.
   anywhere else. Everything else signs in with Myles's own scoped OAuth login:
   `bun run cf-login`. Its scope sets are in `server/scripts/lib/cf.ts`: `deploy`, the default,
   covers Workers scripts, D1, R2, KV and Artifacts; `access` (`--scopes access`) adds Cloudflare
-  Access, for setting up `/authorize`; `debug` (`--scopes debug`) adds Workers logs and tail.
+  Access, for setting up `/authorize`; `debug` (`--scopes debug`) adds Workers logs and
+  tail; `ai` (`--scopes ai`) adds calling Workers AI, for the assistant in `cf dev`.
 - In an orb, `cf-login` prints an `ACTION REQUIRED cloudflare-login` line with a link and code, and
   exits 75. Show the link and code to the user, wait for them to approve, then rerun it.
 - Keep one login for a whole sequence of work, so Myles approves one code rather than one per

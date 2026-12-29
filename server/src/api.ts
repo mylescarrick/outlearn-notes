@@ -1,4 +1,6 @@
+import { env } from "cloudflare:workers"
 import { z } from "zod"
+import type { Assistant } from "./assistant"
 import { BadInput, Forbidden, Missing, type Operations } from "./ops"
 import { strip } from "./mcp"
 import { CONFLICT } from "./space"
@@ -20,6 +22,9 @@ import { CONFLICT } from "./space"
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
 //   GET   /mcp/api/spaces/<space>/attachments/<id>     an attachment and a download URL
+//   POST  /mcp/api/assistant                           ask your assistant {id, text}
+//   GET   /mcp/api/assistant/<id>                      a request and how it went
+//   POST  /mcp/api/assistant/<id>/undo                 take back a request's changes
 //
 // Writes answer with the page as GET reads it, so the app has the new block
 // IDs. An edit whose `expect` no longer matches its block answers 409.
@@ -27,6 +32,10 @@ import { CONFLICT } from "./space"
 // A new to-do goes to the personal Space's To-dos page unless it names a
 // Space, a page or a topic (a top-level page's title, made if it's new). Its
 // `id` is the block's, made by the app: adding the same one twice adds it once.
+//
+// An assistant request's `id` is made by the app too, so sending it again never
+// runs it twice. One that takes long answers with `status: "running"`; GET it
+// until it's `done` or `failed`.
 
 export const API_PREFIX = "/mcp/api/"
 
@@ -86,6 +95,10 @@ const setTodoBody = z.object({
   checked: z.boolean(),
   expect: z.string(),
 })
+const askBody = z.object({
+  id: z.string().regex(/^[a-z0-9]{12}$/),
+  text: z.string().trim().min(1).max(4000),
+})
 const versionBody = z.object({ message: z.string().max(500).optional() })
 const uploadBody = z.object({
   filename: z.string().min(1).max(200),
@@ -122,6 +135,21 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     return parsed.data
   }
   try {
+    if (first === "assistant" && parts.length <= 3) {
+      const ns = env.ASSISTANT as unknown as DurableObjectNamespace<Assistant>
+      const assistant = ns.getByName(ops.user.userId)
+      const [, id, action] = parts
+      const post = request.method === "POST"
+      if (post && !id) {
+        const { id, text } = await body(askBody)
+        return Response.json(await assistant.ask(ops.user, id, text))
+      }
+      if (!id || (action ? !post || action !== "undo" : request.method !== "GET")) {
+        return error(404, "No such endpoint.")
+      }
+      const turn = await (action ? assistant.undo(id) : assistant.result(id))
+      return turn ? Response.json(turn) : error(404, "No such request.")
+    }
     switch (`${request.method} ${key}`) {
       case "GET me":
         return Response.json(ops.user)

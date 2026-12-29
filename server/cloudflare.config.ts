@@ -20,6 +20,7 @@ export default defineConfig({
     observability: { enabled: true, redactQueryString: true },
     exports: {
       Space: exports.durableObject({ storage: "sqlite" }),
+      Assistant: exports.durableObject({ storage: "sqlite" }),
     },
     env: {
       DB: bindings.d1({ name: "notes" }),
@@ -27,6 +28,14 @@ export default defineConfig({
       ARTIFACTS: bindings.artifacts({ namespace: "notes", dev: { remote: false } }),
       OAUTH_KV: bindings.kv(),
       SPACE: bindings.durableObject({ worker: "notes", exportName: "Space" }),
+      // One per user, named by user ID (src/assistant.ts).
+      ASSISTANT: bindings.durableObject({ worker: "notes", exportName: "Assistant" }),
+      // The assistant's models. Workers AI has no local version and `cf dev`
+      // won't start with it signed out, so locally it takes NOTES_AI=1 and a
+      // login (README, "Developing"). Without it the assistant can't answer.
+      ...(deploy.NOTES_PUBLIC_URL || process.env.NOTES_AI === "1"
+        ? { AI: bindings.ai({ dev: { remote: true } }) }
+        : {}),
       // This Worker's public origin; /mcp on it is the OAuth protected resource.
       PUBLIC_URL: bindings.text(deploy.NOTES_PUBLIC_URL ?? "http://localhost:5173"),
       ACCESS: bindings.json({

@@ -75,8 +75,10 @@ async function createSpace(userId: string, kind: "personal" | "team", name: stri
 
 // ── The caller's operations ──
 
-export function operations(user: UserProps, origin: string) {
-  const actor: Actor = { userId: user.userId, name: user.name, email: user.email }
+// `as` is who edits are recorded as, when that isn't the user themselves: their
+// assistant has the user's access and its own name in the history.
+export function operations(user: UserProps, origin: string, as?: Actor) {
+  const actor: Actor = as ?? { userId: user.userId, name: user.name, email: user.email }
 
   // The Space and the caller's role on it, checked against `need`. "personal"
   // names the caller's personal Space.

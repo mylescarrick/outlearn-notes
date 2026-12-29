@@ -9,6 +9,7 @@ import {
   pageMarkdown,
   parsePage,
   SLUG,
+  slugOf,
   splitBlocks,
   writePage,
 } from "./format"
@@ -576,14 +577,7 @@ export class Space extends DurableObject<Env> {
     const title = input.topic.trim()
     const named = top.find((r) => r.title.trim().toLowerCase() === title.toLowerCase())
     if (named) return { row: named, path: named.path, title: named.title }
-    const slug =
-      title
-        .normalize("NFKD")
-        .replace(/\p{M}/gu, "")
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .slice(0, 60)
-        .replace(/^-|-$/g, "") || "topic"
+    const slug = slugOf(title, "topic")
     let path = slug
     for (let n = 2; at(path); n++) path = `${slug}-${n}`
     return { row: null, path, title }
@@ -595,7 +589,7 @@ export class Space extends DurableObject<Env> {
   async addTodo(
     actor: Actor,
     input: { text: string; id?: string; page?: string; topic?: string },
-  ): Promise<{ page: PageSummary; todo: string; added: boolean }> {
+  ): Promise<{ page: PageSummary; todo: string; added: boolean; newPage: boolean }> {
     const { id } = input
     const sent = () => {
       if (id === undefined) return null
@@ -603,7 +597,7 @@ export class Space extends DurableObject<Env> {
         .exec<PageRow>("SELECT * FROM pages WHERE instr(source, ?) > 0", id)
         .toArray()
         .find((r) => load(r).blocks.some((b) => b.id === id))
-      return row ? { page: this.summary(row.id), todo: id, added: false } : null
+      return row ? { page: this.summary(row.id), todo: id, added: false, newPage: false } : null
     }
     const before = sent()
     if (before) return before
@@ -620,7 +614,7 @@ export class Space extends DurableObject<Env> {
       this.putPage(next, path, false, actor)
       return { pageId: next.id, ...measure(old, next) }
     })
-    return { page, todo, added: true }
+    return { page, todo, added: true, newPage: target.row === null }
   }
 
   // Ticks or unticks a to-do. `expect` is its text as the caller read it: a

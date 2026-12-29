@@ -10,6 +10,7 @@ A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 | `src/auth.ts` | `/authorize`: Cloudflare Access signs the user in (Google or one-time PIN); this page checks Access's JWT, asks the user to approve the client, and completes the grant. |
 | `src/mcp.ts` | The MCP tools and the `notes://<space>/<page>` resources, on the Agents SDK's `createMcpHandler` (MCP SDK v2). Thin: each tool calls one operation. |
 | `src/api.ts` | The macOS and iPhone apps' JSON API under `/mcp/api/`: read `me`, `spaces`, a Space's `pages` and one page; create a page, apply block edits (`PATCH`), and save a version; list, add and tick `todos`. Under `/mcp` so the same OAuth tokens work; as thin as the tools. A block edit with `expect` (the text it was based on) is refused with 409 if the block changed since. |
+| `src/assistant.ts` | The `Assistant` Durable Object, one per user: Pi (the Agents SDK's `PiHarness`, in beta) with six tools over `ops.ts`, in the personal Space only. Its edits are authored "Assistant for <name>", and each request records how to undo its changes. The apps reach it at `/mcp/api/assistant`. |
 | `src/ops.ts` | Every operation, with the role check in D1 before it touches a Space. The MCP tools and the JSON API both call these. |
 | `src/space.ts` | The `Space` Durable Object, one per Space: the single writer. Pages live in its SQLite (with FTS5 search), and it commits them to the Space's Artifacts repo in batches. |
 | `src/git.ts`, `src/memory-fs.ts` | isomorphic-git on an in-memory filesystem, because the Artifacts binding can't write files. The clone stays warm in the Durable Object. |
@@ -60,6 +61,14 @@ bun run types
 cp .dev.vars.example .dev.vars   # then fill in URL_SIGNING_KEY (any 32 random bytes, base64)
 bun run dev                      # cf dev on http://localhost:5173, then applies migrations/ to local D1
 ```
+
+The assistant's model runs on Workers AI, which has no local version. To use it from `cf dev`,
+sign in with `bun run cf-login -- --scopes ai` and start with `NOTES_AI=1 bun run dev`; it's
+billed as in production. Without that, the assistant answers that it couldn't finish. The tests
+use a scripted stand-in (`test/worker.ts`).
+
+Pi's stored conversations can't be read by an older Pi, so after a deploy that upgrades `agents`
+or `@earendil-works/*`, fix forward instead of rolling back.
 
 `bun run dev` is `cf dev` with local D1, R2, KV, Durable Objects and Artifacts, plus one step:
 once it answers, `scripts/migrate-local.ts` applies new migrations to the local D1, because

@@ -28,12 +28,39 @@ if (mtime(`${out}/bundle/index.js`) < newestSource) {
 type Binding = { type: string; value?: unknown }
 const built = (await Bun.file(`${out}/worker.config.json`).json()) as {
   env: Record<string, Binding>
+  compatibilityDate: string
+  compatibilityFlags: Array<string>
   manifest: { mainModule: string }
 } & Record<string, unknown>
 const modules: Record<string, { type: "esm"; contents: string }> = {}
 for (const file of new Glob("**/*.js").scanSync(`${out}/bundle`)) {
   modules[file] = { type: "esm", contents: await Bun.file(`${out}/bundle/${file}`).text() }
 }
+
+// Stands in for Workers AI: a request to the assistant is its own script, as
+// JSON {calls: [[tool, args]…], answer}. It makes those tool calls one at a
+// time, then answers. `{fail: true}` is refused.
+const FAKE_AI = `
+import { WorkerEntrypoint } from "cloudflare:workers"
+const text = (c) => typeof c === "string" ? c : c.map((p) => p.text ?? "").join("")
+export default { fetch: () => new Response("fake") }
+export class FakeAI extends WorkerEntrypoint {
+  async run(model, input) {
+    const at = input.messages.findLastIndex((m) => m.role === "user")
+    const script = JSON.parse(text(input.messages[at].content))
+    if (script.fail) return Response.json({ errors: [{ message: "refused" }] }, { status: 400 })
+    if (script.wait) await new Promise((r) => setTimeout(r, script.wait))
+    const done = input.messages.slice(at).filter((m) => m.role === "tool").length
+    const call = script.calls?.[done]
+    const delta = call
+      ? { role: "assistant", tool_calls: [{ index: 0, id: "call-" + at + "-" + done, type: "function",
+          function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }
+      : { role: "assistant", content: script.answer ?? "Done." }
+    const chunks = [{ delta, index: 0 }, { delta: {}, index: 0, finish_reason: call ? "tool_calls" : "stop" }]
+    const body = chunks.map((c) => "data: " + JSON.stringify({ id: "x", model, object: "chat.completion.chunk", choices: [c] }) + "\\n\\n").join("") + "data: [DONE]\\n\\n"
+    return new Response(body, { headers: { "content-type": "text/event-stream" } })
+  }
+}`
 
 export async function startWorker(options: { policy?: Partial<CommitPolicy> } = {}) {
   const port = 20000 + Math.floor(Math.random() * 20000)
@@ -46,6 +73,7 @@ export async function startWorker(options: { policy?: Partial<CommitPolicy> } = 
       value: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),
     },
     DEV_LOGIN_EMAIL: { type: "text", value: "myles@example.com,sam@example.com" },
+    AI: { type: "worker", worker: "fake-ai", exportName: "FakeAI" } as Binding,
     COMMIT_POLICY: {
       type: "json",
       value: { ...(built.env.COMMIT_POLICY!.value as CommitPolicy), ...options.policy },
@@ -56,7 +84,26 @@ export async function startWorker(options: { policy?: Partial<CommitPolicy> } = 
     port,
     workers: [
       {
-        config: { ...built, env, manifest: { mainModule: built.manifest.mainModule, modules } },
+        config: {
+          ...built,
+          // Only the stand-in for Workers AI is called over RPC with a signal.
+          compatibilityFlags: [...built.compatibilityFlags, "enable_abortsignal_rpc"],
+          env,
+          manifest: { mainModule: built.manifest.mainModule, modules },
+        },
+      } as never,
+      {
+        config: {
+          name: "fake-ai",
+          compatibilityDate: built.compatibilityDate,
+          compatibilityFlags: ["enable_abortsignal_rpc"],
+          exports: { FakeAI: { type: "worker" } },
+          env: {},
+          manifest: {
+            mainModule: "ai.js",
+            modules: { "ai.js": { type: "esm", contents: FAKE_AI } },
+          },
+        },
       } as never,
     ],
   })
