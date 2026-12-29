@@ -12,7 +12,7 @@ import {
   splitBlocks,
   writePage,
 } from "./format"
-import { type Author, SpaceRepo } from "./git"
+import { SpaceRepo } from "./git"
 import {
   blocksFromMarkdown,
   losses,
@@ -183,6 +183,23 @@ export class Space extends DurableObject<Env> {
           file TEXT NOT NULL,
           PRIMARY KEY (author_id, file)
         );
+        CREATE TABLE IF NOT EXISTS versions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          author_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          trigger TEXT NOT NULL,
+          message TEXT NOT NULL,
+          bytes INTEGER NOT NULL,
+          blocks INTEGER NOT NULL,
+          last_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS version_files (
+          version_id INTEGER NOT NULL,
+          file TEXT NOT NULL,
+          content TEXT,
+          PRIMARY KEY (version_id, file)
+        );
         CREATE TABLE IF NOT EXISTS commits (
           oid TEXT,
           author TEXT NOT NULL,
@@ -335,11 +352,17 @@ export class Space extends DurableObject<Env> {
 
   async history(ref: string, limit: number) {
     const row = this.row(ref)
+    // A version being pushed shows as a commit, or as pending if that fails.
+    await this.committing
     const commits = await this.git().history(row.file, limit)
     const pending = this.sql
       .exec<{ name: string; email: string; last_at: number }>(
         `SELECT p.name, p.email, p.last_at FROM pending p
-         JOIN pending_files f ON f.author_id = p.author_id WHERE f.file = ?`,
+         JOIN pending_files f ON f.author_id = p.author_id WHERE f.file = ?
+         UNION ALL
+         SELECT v.name, v.email, v.last_at FROM versions v
+         JOIN version_files f ON f.version_id = v.id WHERE f.file = ?`,
+        row.file,
         row.file,
       )
       .toArray()
@@ -587,16 +610,8 @@ export class Space extends DurableObject<Env> {
     const target = this.todoPage(input)
     const files = filesOf(target.row?.file ?? fileFor(target.path, false, true))
     let todo = ""
-    let added = true
     const { page } = await this.edit(actor, files, `Add a to-do to ${target.path}`, () => {
-      // Another request may have landed while a handoff commit pushed.
-      const again = sent()
-      if (again) {
-        todo = again.todo
-        added = false
-        return { pageId: again.page.id, blocks: 0, bytes: 0 }
-      }
-      const { row, path, title } = this.todoPage(input)
+      const { row, path, title } = target
       const old = row ? load(row) : null
       const next: AnyPage = old
         ? structuredClone(old)
@@ -605,7 +620,7 @@ export class Space extends DurableObject<Env> {
       this.putPage(next, path, false, actor)
       return { pageId: next.id, ...measure(old, next) }
     })
-    return { page, todo, added }
+    return { page, todo, added: true }
   }
 
   // Ticks or unticks a to-do. `expect` is its text as the caller read it: a
@@ -745,29 +760,28 @@ export class Space extends DurableObject<Env> {
   }
 
   // Applies one edit and records it as pending for its author. Other
-  // authors' pending changes to the same files are committed first, so a
-  // commit never holds two authors' changes. `apply` runs after those
-  // commits, synchronously, and returns the page and the size of the change.
+  // authors' pending changes to the same files are sealed first, so a commit
+  // never holds two authors' changes. They push after the edit, which stands
+  // whether or not the push lands. Nothing awaits before `apply`, which is
+  // synchronous and returns the page and the size of the change.
   private async edit(
     actor: Actor,
     files: Array<string>,
     message: string | undefined,
     apply: () => { pageId: string; blocks: number; bytes: number; notes?: Array<string> },
   ) {
-    const others = () =>
-      this.sql
-        .exec<{ author_id: string }>(
-          `SELECT DISTINCT author_id FROM pending_files
-           WHERE author_id != ? AND file IN (${files.map(() => "?").join(",")})`,
-          actor.userId,
-          ...files,
-        )
-        .toArray()
-    // A loop, because a third author may edit while a handoff commit pushes.
-    for (let other = others(); other.length > 0; other = others()) {
-      for (const o of other) await this.commitAuthor(o.author_id, "handoff")
-    }
-    const { pageId, blocks, bytes, notes } = apply()
+    const others = this.sql
+      .exec<{ author_id: string }>(
+        `SELECT DISTINCT author_id FROM pending_files
+         WHERE author_id != ? AND file IN (${files.map(() => "?").join(",")})`,
+        actor.userId,
+        ...files,
+      )
+      .toArray()
+    const { pageId, blocks, bytes, notes } = this.ctx.storage.transactionSync(() => {
+      for (const o of others) this.seal(o.author_id, "handoff")
+      return apply()
+    })
     const t = Date.now()
     this.sql.exec(
       `INSERT INTO pending (author_id, name, email, first_at, last_at, bytes, blocks, messages)
@@ -800,11 +814,15 @@ export class Space extends DurableObject<Env> {
     const big = pending.bytes >= this.policy.maxBytes || pending.blocks >= this.policy.maxBlocks
     if (big && Date.now() >= this.retryAt) {
       // The edit is applied whether or not this commit lands: a failure is
-      // logged, and the changes stay pending for the retry.
+      // logged, and the version waits for the retry.
       committed = await this.commitAuthor(actor.userId, "size").then(
         (r) => r.commit,
         () => null,
       )
+    }
+    // Sealed versions push in the background; the alarm retries what fails.
+    if (others.length > 0 && Date.now() >= this.retryAt) {
+      this.ctx.waitUntil(this.push().catch(() => {}))
     }
     await this.schedule()
     return { page: this.summary(pageId), committed, ...(notes?.length ? { notes } : {}) }
@@ -831,21 +849,23 @@ export class Space extends DurableObject<Env> {
   private failures = 0
   private retryAt = 0
 
-  // Commits one author's pending changes and pushes them. Commits run one at
-  // a time; edits that arrive during a push stay pending for the next one.
-  private commitAuthor(
+  // Seals one author's pending changes and pushes them, after any versions
+  // sealed before. Returns the author's newest commit, if one was made.
+  private async commitAuthor(
     authorId: string,
     trigger: string,
     subject?: string,
   ): Promise<{ commit: string | null; files: number }> {
-    const run = this.committing.then(() => this.commitNow(authorId, trigger, subject))
-    this.committing = run.catch(() => {})
-    return run
+    this.ctx.storage.transactionSync(() => this.seal(authorId, trigger, subject))
+    const pushed = await this.push()
+    return pushed.findLast((v) => v.authorId === authorId) ?? { commit: null, files: 0 }
   }
 
-  // The subject is the save_version message, or the one edit message, or a
-  // summary of the pages touched; the body lists the other messages.
-  private async commitNow(authorId: string, trigger: string, subject?: string) {
+  // Turns an author's pending changes into a version: its files as they are
+  // now and its commit message, kept here until it's pushed. The subject is
+  // the save_version message, or the one edit message, or a summary of the
+  // pages touched; the body lists the other messages.
+  private seal(authorId: string, trigger: string, subject?: string) {
     const author = this.sql
       .exec<{
         name: string
@@ -856,7 +876,7 @@ export class Space extends DurableObject<Env> {
         last_at: number
       }>("SELECT * FROM pending WHERE author_id = ?", authorId)
       .toArray()[0]
-    if (!author) return { commit: null, files: 0 }
+    if (!author) return
     const fileRows = this.sql
       .exec<{ file: string }>("SELECT file FROM pending_files WHERE author_id = ?", authorId)
       .toArray()
@@ -891,30 +911,78 @@ export class Space extends DurableObject<Env> {
       `Notes-Trigger: ${trigger}`,
       `Notes-Size: ${author.blocks} blocks, ${author.bytes} bytes`,
     ].join("\n")
-    const lastAt = author.last_at
-    const gitAuthor: Author = { name: author.name, email: author.email }
-    let oid: string | null = null
+    const { id } = this.sql
+      .exec<{ id: number }>(
+        `INSERT INTO versions (author_id, name, email, trigger, message, bytes, blocks, last_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        authorId,
+        author.name,
+        author.email,
+        trigger,
+        message,
+        author.bytes,
+        author.blocks,
+        author.last_at,
+      )
+      .one()
+    for (const [file, content] of files) {
+      this.sql.exec("INSERT INTO version_files VALUES (?, ?, ?)", id, file, content)
+    }
+    this.sql.exec("DELETE FROM pending WHERE author_id = ?", authorId)
+    this.sql.exec("DELETE FROM pending_files WHERE author_id = ?", authorId)
+  }
+
+  // Commits and pushes the versions sealed so far, oldest first, stopping at
+  // the first that fails. Pushes run one at a time.
+  private push() {
+    const last = this.sql.exec<{ id: number | null }>("SELECT MAX(id) AS id FROM versions").one().id
+    const run = this.committing.then(async () => {
+      const pushed: Array<{ authorId: string; commit: string | null; files: number }> = []
+      const versions = this.sql
+        .exec<VersionRow>("SELECT * FROM versions WHERE id <= ? ORDER BY id", last ?? 0)
+        .toArray()
+      for (const v of versions) pushed.push(await this.pushVersion(v))
+      return pushed
+    })
+    this.committing = run.catch(() => {})
+    return run
+  }
+
+  private async pushVersion(v: VersionRow) {
+    const files = new Map(
+      this.sql
+        .exec<{ file: string; content: string | null }>(
+          "SELECT file, content FROM version_files WHERE version_id = ?",
+          v.id,
+        )
+        .toArray()
+        .map((f) => [f.file, f.content]),
+    )
+    const log = (oid: string | null, error: string | null) =>
+      this.sql.exec(
+        "INSERT INTO commits VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        oid,
+        v.name,
+        v.trigger,
+        files.size,
+        v.bytes,
+        v.blocks,
+        now(),
+        error,
+      )
+    let oid: string | null
     try {
-      oid = await this.git().commit(files, gitAuthor, message)
+      oid = await this.git().commit(files, { name: v.name, email: v.email }, v.message)
     } catch (error) {
       console.error(
         JSON.stringify({
           event: "commit_failed",
           space: this.ref?.id,
-          trigger,
+          trigger: v.trigger,
           error: String(error),
         }),
       )
-      this.sql.exec(
-        "INSERT INTO commits VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)",
-        author.name,
-        trigger,
-        files.size,
-        author.bytes,
-        author.blocks,
-        now(),
-        String(error),
-      )
+      log(null, String(error))
       this.failures++
       const wait = Math.min(this.policy.pauseMs * 2 ** (this.failures - 1), 3600_000)
       this.retryAt = Date.now() + wait
@@ -923,54 +991,37 @@ export class Space extends DurableObject<Env> {
     }
     this.failures = 0
     this.retryAt = 0
-    // Clear what was committed. If the author edited again during the push,
-    // keep those files pending as a new batch.
-    const latest = this.sql
-      .exec<{ last_at: number }>("SELECT last_at FROM pending WHERE author_id = ?", authorId)
-      .toArray()[0]
-    if (latest && latest.last_at === lastAt) {
-      this.sql.exec("DELETE FROM pending WHERE author_id = ?", authorId)
-      this.sql.exec("DELETE FROM pending_files WHERE author_id = ?", authorId)
-    } else {
-      this.sql.exec(
-        "UPDATE pending SET first_at = last_at, bytes = 0, blocks = 0, messages = '[]' WHERE author_id = ?",
-        authorId,
-      )
-    }
-    this.sql.exec(
-      "INSERT INTO commits VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-      oid,
-      author.name,
-      trigger,
-      files.size,
-      author.bytes,
-      author.blocks,
-      now(),
-    )
+    this.sql.exec("DELETE FROM versions WHERE id = ?", v.id)
+    this.sql.exec("DELETE FROM version_files WHERE version_id = ?", v.id)
+    log(oid, null)
     console.log(
       JSON.stringify({
         event: "commit",
         space: this.ref?.id,
         oid,
-        trigger,
-        author: author.email,
+        trigger: v.trigger,
+        author: v.email,
         files: files.size,
-        blocks: author.blocks,
-        bytes: author.bytes,
+        blocks: v.blocks,
+        bytes: v.bytes,
       }),
     )
-    return { commit: oid, files: files.size }
+    return { authorId: v.author_id, commit: oid, files: files.size }
   }
 
-  // Sets the alarm for the next author whose changes come due, but not
-  // before the retry time after a failed commit.
+  // Sets the alarm for the next author whose changes come due, or for now
+  // when a sealed version waits to push, but not before the retry time after
+  // a failed commit.
   private async schedule() {
     const { pauseMs, maxAgeMs } = this.policy
     const due = this.sql
       .exec<{ due: number | null }>(
-        "SELECT MIN(MIN(last_at + ?, first_at + ?)) AS due FROM pending",
+        `SELECT MIN(due) AS due FROM (
+           SELECT MIN(last_at + ?, first_at + ?) AS due FROM pending
+           UNION ALL SELECT ? FROM versions)`,
         pauseMs,
         maxAgeMs,
+        Date.now(),
       )
       .one().due
     const next = due === null ? null : Math.max(due, this.retryAt)
@@ -993,11 +1044,24 @@ export class Space extends DurableObject<Env> {
         t,
       )
       .toArray()
-    for (const { author_id, trigger } of due) {
-      await this.commitAuthor(author_id, trigger).catch(() => {})
-    }
+    this.ctx.storage.transactionSync(() => {
+      for (const { author_id, trigger } of due) this.seal(author_id, trigger)
+    })
+    await this.push().catch(() => {})
     await this.schedule()
   }
+}
+
+type VersionRow = {
+  id: number
+  author_id: string
+  name: string
+  email: string
+  trigger: string
+  message: string
+  bytes: number
+  blocks: number
+  last_at: number
 }
 
 type AttachmentRow = {

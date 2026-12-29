@@ -60,8 +60,19 @@ async function clone(spaceId: string) {
           const [oid, email, subject, trigger] = head!.split("\t")
           return { oid, email, subject, trigger, files }
         }),
-    file: (path: string) => Bun.file(join(dir, path)).text(),
+    file: (path: string, at = "HEAD") => git("show", `${at}:${path}`),
   }
+}
+
+// Deletes a Space's repo, so its pushes fail until `restore` makes it again.
+async function breakPushes(spaceId: string) {
+  const { repo } = (await db
+    .prepare("SELECT repo FROM spaces WHERE id = ?")
+    .bind(spaceId)
+    .first<{ repo: string }>())!
+  const bindings = await mf.getBindings<{ ARTIFACTS: Artifacts }>()
+  await bindings.ARTIFACTS.delete(repo)
+  return { restore: () => bindings.ARTIFACTS.create(repo) }
 }
 
 test("the iPhone app signs in through its own scheme", async () => {
@@ -638,20 +649,37 @@ test("an edit stands when the commit it triggers can't push", async () => {
   ).json
   expect(created.committed).toMatch(/^[0-9a-f]{40}$/)
 
-  // Revoking the Space's tokens makes its next push fail.
-  const { repo } = (await db
-    .prepare("SELECT repo FROM spaces WHERE id = ?")
-    .bind(space)
-    .first<{ repo: string }>())!
-  const bindings = await mf.getBindings<{ ARTIFACTS: Artifacts }>()
-  const handle = await bindings.ARTIFACTS.get(repo)
-  for (const t of (await handle.listTokens()).tokens) await handle.revokeToken(t.id)
-
+  await breakPushes(space)
   const edited = (await sam.call("update_page", { space, page: "pushes", markdown: big(2) })).json
   expect(edited.committed).toBeNull()
   expect((await sam.call("read_page", { space, page: "pushes" })).json.markdown).toContain(
     "Paragraph 2.29",
   )
+})
+
+test("a second author's edit stands when the first author's version can't push", async () => {
+  const space = (await myles.call("create_team_space", { name: "Offline team" })).json.id
+  await myles.call("add_member", { space, email: "sam@example.com", role: "editor" })
+  await myles.call("create_page", { space, path: "plan", title: "Plan", markdown: "One." })
+  await myles.call("save_version", { space })
+  const { restore } = await breakPushes(space)
+
+  await myles.call("update_page", { space, page: "plan", markdown: "Two, by Myles." })
+  await sam.call("update_page", { space, page: "plan", markdown: "Three, by Sam." })
+  expect((await myles.call("read_page", { space, page: "plan" })).json.markdown).toBe(
+    "Three, by Sam.",
+  )
+
+  // Once pushes work again, each author's version lands as they left it.
+  await restore()
+  await sam.call("save_version", { space })
+  const repo = await clone(space)
+  expect(repo.log().map((c) => [c.email, c.trigger])).toEqual([
+    ["sam@example.com", "explicit"],
+    ["myles@example.com", "handoff"],
+  ])
+  expect(await repo.file("pages/plan.md")).toContain("Three, by Sam.")
+  expect(await repo.file("pages/plan.md", "HEAD~1")).toContain("Two, by Myles.")
 })
 
 test("to-dos: added once, listed by Space and page, ticked on their page", async () => {

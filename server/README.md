@@ -28,7 +28,11 @@ until one of these commits them (thresholds are in `COMMIT_POLICY` in `cloudflar
 - **age**: the oldest pending change is 10 minutes old;
 - **explicit**: the `save_version` tool, whose message becomes the commit subject;
 - **handoff**: another author edits a file this author has pending. This author's changes are
-  committed first, so a commit never mixes authors.
+  sealed as their own version first, so a commit never mixes authors.
+
+A version is sealed (its files and message copied into the Space's SQLite) before it is pushed to
+Artifacts. Sealed versions push in order and are retried, so an edit never waits for a push or
+fails because of one.
 
 Every commit carries `Notes-Trigger` and `Notes-Size` trailers and is logged
 (`{"event":"commit",…}`), and the Space keeps a table of recent commits, to tune the thresholds.

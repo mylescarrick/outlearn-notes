@@ -5,8 +5,8 @@ import { MemoryFS } from "./memory-fs"
 // A Space's clone of its Artifacts repo, kept in the Durable Object's memory.
 // The Durable Object is the only writer, so a warm clone is current: each
 // commit pushes without fetching first. A rejected push (someone else pushed,
-// such as a person with a write token) drops the clone, and the next commit
-// starts from a fresh one.
+// such as a person with a write token) drops the clone and its token, and the
+// next commit starts from fresh ones.
 
 const DIR = "/repo"
 const BRANCH = "main"
@@ -78,6 +78,7 @@ export class SpaceRepo {
         return await this.commitOnce(files, author, message)
       } catch (error) {
         this.fs = null
+        this.token = null
         if (attempt >= 1) throw error
       }
     }
