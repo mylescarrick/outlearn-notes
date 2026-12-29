@@ -67,6 +67,11 @@ struct Todo {
     /// Whether it's ticked on the server.
     #[serde(default)]
     checked: bool,
+    /// Ticked or unticked here, and the server hasn't answered for it as it is
+    /// now. `done` and `checked` can't tell when it's put back while the first
+    /// change is on its way.
+    #[serde(default)]
+    changed: bool,
     /// Ticked since the list was opened, so still shown, struck through.
     #[serde(skip)]
     lingers: bool,
@@ -75,7 +80,7 @@ struct Todo {
 impl Todo {
     /// Changed here since the server last heard.
     fn waiting(&self) -> bool {
-        self.at.is_none() || self.done != self.checked
+        self.at.is_none() || self.changed || self.done != self.checked
     }
 
     /// Tells it from every other: the server's IDs are unique only on a page.
@@ -92,6 +97,30 @@ impl Todo {
         self.at.as_ref() == Some(place)
             && (self.id == id || id.strip_suffix(".0") == Some(self.id.as_str()))
     }
+}
+
+/// A to-do ticked or unticked on a page: the `n`th of the page's `count`.
+#[derive(Clone)]
+struct PageTick {
+    space: String,
+    page: String,
+    n: usize,
+    count: usize,
+    on: bool,
+}
+
+/// A page's Markdown with the ticks still on their way in place, and where its
+/// to-dos are in it.
+fn ticked(page: &Page, ticks: &[PageTick]) -> (String, Vec<usize>) {
+    let mut source = doc::markdown_below_title(page);
+    let tasks = doc::tasks(&source);
+    for tick in ticks {
+        if tick.page == page.id && tick.count == tasks.len() {
+            let at = tasks[tick.n] + 1;
+            source.replace_range(at..at + 1, if tick.on { "x" } else { " " });
+        }
+    }
+    (source, tasks)
 }
 
 /// What a sync did, for [`merge`] to apply to the to-dos as they are by then.
@@ -192,6 +221,7 @@ fn server_todos(spaces: Vec<api::SpaceTodos>) -> Vec<Todo> {
                     page: page.id.clone(),
                 }),
                 checked: t.checked,
+                changed: false,
                 lingers: false,
             }));
         }
@@ -217,6 +247,7 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
             let settled = synced.settled.contains(&(here.key(), here.done));
             if here.waiting() && !settled {
                 there.done = here.done;
+                there.changed = true;
             }
             there.lingers = here.lingers && there.done;
         }
@@ -329,8 +360,9 @@ struct State {
     sync_error: Option<String>,
     /// The pages opened, by ID, kept to show again while they reload.
     opened: HashMap<String, Load<Page>>,
-    /// The to-do being ticked on a page: the page's ID, and which one.
-    ticking: Option<(String, usize)>,
+    /// The ticks made on pages that the server hasn't answered, in order: the
+    /// first is being sent.
+    ticks: Vec<PageTick>,
     /// The images of pages opened, by source as written.
     images: HashMap<String, Image>,
     cache: Option<ImageCache>,
@@ -376,7 +408,7 @@ fn init() -> State {
         retrying: false,
         sync_error: None,
         opened: HashMap::new(),
-        ticking: None,
+        ticks: Vec::new(),
         images: HashMap::new(),
         cache: None,
         decoding: 0,
@@ -454,6 +486,7 @@ impl State {
         let before = self.store.todos[i].clone();
         let todo = &mut self.store.todos[i];
         todo.done = !todo.done;
+        todo.changed = true;
         todo.lingers = todo.done;
         if self.save() {
             self.sync();
@@ -613,6 +646,7 @@ impl State {
         self.sync_error = None;
         self.opened.clear();
         self.images.clear();
+        self.ticks.clear();
         self.topic = None;
         self.save();
     }
@@ -660,20 +694,34 @@ impl State {
         self.open_page(space, page, tx);
     }
 
-    /// Ticks the `n`th of the `count` to-dos on the page open. It shows at
-    /// once, and the page is read again after.
-    fn tick_on_page(&mut self, space: String, page: String, n: usize, count: usize, on: bool) {
+    /// Ticks or unticks a to-do on a page. It shows at once, and goes after
+    /// the ones before it.
+    fn tick_on_page(&mut self, tick: PageTick) {
+        self.pages_error = None;
+        self.ticks.push(tick);
+        if self.ticks.len() == 1 {
+            self.send_tick();
+        }
+    }
+
+    /// Sends the first tick waiting, and reads its page again after.
+    fn send_tick(&mut self) {
         let Session::SignedIn(api) = &self.session else {
+            self.ticks.clear();
             return;
         };
-        // One at a time on a page: the next is counted from what the last left.
-        if self.ticking.is_some() {
+        let Some(tick) = self.ticks.first().cloned() else {
             return;
-        }
-        self.pages_error = None;
-        self.ticking = Some((page.clone(), n));
+        };
         let api = api.clone();
         self.spawn(move || {
+            let PageTick {
+                space,
+                page,
+                n,
+                count,
+                on,
+            } = tick;
             let ticked = api.set_nth_todo(&space, &page, n, count, on);
             let now = api.page(&space, &page);
             Msg::Ticked(page, ticked, now)
@@ -749,14 +797,21 @@ impl State {
                 self.failed(error);
             }
             Msg::Ticked(id, ticked, page) => {
-                self.ticking = None;
-                if let Ok(page) = page {
-                    self.opened.insert(id, Load::Ready(page));
+                if !self.ticks.is_empty() {
+                    self.ticks.remove(0);
                 }
                 match ticked {
                     Ok(()) => self.sync(),
-                    Err(error) => self.failed(error),
+                    Err(error) => {
+                        // The rest on that page were made on top of this one.
+                        self.ticks.retain(|t| t.page != id);
+                        self.failed(error);
+                    }
                 }
+                if let Ok(page) = page {
+                    self.opened.insert(id, Load::Ready(page));
+                }
+                self.send_tick();
             }
             Msg::Image(src, bytes) => {
                 if let Some(cache) = &self.cache {
@@ -1590,19 +1645,7 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
         Some(Load::Failed(error)) => note(error, k),
         Some(Load::Ready(page)) => {
             let (space, images) = (space.to_owned(), s.images.clone());
-            let mut source = doc::markdown_below_title(page);
-            let tasks = doc::tasks(&source);
-            if let Some((on, n)) = &s.ticking
-                && *on == page.id
-                && let Some(at) = tasks.get(*n)
-            {
-                let tick = if source[at + 1..].starts_with(' ') {
-                    "x"
-                } else {
-                    " "
-                };
-                source.replace_range(at + 1..at + 2, tick);
-            }
+            let (source, tasks) = ticked(page, &s.ticks);
             let (task_space, task_page) = (space.clone(), page.id.clone());
             let mut body = col().w_full().px(MARGIN).pt(16.0).pb(32.0);
             if let Some(error) = &s.pages_error {
@@ -1623,8 +1666,13 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
                 Markdown::new(source)
                     .on_task_tx(move |s: &mut State, _, at, on, tx| {
                         if let Some(n) = tasks.iter().position(|t| *t == at) {
-                            let (space, page) = (task_space.clone(), task_page.clone());
-                            s.tick_on_page(space, page, n, tasks.len(), on);
+                            s.tick_on_page(PageTick {
+                                space: task_space.clone(),
+                                page: task_page.clone(),
+                                n,
+                                count: tasks.len(),
+                                on,
+                            });
                             tx.haptic(Haptic::Impact(ImpactStrength::Light));
                         }
                     })
@@ -1939,6 +1987,100 @@ mod tests {
         );
         let waiting: Vec<bool> = todos.iter().map(Todo::waiting).collect();
         assert_eq!(waiting, [false, true]);
+    }
+
+    #[test]
+    fn a_tick_undone_while_it_was_being_sent_stays_undone() {
+        for ticked in [true, false] {
+            let path = scratch("undo");
+            let mut s = init();
+            s.path = Some(path.clone());
+            s.store.todos = vec![on("pg_a", "a", "Milk", !ticked)];
+            let key = s.store.todos[0].key();
+            s.toggle(&key);
+            let sent = s.store.todos.clone();
+            s.toggle(&key);
+            // The server took the first change; its answer comes after the second.
+            let took = |settled| Synced {
+                settled,
+                list: Some(vec![on("pg_a", "a", "Milk", ticked)]),
+                ..Synced::default()
+            };
+            let settled = vec![(sent[0].key(), sent[0].done)];
+            // Or that answer was lost, and only a later list shows it.
+            for synced in [took(settled), took(vec![])] {
+                let mut todos = s.store.todos.clone();
+                merge(&mut todos, synced);
+                assert_eq!(texts(&todos), [("Milk", !ticked)]);
+                assert!(todos[0].waiting(), "the second change still has to go");
+                // Once that's sent too, nothing waits.
+                let settled = vec![(key.clone(), !ticked)];
+                let list = Some(vec![on("pg_a", "a", "Milk", !ticked)]);
+                merge(
+                    &mut todos,
+                    Synced {
+                        settled,
+                        list,
+                        ..Synced::default()
+                    },
+                );
+                assert!(!todos.iter().any(Todo::waiting));
+            }
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn quick_taps_on_a_page_all_count_in_order() {
+        let page = |marks: [&str; 2]| -> Page {
+            let text = format!("- [{}] Bread\n- [{}] Cheese", marks[0], marks[1]);
+            serde_json::from_value(serde_json::json!({
+                "id": "pg", "path": "shopping", "title": "Shopping", "updatedAt": "",
+                "format": "simple", "blocks": [{ "id": "a", "type": "list", "text": text }],
+            }))
+            .unwrap()
+        };
+        let tick = |n, on| PageTick {
+            space: "sp".into(),
+            page: "pg".into(),
+            n,
+            count: 2,
+            on,
+        };
+        let shows = |s: &State| {
+            let Some(Load::Ready(page)) = s.opened.get("pg") else {
+                panic!("no page");
+            };
+            let (source, tasks) = ticked(page, &s.ticks);
+            tasks
+                .iter()
+                .map(|at| source[*at..].starts_with("[x]"))
+                .collect::<Vec<_>>()
+        };
+        let mut s = init();
+        s.session = Session::SignedIn(Arc::new(Api::unreachable()));
+        s.opened.insert("pg".into(), Load::Ready(page([" ", " "])));
+        let taps = |s: &mut State| {
+            s.tick_on_page(tick(0, true));
+            s.tick_on_page(tick(1, true));
+            s.tick_on_page(tick(0, false));
+        };
+        taps(&mut s);
+        assert_eq!(shows(&s), [false, true]);
+        // Each answer brings the page as the server has it by then.
+        for (marks, left) in [(["x", " "], 2), (["x", "x"], 1), ([" ", "x"], 0)] {
+            s.receive(Msg::Ticked("pg".into(), Ok(()), Ok(page(marks))));
+            assert_eq!(shows(&s), [false, true]);
+            assert_eq!(s.ticks.len(), left);
+        }
+
+        // One turned down takes the later ones with it, and says so.
+        s.opened.insert("pg".into(), Load::Ready(page([" ", " "])));
+        taps(&mut s);
+        let refused = Err(api::Error::Conflict("Changed".into()));
+        s.receive(Msg::Ticked("pg".into(), refused, Ok(page([" ", " "]))));
+        assert_eq!(shows(&s), [false, false]);
+        assert!(s.ticks.is_empty() && s.pages_error.is_some());
     }
 
     #[test]

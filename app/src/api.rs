@@ -284,6 +284,16 @@ impl Api {
         }
     }
 
+    /// Signed in to a server that never answers.
+    #[cfg(test)]
+    pub fn unreachable() -> Api {
+        let tokens = Tokens {
+            access: Some(("token".into(), Instant::now() + Duration::from_secs(3600))),
+            refresh: None,
+        };
+        Api::new("http://127.0.0.1:1".into(), "client".into(), tokens)
+    }
+
     fn resource(&self) -> String {
         format!("{}/mcp", self.server)
     }
