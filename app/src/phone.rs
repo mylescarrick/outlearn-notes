@@ -1664,7 +1664,11 @@ fn ask_view(s: &State, k: &Kit) -> El {
     let send = Button::new("Ask")
         .variant(ButtonVariant::Contrast)
         .disabled(s.ask.text.trim().is_empty())
-        .on_press(|s: &mut State| s.ask())
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.ask();
+            // The keyboard would cover the answer and its Undo.
+            tx.blur();
+        })
         .build(&main_action(k))
         .key("ask/send");
     let box_ = col()
@@ -1793,7 +1797,11 @@ fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
             row().w_full().px(MARGIN).child(
                 Button::new(if undoing { "Undoing…" } else { "Undo" })
                     .disabled(s.undoing.is_some())
-                    .on_press(move |s: &mut State| s.undo(id.clone()))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.undo(id.clone());
+                        // Focus would go back to the field, and the keyboard with it.
+                        tx.blur();
+                    })
                     .build(k)
                     .key(format!("undo/{}", ask.id)),
             ),
