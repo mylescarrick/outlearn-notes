@@ -2,8 +2,8 @@
  * Deploys the Worker with the deployment's values, from the environment (the
  * Amp project's environment variables). Refuses to deploy without all of them,
  * so a deploy never ships the local placeholders. Signs in first with the
- * scoped login (scripts/lib/cf.ts); revoke it afterwards with
- * `bun run cf-login -- --logout`.
+ * scoped login (scripts/lib/cf.ts), and leaves it signed in for the next
+ * deploy.
  *
  *   bun run deploy [-- <cf deploy flags>]
  */

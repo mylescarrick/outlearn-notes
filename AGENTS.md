@@ -74,14 +74,13 @@ Adapted from portona-deploy and outlearn26.
   Access, for setting up `/authorize`; `debug` (`--scopes debug`) adds Workers logs and tail.
 - In an orb, `cf-login` prints an `ACTION REQUIRED cloudflare-login` line with a link and code, and
   exits 75. Show the link and code to the user, wait for them to approve, then rerun it.
-- Keep one login for a whole batch of dev work, so Myles approves one code rather than one per
-  deploy. Before asking, work out what the batch needs and sign in once with the smallest scope set
-  that covers all of it: changing sets needs a new approval. Leave it signed in between the batch's
-  deploys, fixes and checks, including while waiting for Myles.
-- Revoke the login when the batch is complete: `bun run cf-login -- --logout`. It's complete when
-  no Cloudflare work is left in what Myles asked for or agreed to do next, when he says so, or
-  before the thread is archived. If you can't tell, ask him. Say in your reply whether the login is
-  still open or revoked.
+- Keep one login for a whole sequence of work, so Myles approves one code rather than one per
+  deploy. Before asking, work out what the sequence needs and sign in once with the smallest scope
+  set that covers all of it: changing sets needs a new approval.
+- Don't revoke the login because a task, deploy or check is finished: Myles often follows with
+  more. Leave it signed in between tasks and while waiting for him. Revoke it
+  (`bun run cf-login -- --logout`) only when he says the work is done or asks you to, or just
+  before the thread is archived. Say in your reply when it's still open, without asking to close it.
 - Myles approving a batch's sign-in also approves its server deploys by hand (`bun run deploy`, and
   the add-only migrations it needs), so don't ask before each one. When you show the code, say what
   the batch will deploy. Deploy only that batch's work, once `bun check` and `bun test` pass, and

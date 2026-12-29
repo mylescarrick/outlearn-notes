@@ -4,7 +4,7 @@
  * CLOUDFLARE_API_TOKEN is removed first, because cf prefers it over the
  * login. Scripts call `ensureCfLogin` first, which signs in when there is no
  * login, when it doesn't cover the chosen scope set, or when it isn't one of
- * the sets below. Revoke the login when the task is done:
+ * the sets below. Keep the login for a whole sequence of work, then revoke it:
  * `bun run cf-login -- --logout`.
  *
  * Adapted from mylescarrick/portona-deploy scripts/lib/cf.ts, itself from

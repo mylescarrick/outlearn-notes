@@ -5,7 +5,7 @@
  *   bun run cf-login                     deploy scopes: Workers, D1, R2, KV and Artifacts
  *   bun run cf-login -- --scopes access  also Cloudflare Access (apps, policies)
  *   bun run cf-login -- --scopes debug   also reading Workers logs
- *   bun run cf-login -- --logout         revoke it when the task is done
+ *   bun run cf-login -- --logout         revoke it when the whole sequence of work is done
  */
 import { parseArgs } from "node:util"
 import { cfLogout, ensureCfLogin, SCOPE_SETS, type ScopeSet } from "./lib/cf"
@@ -33,7 +33,7 @@ if (values.logout) {
     [
       `Signed in to Cloudflare with the ${scopeSet} scopes. Run commands with it as:`,
       "  env -u CLOUDFLARE_API_TOKEN bunx --no-install cf <command>",
-      "Revoke it when done: bun run cf-login -- --logout",
+      "Keep it for the whole sequence of work, then: bun run cf-login -- --logout",
     ].join("\n"),
   )
 }
