@@ -15,7 +15,7 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/spaces/<space>/pages                the Space's page list
 //   POST  /mcp/api/spaces/<space>/pages                create a page {path, title, markdown?}
 //   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
-//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?}
+//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?, path?}
 //   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
 //   POST  /mcp/api/todos                               add one {text, id?, space?, page? | topic?}
 //   PATCH /mcp/api/todos                               tick one {space, page, todo, checked, expect}
@@ -25,6 +25,8 @@ import { CONFLICT } from "./space"
 //   POST  /mcp/api/assistant                           ask your assistant {id, text}
 //   GET   /mcp/api/assistant/<id>                      a request and how it went
 //   POST  /mcp/api/assistant/<id>/undo                 take back a request's changes
+//
+// A `path` moves the page and the pages under it there, before any edits.
 //
 // Writes answer with the page as GET reads it, so the app has the new block
 // IDs. An edit whose `expect` no longer matches its block answers 409.
@@ -68,6 +70,7 @@ const editsBody = z.object({
     .default([]),
   format: z.enum(["simple", "rich"]).optional(),
   force: z.boolean().optional(),
+  path: z.string().optional(),
   message: z.string().max(500).optional(),
 })
 const createBody = z.object({
@@ -177,8 +180,16 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
       case "GET page":
         return Response.json(await ops.readPage(space, page))
       case "PATCH page": {
-        const updated = await ops.updatePage(space, page, strip(await body(editsBody)))
-        return Response.json(await ops.readPage(space, updated.page.id))
+        const { path, ...change } = await body(editsBody)
+        if (path === undefined) {
+          const updated = await ops.updatePage(space, page, strip(change))
+          return Response.json(await ops.readPage(space, updated.page.id))
+        }
+        const { page: moved } = await ops.movePage(space, page, path, change.message)
+        if (change.edits.length > 0 || change.title !== undefined || change.format !== undefined) {
+          await ops.updatePage(space, moved.id, strip(change))
+        }
+        return Response.json(await ops.readPage(space, moved.id))
       }
       case "POST versions":
         return Response.json(await ops.saveVersion(space, (await body(versionBody)).message))
@@ -202,7 +213,7 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     if (message.startsWith(CONFLICT)) return error(409, message)
     if (/^No (page|block|attachment) /.test(message)) return error(404, message)
     if (
-      /^(A page already exists|The page "[^"]*" is archived|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(
+      /^(A page already exists|A page can't move inside itself|The page "[^"]*" is archived|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(
         message,
       )
     )

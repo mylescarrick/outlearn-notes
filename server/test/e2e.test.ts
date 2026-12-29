@@ -467,6 +467,43 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
     "# App edit\n\nFirst, edited.\n\nInserted.\n\nSecond, by an agent.",
   )
 
+  // A `path` moves the page, and the pages under it, into a topic. Its ID
+  // and blocks stay, and edits in the same request land after the move.
+  await api(token, "POST", "spaces/personal/pages", {
+    path: "drafts/app-edit/aside",
+    title: "Aside",
+  })
+  await api(token, "POST", "spaces/personal/pages", { path: "ideas", title: "Ideas" })
+  const moved = await api(token, "PATCH", "spaces/personal/pages/drafts%2Fapp-edit", {
+    path: "ideas/app-edit",
+    title: "App edit, moved",
+  })
+  expect(moved.status).toBe(200)
+  expect(moved.json).toMatchObject({ id: created.json.id, path: "ideas/app-edit" })
+  expect(moved.json.title).toBe("App edit, moved")
+  expect(moved.json.blocks[1].id).toBe(first.id)
+  const paths = (await api(token, "GET", "spaces/personal/pages")).json.pages.map(
+    (p: { path: string }) => p.path,
+  )
+  expect(paths).toContain("ideas/app-edit/aside")
+  expect(paths.filter((p: string) => p.startsWith("drafts/app-edit"))).toEqual([])
+  expect((await api(token, "GET", "spaces/personal/pages/drafts%2Fapp-edit")).status).toBe(404)
+  // Not under one of its own pages, nor onto a page that's there already.
+  const inside = await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, {
+    path: "ideas/app-edit/aside/more",
+  })
+  expect(inside).toMatchObject({
+    status: 400,
+    json: { error: expect.stringContaining("inside itself") },
+  })
+  const clash = await api(token, "PATCH", "spaces/personal/pages/ideas%2Fapp-edit%2Faside", {
+    path: "ideas",
+  })
+  expect(clash).toMatchObject({
+    status: 400,
+    json: { error: expect.stringContaining("already exists") },
+  })
+
   // A viewer can read a Team Space but not write to it.
   const team = (await api(token, "GET", "spaces")).json.find(
     (s: { kind: string }) => s.kind === "team",
@@ -479,6 +516,8 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
     edits: [{ op: "insert", after: null, text: "Sam was here." }],
   })
   expect(refused.status).toBe(403)
+  const move = await api(samToken, "PATCH", `spaces/${team.id}/pages/plan`, { path: "elsewhere" })
+  expect(move.status).toBe(403)
 
   // Images: an upload URL, the upload, then the attachment and its download
   // URL. A viewer can read attachments but not add them.
@@ -510,7 +549,7 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
     (await api(token, "PATCH", `spaces/personal/pages/${created.json.id}`, { edits: "no" })).status,
   ).toBe(400)
   expect(
-    (await api(token, "POST", "spaces/personal/pages", { path: "drafts/app-edit", title: "Again" }))
+    (await api(token, "POST", "spaces/personal/pages", { path: "ideas/app-edit", title: "Again" }))
       .status,
   ).toBe(400)
 

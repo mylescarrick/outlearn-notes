@@ -490,6 +490,10 @@ export class Space extends DurableObject<Env> {
     checkPath(to)
     const plan = () => {
       const row = this.row(ref)
+      // Its subpages move with it, so it can't go under one of them.
+      if (to.startsWith(`${row.path}/`)) {
+        throw new Invalid(`A page can't move inside itself: "${row.path}" to "${to}".`)
+      }
       const rows = this.sql
         .exec<PageRow>(
           "SELECT * FROM pages WHERE archived = ? AND (path = ? OR path LIKE ? || '/%')",

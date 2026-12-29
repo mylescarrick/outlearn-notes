@@ -128,6 +128,46 @@ test("ticks a to-do on a Markdown page, and unticks it on undo", async () => {
   expect(await markdown()).toBe("- [ ] Oil the mower\n- [x] Sweep")
 })
 
+test("links and undo follow pages moved since", async () => {
+  const turn = await ask({
+    calls: [
+      ["add_todo", { text: "Book the hall", new_topic: "Fete" }],
+      ["create_page", { title: "Fete stalls", body: "Cakes." }],
+    ],
+  })
+  // Myles drags both into a topic of his own in the app.
+  await myles.call("create_page", {
+    space: "personal",
+    path: "school",
+    title: "School",
+    markdown: "",
+  })
+  for (const page of ["fete", "fete-stalls"]) {
+    const res = await fetch(`${origin}/mcp/api/spaces/personal/pages/${page}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ path: `school/${page}` }),
+    })
+    expect(res.status).toBe(200)
+  }
+  expect(await todos()).toContainEqual(["Fete", "Book the hall", false])
+  const stalls = (await myles.call("read_page", { space: "personal", page: "school/fete-stalls" }))
+    .json.id
+  expect(await ask({ answer: `See [the stalls](notes:${stalls}).` })).toMatchObject({
+    answer: "See the stalls.",
+    sources: [{ id: stalls, title: "Fete stalls" }],
+  })
+
+  expect(states(await undo(turn))).toEqual([
+    ["todo", "Book the hall", "undone"],
+    ["page", "Fete stalls", "undone"],
+  ])
+  const pages = (await myles.call("list_pages", { space: "personal" })).json.pages
+  expect(pages.map((p: any) => p.path).filter((p: string) => p.startsWith("school"))).toEqual([
+    "school",
+  ])
+})
+
 test("answers link only pages in your own Space, and it can't reach a Team Space", async () => {
   const team = (await myles.call("create_team_space", { name: "Camp team" })).json.id
   const secret = (
