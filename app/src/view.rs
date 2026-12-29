@@ -6,7 +6,7 @@ use rune::{
     Block, Color, Cursor, Cx, Drag, DragPayload, El, Key, Mark, PayloadHoverPhase, PillStyle,
     PointerEvent, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
 };
-use rune_kit::shell::{SidebarRow, SidebarSection, SplitView, Toolbar};
+use rune_kit::shell::{SidebarHeader, SidebarRow, SplitView, Toolbar};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea,
     TextInput, glyphs,
@@ -14,7 +14,7 @@ use rune_kit::{
 
 use crate::slash::Trigger;
 use crate::table::Table;
-use crate::{Editing, Load, Moving, Phase, Run, Segment, State, TableOp};
+use crate::{Editing, Load, Moving, PageDrag, Phase, Run, Segment, State, TableOp};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
@@ -203,25 +203,25 @@ fn sidebar(s: &State, k: &Kit) -> El {
             space.name.clone()
         };
         let id = space.id.clone();
-        let mut section = SidebarSection::new(name)
-            .key(format!("space/{}", space.id))
+        let mut header = SidebarHeader::new(name.clone())
             .collapsed(collapsed)
             .on_toggle(move |s: &mut State, _| s.toggle_space(&id));
         if space.role != "viewer" {
             let id = space.id.clone();
-            section = section.action(
+            header = header.action(
                 add_button(k, "New topic")
                     .on_press(move |s: &mut State| s.start_naming(&id, None))
                     .build(k)
                     .key(format!("new-topic/{}", space.id)),
             );
         }
+        let mut rows = Vec::new();
         let naming = s.naming.as_ref().filter(|n| n.space == space.id);
         match s.pages.get(&space.id) {
             Some(Load::Ready(pages)) => {
-                section = section.count(pages.len());
+                header = header.count(pages.len());
                 if pages.is_empty() {
-                    section = section.row(note("No pages.", k));
+                    rows.push(note("No pages.", k));
                 }
                 // By path segment, so `a/b` follows `a` even when `a-c` exists
                 // (the server sorts by the whole path, where `-` comes before `/`).
@@ -259,27 +259,86 @@ fn sidebar(s: &State, k: &Kit) -> El {
                                 .key(format!("new-inside/{}", page.id)),
                         );
                     }
-                    section =
-                        section.row(row.build(k).key(format!("page/{}/{}", space.id, page.id)));
+                    let mut row = page_target(
+                        s,
+                        row.build(k).key(format!("page/{}/{}", space.id, page.id)),
+                        &space.id,
+                        Some(&page.id),
+                        k,
+                    );
+                    if space.role != "viewer" {
+                        row = row
+                            .drag_payload(PageDrag {
+                                space: space.id.clone(),
+                                id: page.id.clone(),
+                                path: page.path.clone(),
+                            })
+                            .drag_preview_label(page.title.clone())
+                            .on_payload_drag_end(|s: &mut State, _, _| s.page_drop = None);
+                    }
+                    rows.push(row);
                     // A page named under another shows after it and the pages
                     // already under it.
                     if let Some(n) = naming.filter(|_| Some(i) == naming_after) {
                         let parent_depth =
                             n.parent.as_deref().map_or(0, |p| p.matches('/').count());
-                        section = section.row(naming_row(n, (parent_depth + 1).min(7) as u8, k));
+                        rows.push(naming_row(n, (parent_depth + 1).min(7) as u8, k));
                     }
                 }
                 if let Some(n) = naming.filter(|n| n.parent.is_none()) {
-                    section = section.row(naming_row(n, 0, k));
+                    rows.push(naming_row(n, 0, k));
                 }
             }
-            Some(Load::Failed(error)) => section = section.row(note(error, k)),
-            _ => section = section.row(note("Loading pages…", k)),
+            Some(Load::Failed(error)) => rows.push(note(error, k)),
+            _ => rows.push(note("Loading pages…", k)),
         }
-        list = list.section(section);
+        // rune-kit's `SidebarSection`, with a header that takes pages
+        // dragged to the top of the Space.
+        let header = page_target(s, header.build(k), &space.id, None, k);
+        let mut section = col()
+            .key(format!("space/{}", space.id))
+            .role("group")
+            .label(name)
+            .w_full()
+            .gap(2.0)
+            .motion(k.motion.disclosure)
+            .child(header.sticky_top(0.0));
+        if !collapsed {
+            section = section.children(rows);
+        }
+        list = list.child(section);
     }
     let _ = c;
     list.build(k)
+}
+
+/// Makes `e` take a page dragged in `space`'s sidebar, to move inside the
+/// page `target` (`None`: to the top), outlined while one would land there.
+/// Pages that can't go there pass it by.
+fn page_target(s: &State, e: El, space: &str, target: Option<&str>, k: &Kit) -> El {
+    let here = Some((space.to_string(), target.map(String::from)));
+    let e = if s.page_drop == here {
+        e.border(1.5, k.c.text_accent)
+    } else {
+        e
+    };
+    let (accepts, hover) = (here.clone(), here.clone());
+    e.accepts_payload(move |s: &State, p: &DragPayload| {
+        let (space, target) = accepts.as_ref().unwrap();
+        p.downcast_ref::<PageDrag>()
+            .is_some_and(|d| s.page_move_path(d, space, target.as_deref()).is_some())
+    })
+    .on_payload_hover(move |s: &mut State, h, _| {
+        if h.phase() != PayloadHoverPhase::Leave {
+            s.page_drop = hover.clone();
+        } else if s.page_drop == hover {
+            s.page_drop = None;
+        }
+    })
+    .on_payload_drop_as(move |s: &mut State, d: &PageDrag, _, _| {
+        let (space, target) = here.as_ref().unwrap();
+        s.move_page(d, space, target.as_deref());
+    })
 }
 
 fn add_button(_: &Kit, label: &str) -> IconButton {

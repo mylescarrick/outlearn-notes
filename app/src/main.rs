@@ -92,6 +92,8 @@ enum Msg {
         result: Result<Page, api::Error>,
     },
     Created(String, Result<Page, api::Error>),
+    /// A page moved in the sidebar: its Space, its path before, and the page.
+    Moved(String, String, Result<Page, api::Error>),
     /// An attachment's bytes, by its source as written (`att:<id>`).
     Attachment(String, Result<Vec<u8>, api::Error>),
     Uploaded {
@@ -208,6 +210,15 @@ pub struct Naming {
     pub edit: TextEdit,
 }
 
+/// A page dragged in the sidebar: dropped on another page it moves inside
+/// it, and dropped on its Space's header it moves to the top. The pages
+/// under it go with it.
+pub struct PageDrag {
+    pub space: String,
+    pub id: String,
+    pub path: String,
+}
+
 /// A page path segment for `name`: lowercase letters and digits joined by
 /// single hyphens (`spec/page-format.md`), unlike any in `taken`.
 fn slug(name: &str, taken: &HashSet<&str>, parent: Option<&str>) -> String {
@@ -294,6 +305,9 @@ pub struct State {
     pub table_due: Option<TableDue>,
     /// The table whose cell was focused last; it shows its controls.
     pub table_active: Option<String>,
+    /// Where a dragged page would go: a Space, and the page it would go
+    /// inside (`None`: the top of the Space).
+    pub page_drop: Option<(String, Option<String>)>,
     /// Where a dragged block would land: a segment, and whether below it.
     pub drop_hint: Option<(usize, bool)>,
     /// A text block's grip under the pointer (its run, y and line height):
@@ -358,6 +372,7 @@ fn init() -> State {
         queued: Vec::new(),
         table_due: None,
         table_active: None,
+        page_drop: None,
         drop_hint: None,
         grip_held: None,
         notice: None,
@@ -1811,6 +1826,63 @@ impl State {
         });
     }
 
+    /// The path `drag` gets dropped on the page `target` in `space` (`None`:
+    /// the top), or `None` when it can't go there: another Space, itself or
+    /// a page under it, where it is already, or deeper than paths go.
+    pub fn page_move_path(
+        &self,
+        drag: &PageDrag,
+        space: &str,
+        target: Option<&str>,
+    ) -> Option<String> {
+        if drag.space != space || !self.can_edit_in(space) {
+            return None;
+        }
+        let Some(Load::Ready(pages)) = self.pages.get(space) else {
+            return None;
+        };
+        let parent = match target {
+            Some(id) => Some(pages.iter().find(|p| p.id == id)?.path.as_str()),
+            None => None,
+        };
+        let inside = format!("{}/", drag.path);
+        let under = |path: &str| path == drag.path || path.starts_with(&inside);
+        if parent.is_some_and(under) || parent == drag.path.rsplit_once('/').map(|(p, _)| p) {
+            return None;
+        }
+        // Paths go 8 deep, and the pages under it keep their depth below it.
+        let depth = |path: &str| path.split('/').count();
+        let below = pages
+            .iter()
+            .filter(|p| under(&p.path))
+            .map(|p| depth(&p.path) - depth(&drag.path))
+            .max()
+            .unwrap_or(0);
+        if parent.map_or(0, depth) + 1 + below > 8 {
+            return None;
+        }
+        let taken: HashSet<&str> = pages
+            .iter()
+            .map(|p| p.path.as_str())
+            .filter(|p| !under(p))
+            .collect();
+        let name = drag.path.rsplit('/').next().unwrap_or(&drag.path);
+        Some(slug(name, &taken, parent))
+    }
+
+    /// Moves a dragged page inside `target` (`None`: to the top of `space`).
+    pub fn move_page(&mut self, drag: &PageDrag, space: &str, target: Option<&str>) {
+        self.page_drop = None;
+        let Some(path) = self.page_move_path(drag, space, target) else {
+            return;
+        };
+        let (space, page, from) = (space.to_string(), drag.id.clone(), drag.path.clone());
+        self.call(move |api| {
+            let result = api.move_page(&space, &page, &path);
+            Msg::Moved(space, from, result)
+        });
+    }
+
     pub fn toggle_space(&mut self, space: &str) {
         if !self.collapsed.remove(space) {
             self.collapsed.insert(space.to_string());
@@ -2023,6 +2095,26 @@ impl State {
                 self.creating = false;
                 if let Some(message) = self.failed(error) {
                     self.notice = Some(format!("Couldn't create a page: {message}"));
+                }
+            }
+            Msg::Moved(space, from, result) => {
+                self.load_pages(space.clone());
+                match result {
+                    // The page shown moved if it or a page above it did.
+                    Ok(moved) => {
+                        if let Some(Load::Ready(page)) = &mut self.page
+                            && self.selected.as_ref().is_some_and(|(sp, _)| sp == &space)
+                            && let Some(rest) = page.path.strip_prefix(&from)
+                            && (rest.is_empty() || rest.starts_with('/'))
+                        {
+                            page.path = format!("{}{rest}", moved.path);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice = Some(format!("Couldn't move the page: {message}"));
+                        }
+                    }
                 }
             }
             Msg::Attachment(src, Ok(bytes)) => {
@@ -2972,6 +3064,106 @@ mod tests {
         press(&mut rt, rune::Key::Enter);
         assert!(rt.state.naming.is_none());
         assert!(rt.state.creating, "the page is being created");
+    }
+
+    #[test]
+    fn pages_drag_into_topics_and_to_the_top_of_their_space() {
+        let mut state = state("owner");
+        if let Some(Load::Ready(pages)) = state.pages.get_mut("sp_personal") {
+            for (id, path) in [
+                ("pg_clash", "welcome/imported"),
+                ("pg_deep", "a/b/c/d/e/f/g"),
+            ] {
+                pages.push(PageSummary {
+                    id: id.into(),
+                    path: path.into(),
+                    title: path.into(),
+                });
+            }
+        }
+        let drag = |id: &str, path: &str| PageDrag {
+            space: "sp_personal".into(),
+            id: id.into(),
+            path: path.into(),
+        };
+        let (app, imported, welcome) = (
+            drag("pg_3k9x2m7q", "notes-app"),
+            drag("pg_a1b2c3d4", "notes-app/imported"),
+            drag("pg_00000000", "welcome"),
+        );
+        let to = |s: &State, d: &PageDrag, target: Option<&str>| {
+            s.page_move_path(d, "sp_personal", target)
+        };
+        // Into a topic, keeping its name unless that's taken there.
+        assert_eq!(
+            to(&state, &app, Some("pg_00000000")).as_deref(),
+            Some("welcome/notes-app")
+        );
+        assert_eq!(
+            to(&state, &imported, Some("pg_00000000")).as_deref(),
+            Some("welcome/imported-2")
+        );
+        assert_eq!(to(&state, &imported, None).as_deref(), Some("imported"));
+        // Not into itself or a page under it, nor where it is already.
+        assert_eq!(to(&state, &app, Some("pg_3k9x2m7q")), None);
+        assert_eq!(to(&state, &app, Some("pg_a1b2c3d4")), None);
+        assert_eq!(to(&state, &imported, Some("pg_3k9x2m7q")), None);
+        assert_eq!(to(&state, &welcome, None), None);
+        // Paths go 8 deep, counting the pages that come along.
+        assert_eq!(
+            to(&state, &imported, Some("pg_deep")).as_deref(),
+            Some("a/b/c/d/e/f/g/imported")
+        );
+        assert_eq!(
+            to(&state, &welcome, Some("pg_deep")),
+            None,
+            "welcome/imported would be 9 deep"
+        );
+        // Only within its own Space, and only for an editor.
+        assert_eq!(
+            state.page_move_path(&welcome, "sp_team", Some("pg_zz99yy88")),
+            None
+        );
+
+        let mut rt = runtime_of(state);
+        let row = |id: &str| format!("page/sp_personal/{id}");
+        let drag_to = |rt: &mut Runtime<State>, from: (f32, f32), to: (f32, f32)| {
+            for step in 1..=10 {
+                let f = step as f32 / 10.0;
+                rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        // Imported's row, over Welcome: Welcome is outlined.
+        let start = rt.find(&row("pg_a1b2c3d4")).unwrap();
+        rt.pointer_down(start.0, start.1);
+        let over = rt.find(&row("pg_00000000")).unwrap();
+        drag_to(&mut rt, start, over);
+        assert_eq!(
+            rt.state.page_drop,
+            Some(("sp_personal".into(), Some("pg_00000000".into())))
+        );
+        // Over Notes app, where it is already, nothing is.
+        let parent = rt.find(&row("pg_3k9x2m7q")).unwrap();
+        drag_to(&mut rt, over, parent);
+        assert_eq!(rt.state.page_drop, None);
+        // Over the Space's header: to the top.
+        let (bx, by) = rt.find("new-topic/sp_personal").unwrap();
+        drag_to(&mut rt, parent, (bx - 80.0, by));
+        assert_eq!(rt.state.page_drop, Some(("sp_personal".into(), None)));
+        // The other Space's pages don't take it.
+        let team = rt.find("page/sp_team/pg_zz99yy88").unwrap();
+        drag_to(&mut rt, (bx - 80.0, by), team);
+        assert_eq!(rt.state.page_drop, None);
+        rt.pointer_up(team.0, team.1);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.page_drop, None);
+        // A click without a drag still opens the page.
+        tap(&mut rt, &row("pg_00000000"));
+        assert_eq!(
+            rt.state.selected,
+            Some(("sp_personal".into(), "pg_00000000".into()))
+        );
     }
 
     #[test]

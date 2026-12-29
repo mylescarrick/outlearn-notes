@@ -631,6 +631,14 @@ impl Api {
         self.call(&format!("spaces/{space}/pages"), Some(("POST", body)))
     }
 
+    /// Moves a page, and the pages under it, to `path` in its Space.
+    pub fn move_page(&self, space: &str, page: &str, path: &str) -> Result<Page> {
+        self.call(
+            &format!("spaces/{space}/pages/{page}"),
+            Some(("PATCH", serde_json::json!({ "path": path }))),
+        )
+    }
+
     /// Converts a page to `simple` or `rich`. Without `force`, the server
     /// refuses a conversion to simple that would lose formatting.
     pub fn convert(&self, space: &str, page: &str, to: &str, force: bool) -> Result<Page> {
