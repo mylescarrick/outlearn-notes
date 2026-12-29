@@ -18,7 +18,13 @@ const api = async (method: string, path = "", body?: unknown, auth = token) => {
   })
   return { status: res.status, json: (await res.json()) as any }
 }
-type Script = { calls?: Array<[string, object]>; answer?: string; fail?: boolean; wait?: number }
+type Script = {
+  calls?: Array<[string, object]>
+  answer?: string
+  fail?: boolean
+  wait?: number
+  heard?: boolean
+}
 let asked = 0
 const newId = () => `ask${String(++asked).padStart(9, "0")}`
 const ask = async (script: Script, id = newId()) =>
@@ -98,6 +104,16 @@ test("undo keeps what has been changed since", async () => {
     ["todo", "Left alone", "undone"],
     ["page", "Camp ideas", "kept"],
   ])
+  // The assistant is told what was undone, once however often it's pressed.
+  await undo(turn)
+  const heard: string = (await ask({ heard: true })).answer
+  expect(heard.split("[From the app]").at(-1)).toEndWith(
+    `.
+- Not undone, because it has changed since: adding "Ticked since" on To-dos
+- Undone: adding "Left alone" on To-dos
+- Not undone, because it has changed since: creating the page "Camp ideas"`,
+  )
+  expect(heard.split('adding "Left alone"')).toHaveLength(2)
   expect((await todos()).map((t: any) => t[1])).toEqual(["Mine", "Ticked since"])
   expect(
     (await myles.call("read_page", { space: "personal", page: "camp-ideas" })).json.markdown,

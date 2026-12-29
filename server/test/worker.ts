@@ -39,7 +39,8 @@ for (const file of new Glob("**/*.js").scanSync(`${out}/bundle`)) {
 
 // Stands in for Workers AI: a request to the assistant is its own script, as
 // JSON {calls: [[tool, args]…], answer}. It makes those tool calls one at a
-// time, then answers. `{fail: true}` is refused.
+// time, then answers. `{fail: true}` is refused, and `{heard: true}` answers
+// with what the person and the app have said in the conversation so far.
 const FAKE_AI = `
 import { WorkerEntrypoint } from "cloudflare:workers"
 const text = (c) => typeof c === "string" ? c : c.map((p) => p.text ?? "").join("")
@@ -55,7 +56,9 @@ export class FakeAI extends WorkerEntrypoint {
     const delta = call
       ? { role: "assistant", tool_calls: [{ index: 0, id: "call-" + at + "-" + done, type: "function",
           function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }
-      : { role: "assistant", content: script.answer ?? "Done." }
+      : { role: "assistant", content: script.heard
+          ? input.messages.slice(0, at).filter((m) => m.role === "user").map((m) => text(m.content)).join("\\n")
+          : script.answer ?? "Done." }
     const chunks = [{ delta, index: 0 }, { delta: {}, index: 0, finish_reason: call ? "tool_calls" : "stop" }]
     const body = chunks.map((c) => "data: " + JSON.stringify({ id: "x", model, object: "chat.completion.chunk", choices: [c] }) + "\\n\\n").join("") + "data: [DONE]\\n\\n"
     return new Response(body, { headers: { "content-type": "text/event-stream" } })
