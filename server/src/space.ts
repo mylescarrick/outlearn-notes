@@ -73,6 +73,7 @@ export type PageSummary = {
   title: string
   archived: boolean
   updatedAt: string
+  updatedBy: string
 }
 
 // Where a to-do added without a page or topic goes.
@@ -295,6 +296,7 @@ export class Space extends DurableObject<Env> {
         title: row.title,
         archived: row.archived === 1,
         updatedAt: row.updated_at,
+        updatedBy: row.updated_by,
       }))
   }
 

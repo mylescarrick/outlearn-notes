@@ -12,10 +12,10 @@ import { CONFLICT } from "./space"
 //
 //   GET   /mcp/api/me                                  the signed-in user
 //   GET   /mcp/api/spaces                              Spaces, with the caller's role
-//   GET   /mcp/api/spaces/<space>/pages                the Space's page list
+//   GET   /mcp/api/spaces/<space>/pages                the Space's page list (?archived=1: and archived ones)
 //   POST  /mcp/api/spaces/<space>/pages                create a page {path, title, markdown?}
 //   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
-//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?, path?}
+//   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?, path?, archived?}
 //   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
 //   POST  /mcp/api/todos                               add one {text, id?, space?, page? | topic?}
 //   PATCH /mcp/api/todos                               tick one {space, page, todo, checked, expect}
@@ -27,6 +27,8 @@ import { CONFLICT } from "./space"
 //   POST  /mcp/api/assistant/<id>/undo                 take back a request's changes
 //
 // A `path` moves the page and the pages under it there, before any edits.
+// `archived` archives it with the pages under it, or restores it with the
+// pages archived with it, after them.
 //
 // Writes answer with the page as GET reads it, so the app has the new block
 // IDs. An edit whose `expect` no longer matches its block answers 409.
@@ -71,6 +73,7 @@ const editsBody = z.object({
   format: z.enum(["simple", "rich"]).optional(),
   force: z.boolean().optional(),
   path: z.string().optional(),
+  archived: z.boolean().optional(),
   message: z.string().max(500).optional(),
 })
 const createBody = z.object({
@@ -171,8 +174,10 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
         const { space, page, todo, checked, expect } = await body(setTodoBody)
         return Response.json(await ops.setTodo(space, page, todo, checked, expect))
       }
-      case "GET pages":
-        return Response.json(await ops.listPages(space))
+      case "GET pages": {
+        const archived = new URL(request.url).searchParams.get("archived") === "1"
+        return Response.json(await ops.listPages(space, archived))
+      }
       case "POST pages": {
         const created = await ops.createPage(space, strip(await body(createBody)))
         return Response.json(await ops.readPage(space, created.page.id), { status: 201 })
@@ -180,16 +185,19 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
       case "GET page":
         return Response.json(await ops.readPage(space, page))
       case "PATCH page": {
-        const { path, ...change } = await body(editsBody)
-        if (path === undefined) {
-          const updated = await ops.updatePage(space, page, strip(change))
-          return Response.json(await ops.readPage(space, updated.page.id))
+        const { path, archived, ...change } = await body(editsBody)
+        let id = page
+        if (path !== undefined) id = (await ops.movePage(space, page, path, change.message)).page.id
+        if (
+          (path === undefined && archived === undefined) ||
+          change.edits.length > 0 ||
+          change.title !== undefined ||
+          change.format !== undefined
+        ) {
+          id = (await ops.updatePage(space, id, strip(change))).page.id
         }
-        const { page: moved } = await ops.movePage(space, page, path, change.message)
-        if (change.edits.length > 0 || change.title !== undefined || change.format !== undefined) {
-          await ops.updatePage(space, moved.id, strip(change))
-        }
-        return Response.json(await ops.readPage(space, moved.id))
+        if (archived !== undefined) await ops.archivePage(space, id, archived, change.message)
+        return Response.json(await ops.readPage(space, id))
       }
       case "POST versions":
         return Response.json(await ops.saveVersion(space, (await body(versionBody)).message))

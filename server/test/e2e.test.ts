@@ -876,8 +876,15 @@ test("topics: rename moves them with their pages; archive and restore take their
     path: "year-9-camp-2",
   })
 
+  // The app lists archived pages when asked, and restores over its API too.
+  const all = (await api("GET", "pages?archived=1")).json.pages
+  expect(all.find((p: any) => p.id === topic.id)).toMatchObject({
+    archived: true,
+    updatedBy: "myles",
+  })
+  expect((await api("GET", "pages")).json.pages.some((p: any) => p.archived)).toBe(false)
   // Restoring brings back the topic and its subpage, not the page archived before.
-  await myles.call("archive_page", { space: "personal", page: topic.id, archived: false })
+  expect((await api("PATCH", `pages/${topic.id}`, { archived: false })).json.archived).toBe(false)
   expect((await api("GET", `pages/${sub.id}`)).json).toMatchObject({
     archived: false,
     path: "year-9-camp/menu",
