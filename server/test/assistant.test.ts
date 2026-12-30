@@ -184,6 +184,48 @@ test("links and undo follow pages moved since", async () => {
   ])
 })
 
+test("undo leaves topics you've renamed, archived or filled alone", async () => {
+  const patch = (page: string, body: object) =>
+    fetch(`${origin}/mcp/api/spaces/personal/pages/${page}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  const page = async (ref: string) =>
+    (await myles.call("read_page", { space: "personal", page: ref })).json
+  const turn = await ask({
+    calls: [
+      ["add_todo", { text: "Hire the urn", new_topic: "Trivia night" }],
+      ["add_todo", { text: "Price the cupcakes", new_topic: "Bake sale" }],
+      ["create_page", { title: "Stall roster", body: "Sam: 9am." }],
+    ],
+  })
+  // Myles renames one topic with its path, archives another, and files a
+  // page under the page the assistant made.
+  const trivia = (await page("trivia-night")).id
+  expect((await patch(trivia, { path: "quiz-night", title: "Quiz night" })).status).toBe(200)
+  await myles.call("archive_page", { space: "personal", page: "bake-sale" })
+  const roster = await page("stall-roster")
+  await myles.call("create_page", {
+    space: "personal",
+    path: "stall-roster/week-two",
+    title: "Week two",
+    markdown: "",
+  })
+
+  expect(states(await undo(turn))).toEqual([
+    ["todo", "Hire the urn", "undone"],
+    ["todo", "Price the cupcakes", "undone"],
+    // Archiving it would take Week two too.
+    ["page", "Stall roster", "kept"],
+  ])
+  // The renamed topic stays, now empty; the roster stays with its page under it.
+  expect(await page(trivia)).toMatchObject({ path: "quiz-night", archived: false })
+  expect((await page(roster.id)).archived).toBe(false)
+  expect((await page("stall-roster/week-two")).archived).toBe(false)
+  expect(await todos()).not.toContainEqual(expect.arrayContaining(["Hire the urn"]))
+})
+
 test("answers link only pages in your own Space, and it can't reach a Team Space", async () => {
   const team = (await myles.call("create_team_space", { name: "Camp team" })).json.id
   const secret = (

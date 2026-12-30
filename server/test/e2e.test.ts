@@ -820,3 +820,74 @@ test("to-dos: added once, listed by Space and page, ticked on their page", async
   expect(await repo.file("pages/to-dos.json")).toContain('"checked":true')
   expect(await repo.file("pages/to-dos.md")).toContain("- [x] Renew passport")
 })
+
+test("topics: rename moves them with their pages; archive and restore take their pages", async () => {
+  const token = await signIn(origin)
+  const api = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${origin}/mcp/api/spaces/personal/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? null : JSON.stringify(body),
+    })
+    return { status: res.status, json: (await res.json()) as any }
+  }
+  const make = async (path: string, title: string, markdown: string, format = "rich") =>
+    (await api("POST", "pages", { path, title, markdown, format })).json
+  const topic = await make("camp", "Camp", "# Camp\n\n- [ ] Book the bus")
+  const sub = await make("camp/menu", "Menu", "# Menu\n\n- [ ] Order bread", "simple")
+  // Archived on its own before: it stays archived when the topic comes back.
+  const old = await make("camp/old", "Old", "- [ ] Old job")
+  await myles.call("archive_page", { space: "personal", page: old.id })
+  await make("camping", "Camping", "")
+  const paths = async () =>
+    (await api("GET", "pages")).json.pages
+      .map((p: any) => p.path)
+      .filter((p: string) => p.startsWith("camp"))
+  const todos = async () =>
+    ((await myles.call("list_todos", { space: "personal" })).json[0]?.pages ?? [])
+      .flatMap((p: any) => p.todos.map((t: any) => t.text))
+      .filter((t: string) => ["Book the bus", "Order bread", "Old job"].includes(t))
+
+  // Renaming to a name that's taken is refused; the app picks a free one.
+  const taken = await api("PATCH", `pages/${topic.id}`, { path: "camping", title: "Camping" })
+  expect(taken).toMatchObject({
+    status: 400,
+    json: { error: expect.stringContaining("already exists") },
+  })
+  const renamed = await api("PATCH", `pages/${topic.id}`, {
+    path: "year-9-camp",
+    title: "Year 9 camp",
+  })
+  expect(renamed.json).toMatchObject({ id: topic.id, path: "year-9-camp", title: "Year 9 camp" })
+  // Its heading follows the title, and its subpage moved with it.
+  expect(renamed.json.blocks[0]).toMatchObject({ type: "heading", text: "Year 9 camp", rev: 2 })
+  expect((await api("GET", `pages/${sub.id}`)).json.path).toBe("year-9-camp/menu")
+  expect(await paths()).toEqual(["camping"])
+
+  // Archiving the topic takes its subpage and their to-dos off the lists.
+  await myles.call("archive_page", { space: "personal", page: topic.id })
+  expect((await api("GET", `pages/${sub.id}`)).json.archived).toBe(true)
+  expect(await todos()).toEqual([])
+  // A new topic of the same name, archived too, gets a free archive path.
+  const again = await make("year-9-camp", "Year 9 camp", "")
+  await myles.call("archive_page", { space: "personal", page: again.id })
+  expect((await api("GET", `pages/${again.id}`)).json).toMatchObject({
+    archived: true,
+    path: "year-9-camp-2",
+  })
+
+  // Restoring brings back the topic and its subpage, not the page archived before.
+  await myles.call("archive_page", { space: "personal", page: topic.id, archived: false })
+  expect((await api("GET", `pages/${sub.id}`)).json).toMatchObject({
+    archived: false,
+    path: "year-9-camp/menu",
+  })
+  expect((await api("GET", `pages/${old.id}`)).json.archived).toBe(true)
+  expect((await todos()).sort()).toEqual(["Book the bus", "Order bread"])
+  // The second one comes back beside it, under its old name with "-2".
+  await myles.call("archive_page", { space: "personal", page: again.id, archived: false })
+  expect((await api("GET", `pages/${again.id}`)).json).toMatchObject({
+    archived: false,
+    path: "year-9-camp-2",
+  })
+})

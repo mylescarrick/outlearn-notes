@@ -13,7 +13,7 @@ import { PiHarness } from "agents/harness/pi"
 import { Lifecycle } from "agents/lifecycle"
 import { createAI } from "agents/models/pi-ai"
 import type { UserProps } from "./env"
-import { randomId, slugOf } from "./format"
+import { slugOf } from "./format"
 import { type Operations, operations } from "./ops"
 
 // One person's assistant: Pi (the Agents SDK's PiHarness) with six tools over
@@ -236,8 +236,7 @@ export class Assistant extends DurableObject<Env> {
         const now = await ops.readPage(SPACE, change.page.id)
         if (now.archived) return true
         if (now.source !== change.source) return false
-        await this.putAway(ops, now)
-        return true
+        return await this.putAway(ops, now)
       }
       const { block, rev, expect } = change
       await ops.updatePage(SPACE, change.page.id, {
@@ -246,7 +245,8 @@ export class Assistant extends DurableObject<Env> {
       })
       if (change.newPage) {
         const now = await ops.readPage(SPACE, change.page.id)
-        if (now.blocks.length === 0) await this.putAway(ops, now)
+        // Not once it's been renamed: it's the person's topic now.
+        if (now.blocks.length === 0 && now.title === change.page.title) await this.putAway(ops, now)
       }
       return true
     } catch (e) {
@@ -255,14 +255,13 @@ export class Assistant extends DurableObject<Env> {
     }
   }
 
-  // Archives a page the assistant made. An archived page may already have its
-  // path, from an earlier undo.
+  // Archives a page the assistant made, unless pages have been put under it
+  // since: archiving would take them too. Archiving finds a free path itself.
   private async putAway(ops: Operations, page: { id: string; path: string }) {
-    const { pages } = await ops.listPages(SPACE, true)
-    if (pages.some((p) => p.archived && p.path === page.path)) {
-      await ops.movePage(SPACE, page.id, `${page.path}-${randomId(4)}`)
-    }
+    const { pages } = await ops.listPages(SPACE)
+    if (pages.some((p) => p.path.startsWith(`${page.path}/`))) return false
     await ops.archivePage(SPACE, page.id, true)
+    return true
   }
 
   // ── Internals ──

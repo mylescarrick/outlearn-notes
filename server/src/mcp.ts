@@ -231,7 +231,7 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     "archive_page",
     {
       description:
-        "Archive a page (hide it from list_pages and search), or unarchive it with archived: false. History is kept.",
+        "Archive a page with the pages under it (hiding them from list_pages, search and to-dos), or unarchive it with archived: false, which brings back the pages archived with it. Either goes to a free path if its own is taken. History is kept.",
       inputSchema: z.object({ space, page, archived: z.boolean().default(true), message }),
       annotations: writes,
     },

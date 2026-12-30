@@ -169,6 +169,14 @@ export class Space extends DurableObject<Env> {
           updated_by TEXT NOT NULL
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(page_id UNINDEXED, title, body);
+        -- The pages archived with a topic, so restoring it brings back those
+        -- and not pages archived under it before. \`path\` is the topic's own
+        -- path before archiving, kept on its row.
+        CREATE TABLE IF NOT EXISTS archived_with (
+          page_id TEXT PRIMARY KEY,
+          topic TEXT NOT NULL,
+          path TEXT
+        );
         CREATE TABLE IF NOT EXISTS pending (
           author_id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
@@ -454,6 +462,25 @@ export class Space extends DurableObject<Env> {
         }
         for (const edit of input.edits ?? []) applyEdit(page, edit)
       }
+      // A page headed by its title keeps the heading in step when renamed
+      // (unless the edits already changed it).
+      if (input.title !== undefined && input.title !== before.title) {
+        const first = page.blocks[0]
+        if (isRich(page)) {
+          const b = first as RichBlock | undefined
+          if (
+            b?.type === "heading" &&
+            b.level === 1 &&
+            b.text === before.title &&
+            !(b as { marks?: Array<unknown> }).marks?.length
+          ) {
+            b.text = input.title
+            b.rev += 1
+          }
+        } else if (first && (first as Block).text === `# ${before.title}`) {
+          ;(first as Block).text = `# ${input.title}`
+        }
+      }
       this.putPage(page, row.path, row.archived === 1, actor)
       return { pageId: row.id, notes, ...measure(before, page) }
     })
@@ -538,31 +565,91 @@ export class Space extends DurableObject<Env> {
     })
   }
 
+  // Archives a page with the pages under it, or brings it back with the
+  // pages archived with it. Either goes to a free path, with "-2" and so on
+  // after the page's name, when its own is taken.
   setArchived(actor: Actor, ref: string, archived: boolean, message?: string) {
-    const row = this.row(ref)
-    const file = fileFor(row.path, archived, row.file.endsWith(".json"))
     const verb = archived ? "Archive" : "Unarchive"
-    return this.edit(
-      actor,
-      [...filesOf(row.file), ...filesOf(file)],
-      message ?? `${verb} ${row.path}`,
-      () => {
-        const current = this.row(row.id)
-        if ((current.archived === 1) === archived) return { pageId: row.id, blocks: 0, bytes: 0 }
-        if (this.sql.exec("SELECT 1 FROM pages WHERE file = ?", file).toArray().length > 0) {
-          throw new Invalid(`A page already exists at "${row.path}"; move one of them first.`)
-        }
+    const plan = () => {
+      const row = this.row(ref)
+      if ((row.archived === 1) === archived)
+        return { row, to: row.path, rows: [] as Array<PageRow> }
+      const rows = archived
+        ? this.sql
+            .exec<PageRow>(
+              "SELECT * FROM pages WHERE archived = 0 AND (path = ? OR path LIKE ? || '/%')",
+              row.path,
+              row.path,
+            )
+            .toArray()
+        : [
+            row,
+            ...this.sql
+              .exec<PageRow>(
+                `SELECT p.* FROM pages p JOIN archived_with a ON a.page_id = p.id
+                 WHERE a.topic = ? AND p.id != ? AND p.archived = 1 AND p.path LIKE ? || '/%'`,
+                row.id,
+                row.id,
+                row.path,
+              )
+              .toArray(),
+          ]
+      const stored = this.sql
+        .exec<{ path: string | null }>("SELECT path FROM archived_with WHERE page_id = ?", row.id)
+        .toArray()[0]?.path
+      const base = (!archived && stored) || row.path
+      const free = (root: string) =>
+        rows.every((r) => {
+          const file = fileFor(
+            root + r.path.slice(row.path.length),
+            archived,
+            r.file.endsWith(".json"),
+          )
+          const clash = this.sql
+            .exec<{ id: string }>("SELECT id FROM pages WHERE file = ?", file)
+            .toArray()[0]
+          return !clash || rows.some((x) => x.id === clash.id)
+        })
+      let to = base
+      for (let n = 2; !free(to); n++) to = `${base}-${n}`
+      checkPath(to)
+      return { row, to, rows }
+    }
+    const first = plan()
+    const files = first.rows.flatMap((r) => [
+      ...filesOf(r.file),
+      ...filesOf(
+        fileFor(first.to + r.path.slice(first.row.path.length), archived, r.file.endsWith(".json")),
+      ),
+    ])
+    return this.edit(actor, files, message ?? `${verb} ${first.row.path}`, () => {
+      const { row, to, rows } = plan()
+      for (const r of rows) this.sql.exec("UPDATE pages SET file = '~' || id WHERE id = ?", r.id)
+      for (const r of rows) {
+        const path = to + r.path.slice(row.path.length)
         this.sql.exec(
-          "UPDATE pages SET archived = ?, file = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+          "UPDATE pages SET archived = ?, path = ?, file = ?, updated_at = ?, updated_by = ? WHERE id = ?",
           archived ? 1 : 0,
-          file,
+          path,
+          fileFor(path, archived, r.file.endsWith(".json")),
           now(),
           actor.name,
-          row.id,
+          r.id,
         )
-        return { pageId: row.id, blocks: 1, bytes: 0 }
-      },
-    )
+        if (archived) {
+          this.sql.exec(
+            "INSERT OR REPLACE INTO archived_with (page_id, topic, path) VALUES (?, ?, ?)",
+            r.id,
+            row.id,
+            r.id === row.id ? row.path : null,
+          )
+        }
+      }
+      if (!archived) {
+        this.sql.exec("DELETE FROM archived_with WHERE topic = ? OR page_id = ?", row.id, row.id)
+      }
+      return { pageId: row.id, blocks: rows.length, bytes: 0 }
+    })
   }
 
   // The page a new to-do goes on: the one named, the top-level page titled
