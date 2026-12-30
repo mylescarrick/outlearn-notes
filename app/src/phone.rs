@@ -2110,6 +2110,7 @@ fn sample(s: &mut State) {
         id: id.into(),
         path: path.into(),
         title: title.into(),
+        ..Default::default()
     };
     let space = |id: &str, kind: &str, name: &str| Space {
         id: id.into(),

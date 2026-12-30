@@ -92,6 +92,13 @@ enum Msg {
         result: Result<Page, api::Error>,
     },
     Created(String, Result<Page, api::Error>),
+    /// A Space home's archived topics and the to-dos on its pages.
+    Home(
+        String,
+        Result<(Vec<PageSummary>, Vec<api::SpaceTodos>), api::Error>,
+    ),
+    /// A topic renamed, archived or restored from its Space's home.
+    TopicChanged(String, Result<Page, api::Error>),
     /// A page moved in the sidebar: its Space, its path before, and the page.
     Moved(String, String, Result<Page, api::Error>),
     /// An attachment's bytes, by its source as written (`att:<id>`).
@@ -219,6 +226,97 @@ pub struct PageDrag {
     pub path: String,
 }
 
+/// A Space's home page, shown instead of a page: its topics (top-level
+/// pages) with what they hold, to rename, archive and restore.
+#[derive(Default)]
+pub struct Home {
+    pub space: String,
+    /// Its archived topics, once loaded.
+    pub archived: Option<Vec<PageSummary>>,
+    /// Open to-dos by topic (top-level path segment), once loaded.
+    pub todos: Option<HashMap<String, usize>>,
+    /// Topics showing their pages.
+    pub open: HashSet<String>,
+    /// The topic whose menu is open.
+    pub menu: Option<String>,
+    /// A topic being renamed, and its name field.
+    pub renaming: Option<(String, TextEdit)>,
+    /// The topic whose archiving waits for a yes.
+    pub confirm: Option<String>,
+    /// Whether the archived topics show.
+    pub show_archived: bool,
+}
+
+/// The page a phone or the assistant files a to-do on when it has no topic.
+pub const INBOX: &str = "to-dos";
+
+/// "29 Dec" for a UTC timestamp, in Sydney time, with the year when it isn't
+/// `this_year`. Sydney is UTC+11 from the first Sunday in October to the
+/// first Sunday in April (changing at 2am and 3am local time), else UTC+10.
+pub fn sydney_date(iso: &str, this_year: i64) -> String {
+    let num = |r: std::ops::Range<usize>| iso.get(r).and_then(|v| v.parse::<i64>().ok());
+    let (Some(y), Some(m), Some(d), Some(h)) = (num(0..4), num(5..7), num(8..10), num(11..13))
+    else {
+        return iso.get(..10).unwrap_or(iso).to_string();
+    };
+    // The first Sunday of a month (1970-01-01 was a Thursday).
+    let first_sunday = |y: i64, m: i64| {
+        let first = days_from_civil(y, m, 1);
+        first + (3 - first).rem_euclid(7)
+    };
+    // In UTC hours since the epoch: daylight saving ends at 16:00 UTC on the
+    // Saturday before April's first Sunday, and starts at 16:00 UTC on the
+    // Saturday before October's.
+    let hour = days_from_civil(y, m, d) * 24 + h;
+    let ends = (first_sunday(y, 4) - 1) * 24 + 16;
+    let starts = (first_sunday(y, 10) - 1) * 24 + 16;
+    let offset = if hour < ends || hour >= starts {
+        11
+    } else {
+        10
+    };
+    let (y, m, d) = civil_from_days((hour + offset).div_euclid(24));
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS[(m - 1) as usize];
+    if y == this_year {
+        format!("{d} {month}")
+    } else {
+        format!("{d} {month} {y}")
+    }
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// The year now in Sydney (near enough at New Year).
+pub fn this_year() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    civil_from_days((secs + 11 * 3600).div_euclid(86400)).0
+}
+
 /// A page path segment for `name`: lowercase letters and digits joined by
 /// single hyphens (`spec/page-format.md`), unlike any in `taken`.
 fn slug(name: &str, taken: &HashSet<&str>, parent: Option<&str>) -> String {
@@ -294,6 +392,8 @@ pub struct State {
     creating: bool,
     /// A page being named in the sidebar before it's created.
     pub naming: Option<Naming>,
+    /// The Space home shown instead of a page.
+    pub home: Option<Home>,
     /// The row picked in the `/` menu or `[[` picker.
     pub menu_sel: usize,
     /// Where Escape closed a menu (its run and where its query starts), so
@@ -373,6 +473,7 @@ fn init() -> State {
         table_due: None,
         table_active: None,
         page_drop: None,
+        home: None,
         drop_hint: None,
         grip_held: None,
         notice: None,
@@ -473,6 +574,7 @@ impl State {
 
     pub fn select(&mut self, space: String, page: String) {
         self.finish_edit();
+        self.home = None;
         self.notice = None;
         self.selected = Some((space, page));
         self.segments.clear();
@@ -1878,9 +1980,184 @@ impl State {
         };
         let (space, page, from) = (space.to_string(), drag.id.clone(), drag.path.clone());
         self.call(move |api| {
-            let result = api.move_page(&space, &page, &path);
+            let result = api.move_page(&space, &page, &path, None);
             Msg::Moved(space, from, result)
         });
+    }
+
+    /// Pressing a Space's header: opens its home and shows its pages, or,
+    /// when its home is shown already, folds its pages away or back.
+    pub fn press_space(&mut self, space: &str) {
+        if self.home.as_ref().is_some_and(|h| h.space == space) {
+            self.toggle_space(space);
+            return;
+        }
+        self.collapsed.remove(space);
+        self.open_home(space);
+    }
+
+    /// Shows a Space's home, and loads what it needs.
+    pub fn open_home(&mut self, space: &str) {
+        self.finish_edit();
+        self.notice = None;
+        self.selected = None;
+        self.page = None;
+        self.segments.clear();
+        self.active = None;
+        self.home = Some(Home {
+            space: space.to_string(),
+            ..Home::default()
+        });
+        self.load_home();
+    }
+
+    fn load_home(&mut self) {
+        let Some(home) = &self.home else {
+            return;
+        };
+        let space = home.space.clone();
+        self.load_pages(space.clone());
+        self.call(move |api| {
+            let result = api
+                .archived_pages(&space)
+                .and_then(|archived| Ok((archived, api.todos()?)));
+            Msg::Home(space, result)
+        });
+    }
+
+    /// The Space's topics (top-level pages), the To-dos inbox first and the
+    /// rest by title, each with the pages under it in tree order.
+    pub fn topics(&self, space: &str) -> Vec<(&PageSummary, Vec<&PageSummary>)> {
+        let Some(Load::Ready(pages)) = self.pages.get(space) else {
+            return Vec::new();
+        };
+        let mut topics: Vec<_> = pages
+            .iter()
+            .filter(|p| !p.path.contains('/'))
+            .map(|t| {
+                let inside = format!("{}/", t.path);
+                let mut under: Vec<_> = pages
+                    .iter()
+                    .filter(|p| p.path.starts_with(&inside))
+                    .collect();
+                under.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+                (t, under)
+            })
+            .collect();
+        topics.sort_by_key(|(t, _)| (t.path != INBOX, t.title.to_lowercase()));
+        topics
+    }
+
+    pub fn topic_menu(&mut self, id: Option<String>) {
+        if let Some(home) = &mut self.home {
+            home.menu = id;
+        }
+    }
+
+    pub fn toggle_topic(&mut self, id: &str) {
+        if let Some(home) = &mut self.home
+            && !home.open.remove(id)
+        {
+            home.open.insert(id.to_string());
+        }
+    }
+
+    pub fn start_renaming(&mut self, id: &str) {
+        let title = self.topic(id).map(|t| t.title.clone()).unwrap_or_default();
+        if let Some(home) = &mut self.home {
+            home.menu = None;
+            let mut edit = focused(&title);
+            edit.set_selection(0, title.len());
+            home.renaming = Some((id.to_string(), edit));
+        }
+    }
+
+    pub fn renaming_edit(&mut self) -> &mut TextEdit {
+        match self.home.as_mut().and_then(|h| h.renaming.as_mut()) {
+            Some((_, edit)) => edit,
+            None => &mut self.scratch,
+        }
+    }
+
+    pub fn cancel_renaming(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.renaming = None;
+        }
+    }
+
+    fn topic(&self, id: &str) -> Option<&PageSummary> {
+        let space = &self.home.as_ref()?.space;
+        match self.pages.get(space) {
+            Some(Load::Ready(pages)) => pages.iter().find(|p| p.id == id),
+            _ => None,
+        }
+    }
+
+    /// The path a topic renamed to `name` gets: the name as a slug, unlike
+    /// any page outside the topic.
+    pub fn rename_path(&self, id: &str, name: &str) -> Option<String> {
+        let space = &self.home.as_ref()?.space;
+        let topic = self.topic(id)?;
+        let Some(Load::Ready(pages)) = self.pages.get(space) else {
+            return None;
+        };
+        let inside = format!("{}/", topic.path);
+        let taken: HashSet<&str> = pages
+            .iter()
+            .map(|p| p.path.as_str())
+            .filter(|p| *p != topic.path && !p.starts_with(&inside))
+            .collect();
+        Some(slug(name, &taken, None))
+    }
+
+    /// Return in a topic's name field: renames it, and moves it with its
+    /// pages to a path made from the new name.
+    pub fn finish_renaming(&mut self) {
+        let Some((space, (id, edit))) = self
+            .home
+            .as_mut()
+            .and_then(|h| Some((h.space.clone(), h.renaming.take()?)))
+        else {
+            return;
+        };
+        let name = edit.text.trim().to_string();
+        let (Some(topic), Some(path)) = (self.topic(&id), self.rename_path(&id, &name)) else {
+            return;
+        };
+        if name.is_empty() || name == topic.title {
+            return;
+        }
+        self.call(move |api| {
+            let result = api.move_page(&space, &id, &path, Some(&name));
+            Msg::TopicChanged(space, result)
+        });
+    }
+
+    pub fn confirm_archive(&mut self, id: Option<String>) {
+        if let Some(home) = &mut self.home {
+            home.menu = None;
+            home.confirm = id;
+        }
+    }
+
+    /// Archives a topic with its pages, or restores one with the pages
+    /// archived with it.
+    pub fn archive_topic(&mut self, id: &str, archived: bool) {
+        let Some(home) = &mut self.home else {
+            return;
+        };
+        home.confirm = None;
+        let (space, id) = (home.space.clone(), id.to_string());
+        self.call(move |api| {
+            let result = api.archive(&space, &id, archived);
+            Msg::TopicChanged(space, result)
+        });
+    }
+
+    pub fn toggle_archived(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.show_archived = !home.show_archived;
+        }
     }
 
     pub fn toggle_space(&mut self, space: &str) {
@@ -2095,6 +2372,42 @@ impl State {
                 self.creating = false;
                 if let Some(message) = self.failed(error) {
                     self.notice = Some(format!("Couldn't create a page: {message}"));
+                }
+            }
+            Msg::Home(space, result) => {
+                let Some(home) = self.home.as_mut().filter(|h| h.space == space) else {
+                    return;
+                };
+                match result {
+                    Ok((archived, todos)) => {
+                        let mut counts = HashMap::new();
+                        for group in todos.iter().filter(|g| g.space.id == space) {
+                            for page in &group.pages {
+                                let open = page.todos.iter().filter(|t| !t.checked).count();
+                                let topic = page.path.split('/').next().unwrap_or(&page.path);
+                                *counts.entry(topic.to_string()).or_insert(0) += open;
+                            }
+                        }
+                        home.archived = Some(archived);
+                        home.todos = Some(counts);
+                    }
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice = Some(format!("Couldn't load the topics: {message}"));
+                        }
+                    }
+                }
+            }
+            Msg::TopicChanged(space, result) => {
+                if let Err(error) = result
+                    && let Some(message) = self.failed(error)
+                {
+                    self.notice = Some(format!("Couldn't change the topic: {message}"));
+                }
+                if self.home.as_ref().is_some_and(|h| h.space == space) {
+                    self.load_home();
+                } else {
+                    self.load_pages(space);
                 }
             }
             Msg::Moved(space, from, result) => {
@@ -2359,6 +2672,101 @@ fn sample_png() -> Option<Vec<u8>> {
 }
 
 /// Sample data for headless scenes, from the page-format fixtures.
+/// The personal Space's home, with topics as Myles has them (example data).
+fn home_sample(s: &mut State) {
+    sample(s);
+    let page = |id: &str, path: &str, title: &str, at: &str, by: &str| PageSummary {
+        id: id.into(),
+        path: path.into(),
+        title: title.into(),
+        archived: false,
+        updated_at: at.into(),
+        updated_by: Some(by.into()),
+    };
+    s.pages.insert(
+        "sp_personal".into(),
+        Load::Ready(vec![
+            page(
+                "pg_3k9x2m7q",
+                "notes-app",
+                "Notes app",
+                "2026-12-29T09:12:00Z",
+                "Myles",
+            ),
+            page(
+                "pg_a1b2c3d4",
+                "notes-app/imported",
+                "Imported",
+                "2026-12-04T07:59:06Z",
+                "Myles",
+            ),
+            page(
+                "pg_or000001",
+                "outlearn-reflections",
+                "Outlearn reflections",
+                "2026-12-28T03:00:00Z",
+                "Myles",
+            ),
+            page(
+                "pg_or000002",
+                "outlearn-reflections/a-year-of-ai",
+                "Draft: a year of AI at Knox",
+                "2026-12-28T03:00:00Z",
+                "Myles",
+            ),
+            page(
+                "pg_or000003",
+                "outlearn-reflections/ideas",
+                "Ideas",
+                "2026-12-20T03:00:00Z",
+                "Myles",
+            ),
+            page(
+                "pg_py000001",
+                "pymble-early-thoughts",
+                "Pymble early thoughts",
+                "2026-12-27T22:30:00Z",
+                "Myles",
+            ),
+            page(
+                "pg_td000001",
+                INBOX,
+                "To-dos",
+                "2026-12-29T23:40:00Z",
+                "Myles",
+            ),
+            page(
+                "pg_y9000001",
+                "year-9-camp",
+                "Year 9 camp",
+                "2026-12-29T05:00:00Z",
+                "Assistant for Myles",
+            ),
+        ]),
+    );
+    s.open_home("sp_personal");
+    if let Some(home) = &mut s.home {
+        home.todos = Some(HashMap::from([
+            ("notes-app".into(), 3),
+            ("outlearn-reflections".into(), 1),
+            ("pymble-early-thoughts".into(), 4),
+            (INBOX.into(), 7),
+            ("year-9-camp".into(), 2),
+        ]));
+        home.archived = Some(vec![PageSummary {
+            archived: true,
+            ..page(
+                "pg_old00001",
+                "term-4-reports",
+                "Term 4 reports",
+                "2026-12-12T01:00:00Z",
+                "Myles",
+            )
+        }]);
+        home.open.insert("pg_or000001".into());
+    }
+}
+
 fn sample(s: &mut State) {
     let space = |id: &str, kind: &str, name: &str| Space {
         id: id.into(),
@@ -2370,6 +2778,7 @@ fn sample(s: &mut State) {
         id: id.into(),
         path: path.into(),
         title: title.into(),
+        ..Default::default()
     };
     s.phase = Phase::SignedIn;
     s.me = Some(Me {
@@ -2566,6 +2975,7 @@ fn main() {
                 s.page = Some(Load::Loading);
                 s.segments.clear();
             }),
+            ("home", home_sample),
         ],
         min_size: Some((640.0, 400.0)),
         ..AppSpec::new("Notes", (1040.0, 680.0), init, view::view)
@@ -3015,6 +3425,7 @@ mod tests {
                     id: "pg_dash".into(),
                     path: "notes-app-two".into(),
                     title: "Notes app two".into(),
+                    ..Default::default()
                 },
             );
         }
@@ -3078,6 +3489,7 @@ mod tests {
                     id: id.into(),
                     path: path.into(),
                     title: path.into(),
+                    ..Default::default()
                 });
             }
         }
@@ -3164,6 +3576,98 @@ mod tests {
             rt.state.selected,
             Some(("sp_personal".into(), "pg_00000000".into()))
         );
+    }
+
+    #[test]
+    fn a_space_home_lists_topics_and_renames_archives_and_restores_them() {
+        assert_eq!(sydney_date("2026-12-29T13:30:00Z", 2026), "30 Dec");
+        assert_eq!(sydney_date("2026-12-29T12:59:00Z", 2026), "29 Dec");
+        // Standard time from 5 April 2026 (3am AEDT, 16:00 UTC on the 4th).
+        assert_eq!(sydney_date("2026-06-30T14:00:00Z", 2026), "1 Jul");
+        assert_eq!(sydney_date("2026-06-30T13:59:00Z", 2026), "30 Jun");
+        assert_eq!(sydney_date("2026-04-04T15:59:00Z", 2026), "5 Apr");
+        assert_eq!(sydney_date("2025-03-01T00:00:00Z", 2026), "1 Mar 2025");
+
+        let mut state = state("owner");
+        home_sample(&mut state);
+        let mut rt = runtime_of(state);
+        let y = |rt: &Runtime<State>, key: &str| rt.find(key).expect(key).1;
+        // The inbox first, then by title; Imported sits under Notes app.
+        let order = [
+            "pg_td000001",
+            "pg_3k9x2m7q",
+            "pg_or000001",
+            "pg_py000001",
+            "pg_y9000001",
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                y(&rt, &format!("topic-row/{}", pair[0]))
+                    < y(&rt, &format!("topic-row/{}", pair[1]))
+            );
+        }
+        assert!(
+            rt.find("topic-page/pg_or000003").is_some(),
+            "Outlearn's pages show"
+        );
+        assert!(
+            rt.find("topic-page/pg_a1b2c3d4").is_none(),
+            "Notes app's don't"
+        );
+
+        // Rename from the menu: a free path made from the new name.
+        rt.update(|s, _| s.start_renaming("pg_or000001"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("topic-name/pg_or000001").is_some());
+        assert_eq!(
+            rt.state
+                .rename_path("pg_or000001", "Pymble early thoughts")
+                .as_deref(),
+            Some("pymble-early-thoughts-2")
+        );
+        assert_eq!(
+            rt.state
+                .rename_path("pg_or000001", "Outlearn drafts")
+                .as_deref(),
+            Some("outlearn-drafts")
+        );
+        rt.update(|s, _| s.cancel_renaming());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("topic-name/pg_or000001").is_none());
+
+        // Archive asks first, saying what goes with it.
+        rt.update(|s, _| s.confirm_archive(Some("pg_or000001".into())));
+        // The rows below slide down to make room.
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("archive-confirm/pg_or000001").is_some());
+        tap(&mut rt, "archive-no");
+        assert!(rt.find("archive-confirm/pg_or000001").is_none());
+        // The inbox has no menu; other topics do.
+        assert!(rt.find("topic-actions/pg_td000001").is_none());
+        assert!(rt.find("topic-actions/pg_or000001").is_some());
+
+        // Archived topics fold away, each with Restore.
+        assert!(rt.find("restore/pg_old00001").is_none());
+        tap(&mut rt, "show-archived");
+        assert!(rt.find("restore/pg_old00001").is_some());
+
+        // Opening a topic leaves the home; its Space's header brings it back.
+        tap(&mut rt, "topic/pg_py000001");
+        assert!(rt.state.home.is_none());
+        assert_eq!(
+            rt.state.selected,
+            Some(("sp_personal".into(), "pg_py000001".into()))
+        );
+        rt.update(|s, _| s.press_space("sp_personal"));
+        assert_eq!(
+            rt.state.home.as_ref().map(|h| h.space.as_str()),
+            Some("sp_personal")
+        );
+        // Pressing it again only folds the Space's pages.
+        rt.update(|s, _| s.press_space("sp_personal"));
+        assert!(rt.state.home.is_some() && rt.state.collapsed.contains("sp_personal"));
     }
 
     #[test]

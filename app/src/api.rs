@@ -45,11 +45,19 @@ pub struct Space {
     pub role: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PageSummary {
     pub id: String,
     pub path: String,
     pub title: String,
+    #[serde(default)]
+    pub archived: bool,
+    /// When it last changed (ISO 8601, UTC), and who changed it.
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub updated_by: Option<String>,
 }
 
 /// The to-dos on one Space's pages.
@@ -517,6 +525,12 @@ impl Api {
             .pages)
     }
 
+    /// The Space's archived pages.
+    pub fn archived_pages(&self, space: &str) -> Result<Vec<PageSummary>> {
+        let list = self.get::<PageList>(&format!("spaces/{space}/pages?archived=1"))?;
+        Ok(list.pages.into_iter().filter(|p| p.archived).collect())
+    }
+
     /// Page IDs and Space IDs are URL-safe, so they go in the path as is.
     pub fn page(&self, space: &str, page: &str) -> Result<Page> {
         self.get(&format!("spaces/{space}/pages/{page}"))
@@ -631,11 +645,31 @@ impl Api {
         self.call(&format!("spaces/{space}/pages"), Some(("POST", body)))
     }
 
-    /// Moves a page, and the pages under it, to `path` in its Space.
-    pub fn move_page(&self, space: &str, page: &str, path: &str) -> Result<Page> {
+    /// Moves a page, and the pages under it, to `path` in its Space, and
+    /// renames it to `title` when given.
+    pub fn move_page(
+        &self,
+        space: &str,
+        page: &str,
+        path: &str,
+        title: Option<&str>,
+    ) -> Result<Page> {
+        let mut body = serde_json::json!({ "path": path });
+        if let Some(title) = title {
+            body["title"] = title.into();
+        }
         self.call(
             &format!("spaces/{space}/pages/{page}"),
-            Some(("PATCH", serde_json::json!({ "path": path }))),
+            Some(("PATCH", body)),
+        )
+    }
+
+    /// Archives a page with the pages under it, or restores it with the
+    /// pages archived with it.
+    pub fn archive(&self, space: &str, page: &str, archived: bool) -> Result<Page> {
+        self.call(
+            &format!("spaces/{space}/pages/{page}"),
+            Some(("PATCH", serde_json::json!({ "archived": archived }))),
         )
     }
 

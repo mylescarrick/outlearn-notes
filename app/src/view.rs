@@ -8,8 +8,8 @@ use rune::{
 };
 use rune_kit::shell::{SidebarHeader, SidebarRow, SplitView, Toolbar};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, TextArea,
-    TextInput, glyphs,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem,
+    TextArea, TextInput, glyphs,
 };
 
 use crate::slash::Trigger;
@@ -162,14 +162,20 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         };
         Some((key, y, caret[3]))
     });
-    SplitView::new(main(s, k, caret))
+    let mut layer = Vec::new();
+    let panel = match &s.home {
+        Some(home) => home_view(s, home, k, &mut layer),
+        None => main(s, k, caret),
+    };
+    let split = SplitView::new(panel)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .toolbar_in_panel()
         .reduced_motion(cx.is_reduced_motion())
-        .build(k)
+        .build(k);
+    rune_kit::root(split, layer)
 }
 
 fn sidebar(s: &State, k: &Kit) -> El {
@@ -205,7 +211,7 @@ fn sidebar(s: &State, k: &Kit) -> El {
         let id = space.id.clone();
         let mut header = SidebarHeader::new(name.clone())
             .collapsed(collapsed)
-            .on_toggle(move |s: &mut State, _| s.toggle_space(&id));
+            .on_toggle(move |s: &mut State, _| s.press_space(&id));
         if space.role != "viewer" {
             let id = space.id.clone();
             header = header.action(
@@ -216,7 +222,12 @@ fn sidebar(s: &State, k: &Kit) -> El {
             );
         }
         let mut rows = Vec::new();
-        let naming = s.naming.as_ref().filter(|n| n.space == space.id);
+        let home_shown = s.home.as_ref().is_some_and(|h| h.space == space.id);
+        // A new topic is named on its Space's home when that's shown.
+        let naming = s
+            .naming
+            .as_ref()
+            .filter(|n| n.space == space.id && !(home_shown && n.parent.is_none()));
         match s.pages.get(&space.id) {
             Some(Load::Ready(pages)) => {
                 header = header.count(pages.len());
@@ -294,7 +305,11 @@ fn sidebar(s: &State, k: &Kit) -> El {
         }
         // rune-kit's `SidebarSection`, with a header that takes pages
         // dragged to the top of the Space.
-        let header = page_target(s, header.build(k), &space.id, None, k);
+        let mut header = header.build(k).key("space-header");
+        if home_shown {
+            header = header.fill(k.c.pressed).radius(k.radius.md);
+        }
+        let header = page_target(s, header, &space.id, None, k);
         let mut section = col()
             .key(format!("space/{}", space.id))
             .role("group")
@@ -339,6 +354,428 @@ fn page_target(s: &State, e: El, space: &str, target: Option<&str>, k: &Kit) -> 
         let (space, target) = here.as_ref().unwrap();
         s.move_page(d, space, target.as_deref());
     })
+}
+
+/// A Space's home: its topics with what each holds, to open, rename,
+/// archive and restore, and a button for a new one.
+fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let space = match &s.spaces {
+        Load::Ready(spaces) => spaces.iter().find(|sp| sp.id == home.space),
+        _ => None,
+    };
+    let editor = space.is_some_and(|sp| sp.role != "viewer");
+    let name = space.map_or_else(String::new, |sp| sp.name.clone());
+    let mut head = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(name)
+                .key("home-title")
+                .font(TextStyle {
+                    size: 20.0,
+                    line_height: 28.0,
+                    ..k.ty.ui_medium
+                })
+                .color(c.text_base)
+                .truncate()
+                .shrink(),
+        )
+        .child(el().grow(1.0));
+    if editor {
+        let sp = home.space.clone();
+        head = head.child(
+            Button::new("New topic")
+                .icon(&glyphs::PLUS)
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut State| s.start_naming(&sp, None))
+                .build(k)
+                .key("home-new-topic"),
+        );
+    }
+    let mut column = col().w_full().max_w(736.0).gap(0.0).child(head.pb(16.0));
+    if let Some(notice) = &s.notice {
+        column = column.child(
+            text(notice.clone())
+                .key("notice")
+                .font(k.ty.small)
+                .color(c.text_base)
+                .wrap()
+                .w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(c.layer_02)
+                .mb(12.0),
+        );
+    }
+    let mono = TextStyle {
+        family: rune::Family::Mono,
+        ..k.ty.small
+    };
+    let num = |v: String, key: String| {
+        row()
+            .w(64.0)
+            .child(el().grow(1.0))
+            .child(text(v).key(key).font(mono).color(c.text_muted))
+    };
+    column = column.child(
+        row()
+            .w_full()
+            .px(4.0)
+            .pb(6.0)
+            .gap(8.0)
+            .child(el().w(20.0))
+            .child(text("Topic").font(mono).color(c.text_faint).grow(1.0))
+            .child(
+                row()
+                    .w(64.0)
+                    .child(el().grow(1.0))
+                    .child(text("Pages").font(mono).color(c.text_faint)),
+            )
+            .child(
+                row()
+                    .w(64.0)
+                    .child(el().grow(1.0))
+                    .child(text("To-dos").font(mono).color(c.text_faint)),
+            )
+            .child(
+                row()
+                    .w(72.0)
+                    .child(el().grow(1.0))
+                    .child(text("Updated").font(mono).color(c.text_faint)),
+            )
+            .child(el().w(28.0)),
+    );
+    let year = crate::this_year();
+    let topics = s.topics(&home.space);
+    if topics.is_empty() {
+        column = column.child(
+            text(
+                if matches!(s.pages.get(&home.space), Some(Load::Ready(_))) {
+                    "No topics yet."
+                } else {
+                    "Loading topics…"
+                },
+            )
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .py(8.0),
+        );
+    }
+    for (topic, under) in topics {
+        let id = topic.id.clone();
+        let inbox = topic.path == crate::INBOX;
+        let open = home.open.contains(&topic.id);
+        let todos = home.todos.as_ref().map_or("–".to_string(), |t| {
+            t.get(&topic.path).copied().unwrap_or(0).to_string()
+        });
+        let disclosure: El = if under.is_empty() {
+            el().w(20.0)
+        } else {
+            let i = id.clone();
+            IconButton::new(if open {
+                &glyphs::CHEVRON_DOWN
+            } else {
+                &glyphs::CHEVRON_RIGHT
+            })
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(if open { "Hide pages" } else { "Show pages" })
+            .on_press(move |s: &mut State| s.toggle_topic(&i))
+            .build(k)
+            .key(format!("topic-open/{id}"))
+        };
+        let caption = if inbox {
+            Some("To-dos with no topic".to_string())
+        } else {
+            topic
+                .updated_by
+                .as_deref()
+                .filter(|by| by.starts_with("Assistant for"))
+                .map(|_| "Updated by your assistant".to_string())
+        };
+        let renaming = home.renaming.as_ref().filter(|(r, _)| *r == topic.id);
+        let name: El = match renaming {
+            Some((_, edit)) => rune::text_input(edit, k.ty.ui)
+                .key(format!("topic-name/{id}"))
+                .label("Topic name")
+                .single_line()
+                .color(c.text_base)
+                .caret(c.text_base, k.selection())
+                .on_edit(|s: &mut State| s.renaming_edit())
+                .on_submit(|s: &mut State, _| s.finish_renaming())
+                .on_input_key(|s: &mut State, ev, _| {
+                    let esc = ev.key == Key::Escape;
+                    if esc {
+                        s.cancel_renaming();
+                    }
+                    esc
+                })
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .border(1.0, c.border_strong),
+            None => {
+                let (sp, pg) = (home.space.clone(), id.clone());
+                let mut lines = col().min_w(0.0).child(
+                    text(topic.title.clone())
+                        .font(TextStyle {
+                            weight: 500.0,
+                            ..k.ty.ui
+                        })
+                        .color(c.text_base)
+                        .truncate(),
+                );
+                if let Some(caption) = caption {
+                    lines = lines.child(text(caption).font(k.ty.small).color(c.text_faint));
+                }
+                k.interactive(lines.key(format!("topic/{id}")))
+                    .role("link")
+                    .label(topic.title.clone())
+                    .on_press(move |s: &mut State| s.select(sp.clone(), pg.clone()))
+            }
+        };
+        let mut line = row()
+            .key(format!("topic-row/{id}"))
+            .w_full()
+            .px(4.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .child(disclosure)
+            .child(col().grow(1.0).min_w(0.0).child(name))
+            .child(num(under.len().to_string(), format!("topic-pages/{id}")))
+            .child(num(todos.clone(), format!("topic-todos/{id}")))
+            .child(
+                row().w(72.0).child(el().grow(1.0)).child(
+                    text(crate::sydney_date(&topic.updated_at, year))
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                ),
+            );
+        if editor && !inbox {
+            let (i, j, sp, path) = (
+                id.clone(),
+                id.clone(),
+                home.space.clone(),
+                topic.path.clone(),
+            );
+            let (r, a) = (id.clone(), id.clone());
+            let trigger = Button::new(format!("Actions for {}", topic.title))
+                .label_with(|font, ink| text("···").font(font).color(ink))
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::GhostMuted)
+                .on_press(move |s: &mut State| s.topic_menu(Some(i.clone())))
+                .build(k)
+                .key(format!("topic-actions/{id}"));
+            let menu = rune_kit::Menu::new(format!("topic-menu/{id}"))
+                .label(format!("Actions for {}", topic.title))
+                .trigger(trigger)
+                .item(MenuItem::new("Rename").on_select(move |s: &mut State| s.start_renaming(&r)))
+                .item(
+                    MenuItem::new("New page inside").on_select(move |s: &mut State| {
+                        s.topic_menu(None);
+                        s.start_naming(&sp, Some(path.clone()));
+                    }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Archive topic…")
+                        .danger(true)
+                        .on_select(move |s: &mut State| s.confirm_archive(Some(a.clone()))),
+                )
+                .open(home.menu.as_deref() == Some(j.as_str()))
+                .on_close(|s: &mut State| s.topic_menu(None))
+                .build(k, layer);
+            line = line.child(row().w(28.0).child(menu));
+        } else {
+            line = line.child(el().w(28.0));
+        }
+        column = column.child(hairline(k)).child(line);
+        if home.confirm.as_deref() == Some(topic.id.as_str()) {
+            let n = under.len();
+            let goes = match (n, todos.as_str()) {
+                (0, "0" | "–") => "It".to_string(),
+                (0, t) => format!("Its {t} open to-do{}", if t == "1" { "" } else { "s" }),
+                (n, "0" | "–") => format!("Its {n} page{} go", if n == 1 { "" } else { "s" }),
+                (n, t) => format!(
+                    "Its {n} page{} and {t} open to-do{} go",
+                    if n == 1 { "" } else { "s" },
+                    if t == "1" { "" } else { "s" }
+                ),
+            };
+            let goes = if goes == "It" {
+                "It leaves the sidebar".to_string()
+            } else if n == 0 {
+                format!("{goes} goes with it")
+            } else {
+                format!("{goes} with it")
+            };
+            let yes = id.clone();
+            column = column.child(
+                col()
+                    .key(format!("archive-confirm/{id}"))
+                    .w_full()
+                    .gap(8.0)
+                    .padding(10.0)
+                    .mb(6.0)
+                    .radius(8.0)
+                    .fill(c.layer_02)
+                    .child(
+                        text(format!(
+                            "Archive {}? {goes}. You can restore it from Archived topics below.",
+                            topic.title
+                        ))
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(
+                                Button::new("Archive")
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::Danger)
+                                    .on_press(move |s: &mut State| s.archive_topic(&yes, true))
+                                    .build(k)
+                                    .key("archive-yes"),
+                            )
+                            .child(
+                                Button::new("Cancel")
+                                    .control_size(ControlSize::Small)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(|s: &mut State| s.confirm_archive(None))
+                                    .build(k)
+                                    .key("archive-no"),
+                            ),
+                    ),
+            );
+        }
+        if open {
+            let depth = topic.path.matches('/').count();
+            for page in under {
+                let (sp, pg) = (home.space.clone(), page.id.clone());
+                let indent = (page.path.matches('/').count() - depth) as f32 * 16.0;
+                column = column.child(
+                    k.interactive(
+                        row()
+                            .key(format!("topic-page/{}", page.id))
+                            .w_full()
+                            .pl(32.0 + indent)
+                            .py(3.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(4.0)
+                            .child(rune::icon(&glyphs::FILE_TEXT, 14.0).color(c.icon_faint))
+                            .child(
+                                text(page.title.clone())
+                                    .font(k.ty.ui)
+                                    .color(c.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .role("link")
+                    .label(page.title.clone())
+                    .on_press(move |s: &mut State| s.select(sp.clone(), pg.clone())),
+                );
+            }
+        }
+    }
+    if let Some(n) = s
+        .naming
+        .as_ref()
+        .filter(|n| n.space == home.space && n.parent.is_none())
+    {
+        column = column.child(
+            col()
+                .w_full()
+                .py(4.0)
+                .child(hairline(k))
+                .child(naming_row(n, 0, k)),
+        );
+    }
+    let archived: Vec<_> = home
+        .archived
+        .iter()
+        .flatten()
+        .filter(|p| !p.path.contains('/'))
+        .collect();
+    if !archived.is_empty() {
+        let label = format!("Archived topics ({})", archived.len());
+        column = column.child(
+            row().w_full().pt(20.0).child(
+                Button::new(label)
+                    .icon(if home.show_archived {
+                        &glyphs::CHEVRON_DOWN
+                    } else {
+                        &glyphs::CHEVRON_RIGHT
+                    })
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.toggle_archived())
+                    .build(k)
+                    .key("show-archived"),
+            ),
+        );
+        if home.show_archived {
+            for topic in archived {
+                let id = topic.id.clone();
+                let mut line = row()
+                    .key(format!("archived/{id}"))
+                    .w_full()
+                    .px(4.0)
+                    .py(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().w(20.0))
+                    .child(
+                        text(topic.title.clone())
+                            .font(k.ty.ui)
+                            .color(c.text_muted)
+                            .truncate()
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(crate::sydney_date(&topic.updated_at, year))
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    );
+                if editor {
+                    line = line.child(
+                        Button::new("Restore")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |s: &mut State| s.archive_topic(&id, false))
+                            .build(k)
+                            .key(format!("restore/{}", topic.id)),
+                    );
+                }
+                column = column.child(line);
+            }
+        }
+    }
+    col()
+        .key("home")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .child(
+            row()
+                .w_full()
+                .px(40.0)
+                .py(24.0)
+                .child(el().grow(1.0))
+                .child(column)
+                .child(el().grow(1.0)),
+        )
+}
+
+fn hairline(k: &Kit) -> El {
+    el().w_full().h(1.0).fill(k.c.border_base)
 }
 
 fn add_button(_: &Kit, label: &str) -> IconButton {
