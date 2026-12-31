@@ -8,6 +8,11 @@
 //! and when the editor loses focus; ⌘S also saves a version. Images upload by
 //! drag and drop, paste or Insert image.
 //!
+//! ⌘K finds a page or runs an action (`palette`), ⌘[ and ⌘] go back and
+//! forward, ⌃⌥T adds a to-do from any app, and archiving or moving offers
+//! Undo for a few seconds instead of asking first. The app reopens on the
+//! page it last showed.
+//!
 //! On iOS, and with NOTES_PHONE=1, it is the iPhone app instead (`phone`).
 //!
 //! `cargo run -p notes-app` opens the window. Headless, with sample data:
@@ -17,6 +22,7 @@
 
 mod api;
 mod doc;
+mod palette;
 mod phone;
 mod rich;
 mod slash;
@@ -99,8 +105,26 @@ enum Msg {
     ),
     /// A topic renamed, archived or restored from its Space's home.
     TopicChanged(String, Result<Page, api::Error>),
-    /// A page moved in the sidebar: its Space, its path before, and the page.
-    Moved(String, String, Result<Page, api::Error>),
+    /// A page moved: its Space, its path before, what the Undo notice says
+    /// (`None`: it was an undo), and the page.
+    Moved {
+        space: String,
+        from: String,
+        notice: Option<String>,
+        result: Result<Page, api::Error>,
+    },
+    /// A topic archived: its Space and ID, what the Undo notice says, and
+    /// whether the server took it.
+    Archived {
+        space: String,
+        id: String,
+        notice: String,
+        result: Result<Page, api::Error>,
+    },
+    /// Page text searched from the palette: the query and its hits.
+    Searched(String, Result<Vec<api::SearchHit>, api::Error>),
+    /// A to-do added from quick capture: its text, and where it went.
+    TodoAdded(String, Result<api::AddedTodo, api::Error>),
     /// An attachment's bytes, by its source as written (`att:<id>`).
     Attachment(String, Result<Vec<u8>, api::Error>),
     Uploaded {
@@ -241,10 +265,52 @@ pub struct Home {
     pub menu: Option<String>,
     /// A topic being renamed, and its name field.
     pub renaming: Option<(String, TextEdit)>,
-    /// The topic whose archiving waits for a yes.
-    pub confirm: Option<String>,
     /// Whether the archived topics show.
     pub show_archived: bool,
+}
+
+/// Somewhere the window shows: a page, or a Space's home.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Place {
+    Page(String, String),
+    Home(String),
+}
+
+/// How long an Undo notice shows, as the iPhone app's does.
+const UNDO_FOR: f64 = 6.0;
+
+/// Something just done that Undo takes back, while its notice shows.
+pub struct Undo {
+    /// "Archived “Pymble first term” with 3 pages and 2 to-dos".
+    pub notice: String,
+    pub action: UndoAction,
+    /// When the notice goes; set on the first poll after it appears.
+    due: Option<f64>,
+    /// The pointer is over it, so it stays.
+    held: bool,
+}
+
+pub enum UndoAction {
+    Restore {
+        space: String,
+        id: String,
+    },
+    MoveBack {
+        space: String,
+        id: String,
+        path: String,
+    },
+}
+
+/// Quick capture: a to-do field that files to the topic shown, or the
+/// To-dos page when no topic is.
+pub struct Capture {
+    pub edit: TextEdit,
+    /// The topic page it adds to (Space, ID, title).
+    pub topic: Option<(String, String, String)>,
+    /// What it added this time, newest last, and what failed.
+    pub added: Vec<String>,
+    pub error: Option<String>,
 }
 
 /// The page a phone or the assistant files a to-do on when it has no topic.
@@ -394,6 +460,21 @@ pub struct State {
     pub naming: Option<Naming>,
     /// The Space home shown instead of a page.
     pub home: Option<Home>,
+    /// ⌘K's palette, while it's open.
+    pub palette: Option<palette::Palette>,
+    /// The Undo notice showing.
+    pub undo: Option<Undo>,
+    /// Quick capture, while it's open.
+    pub capture: Option<Capture>,
+    /// Places shown before this one, oldest first, and those gone back from.
+    pub back: Vec<Place>,
+    pub ahead: Vec<Place>,
+    /// Going back or forward, which mustn't add to either list.
+    traveling: bool,
+    /// Where the place shown is kept, so the app reopens there (not in
+    /// headless runs), and the place to reopen once its Space has loaded.
+    place_file: Option<PathBuf>,
+    reopen: Option<Place>,
     /// The row picked in the `/` menu or `[[` picker.
     pub menu_sel: usize,
     /// Where Escape closed a menu (its run and where its query starts), so
@@ -474,6 +555,14 @@ fn init() -> State {
         table_active: None,
         page_drop: None,
         home: None,
+        palette: None,
+        undo: None,
+        capture: None,
+        back: Vec::new(),
+        ahead: Vec::new(),
+        traveling: false,
+        place_file: None,
+        reopen: None,
         drop_hint: None,
         grip_held: None,
         notice: None,
@@ -559,6 +648,7 @@ impl State {
             send,
             receive,
             waker: self.waker.clone(),
+            place_file: self.place_file.clone(),
             ..init()
         }
     }
@@ -573,6 +663,7 @@ impl State {
     }
 
     pub fn select(&mut self, space: String, page: String) {
+        self.arrive(Place::Page(space.clone(), page.clone()));
         self.finish_edit();
         self.home = None;
         self.notice = None;
@@ -1978,10 +2069,24 @@ impl State {
         let Some(path) = self.page_move_path(drag, space, target) else {
             return;
         };
+        let Some(Load::Ready(pages)) = self.pages.get(space) else {
+            return;
+        };
+        let title_of = |id: &str| pages.iter().find(|p| p.id == id).map(|p| p.title.clone());
+        let title = title_of(&drag.id).unwrap_or_default();
+        let notice = match target.and_then(title_of) {
+            Some(into) => format!("Moved “{title}” to {into}"),
+            None => format!("Moved “{title}” to the top of {}", self.space_name(space)),
+        };
         let (space, page, from) = (space.to_string(), drag.id.clone(), drag.path.clone());
         self.call(move |api| {
             let result = api.move_page(&space, &page, &path, None);
-            Msg::Moved(space, from, result)
+            Msg::Moved {
+                space,
+                from,
+                notice: Some(notice),
+                result,
+            }
         });
     }
 
@@ -1998,6 +2103,7 @@ impl State {
 
     /// Shows a Space's home, and loads what it needs.
     pub fn open_home(&mut self, space: &str) {
+        self.arrive(Place::Home(space.to_string()));
         self.finish_edit();
         self.notice = None;
         self.selected = None;
@@ -2133,24 +2239,221 @@ impl State {
         });
     }
 
-    pub fn confirm_archive(&mut self, id: Option<String>) {
+    /// Archives a topic with its pages at once, then offers Undo. The notice
+    /// says what went with it: its pages, and its open to-dos as the server
+    /// counts them just before.
+    pub fn archive_topic(&mut self, space: &str, id: &str) {
         if let Some(home) = &mut self.home {
             home.menu = None;
-            home.confirm = id;
+        }
+        let Some(Load::Ready(pages)) = self.pages.get(space) else {
+            return;
+        };
+        let Some(topic) = pages.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let inside = format!("{}/", topic.path);
+        let under = pages.iter().filter(|p| p.path.starts_with(&inside)).count();
+        let (space, id, path) = (space.to_string(), id.to_string(), topic.path.clone());
+        let title = topic.title.clone();
+        self.call(move |api| {
+            let todos = api.todos().map_or(0, |groups| {
+                groups
+                    .iter()
+                    .filter(|g| g.space.id == space)
+                    .flat_map(|g| &g.pages)
+                    .filter(|p| p.path == path || p.path.starts_with(&inside))
+                    .flat_map(|p| &p.todos)
+                    .filter(|t| !t.checked)
+                    .count()
+            });
+            let result = api.archive(&space, &id, true);
+            Msg::Archived {
+                notice: archived_notice(&title, under, todos),
+                space,
+                id,
+                result,
+            }
+        });
+    }
+
+    /// Restores an archived topic with the pages archived with it.
+    pub fn restore_topic(&mut self, space: &str, id: &str) {
+        let (space, id) = (space.to_string(), id.to_string());
+        self.call(move |api| {
+            let result = api.archive(&space, &id, false);
+            Msg::TopicChanged(space, result)
+        });
+    }
+
+    /// Takes back what the Undo notice showing did.
+    pub fn undo(&mut self) {
+        let Some(undo) = self.undo.take() else {
+            return;
+        };
+        match undo.action {
+            UndoAction::Restore { space, id } => self.restore_topic(&space, &id),
+            UndoAction::MoveBack { space, id, path } => {
+                let from = self.page_path(&space, &id).unwrap_or_default();
+                self.call(move |api| {
+                    let result = api.move_page(&space, &id, &path, None);
+                    Msg::Moved {
+                        space,
+                        from,
+                        notice: None,
+                        result,
+                    }
+                });
+            }
         }
     }
 
-    /// Archives a topic with its pages, or restores one with the pages
-    /// archived with it.
-    pub fn archive_topic(&mut self, id: &str, archived: bool) {
-        let Some(home) = &mut self.home else {
+    pub fn hold_undo(&mut self, held: bool) {
+        if let Some(undo) = &mut self.undo {
+            undo.held = held;
+            // Leaving it gives the full time again.
+            if !held {
+                undo.due = None;
+            }
+        }
+    }
+
+    fn page_path(&self, space: &str, id: &str) -> Option<String> {
+        match self.pages.get(space) {
+            Some(Load::Ready(pages)) => pages.iter().find(|p| p.id == id).map(|p| p.path.clone()),
+            _ => None,
+        }
+    }
+
+    /// Where the window is: the page or Space home shown.
+    pub fn here(&self) -> Option<Place> {
+        match (&self.selected, &self.home) {
+            (Some((space, page)), _) => Some(Place::Page(space.clone(), page.clone())),
+            (None, Some(home)) => Some(Place::Home(home.space.clone())),
+            _ => None,
+        }
+    }
+
+    /// Before showing `to`: remembers where the window was, so Back returns
+    /// there, and keeps `to` for the next launch.
+    fn arrive(&mut self, to: Place) {
+        self.reopen = None;
+        let here = self.here();
+        if !self.traveling
+            && let Some(here) = here
+            && here != to
+        {
+            self.back.retain(|p| *p != here);
+            self.back.push(here);
+            if self.back.len() > 50 {
+                self.back.remove(0);
+            }
+            self.ahead.clear();
+        }
+        if let Some(path) = &self.place_file
+            && let Ok(json) = serde_json::to_vec(&to)
+        {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            std::fs::write(path, json).ok();
+        }
+    }
+
+    /// Shows a place, as a click in the sidebar would.
+    pub fn go(&mut self, place: Place) {
+        match place {
+            Place::Page(space, page) => self.select(space, page),
+            Place::Home(space) => {
+                self.collapsed.remove(&space);
+                self.open_home(&space);
+            }
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        let Some(to) = self.back.pop() else {
             return;
         };
-        home.confirm = None;
-        let (space, id) = (home.space.clone(), id.to_string());
+        if let Some(here) = self.here() {
+            self.ahead.push(here);
+        }
+        self.traveling = true;
+        self.go(to);
+        self.traveling = false;
+    }
+
+    pub fn go_forward(&mut self) {
+        let Some(to) = self.ahead.pop() else {
+            return;
+        };
+        if let Some(here) = self.here() {
+            self.back.push(here);
+        }
+        self.traveling = true;
+        self.go(to);
+        self.traveling = false;
+    }
+
+    /// Opens quick capture, filing to the topic shown (the top-level page
+    /// above the page shown), or to the To-dos page.
+    pub fn open_capture(&mut self) {
+        let topic = self.selected.as_ref().and_then(|(space, _)| {
+            let Some(Load::Ready(page)) = &self.page else {
+                return None;
+            };
+            let top = page.path.split('/').next()?;
+            let Some(Load::Ready(pages)) = self.pages.get(space) else {
+                return None;
+            };
+            let t = pages.iter().find(|p| p.path == top)?;
+            (self.can_edit_in(space) && t.path != INBOX)
+                .then(|| (space.clone(), t.id.clone(), t.title.clone()))
+        });
+        self.palette = None;
+        self.capture = Some(Capture {
+            edit: focused(""),
+            topic,
+            added: Vec::new(),
+            error: None,
+        });
+        self.focus_due = Some("capture-text".into());
+    }
+
+    pub fn close_capture(&mut self) {
+        self.capture = None;
+    }
+
+    pub fn capture_edit(&mut self) -> &mut TextEdit {
+        match &mut self.capture {
+            Some(c) => &mut c.edit,
+            None => &mut self.scratch,
+        }
+    }
+
+    /// Return in quick capture: adds the to-do and leaves the field ready
+    /// for the next one.
+    pub fn capture_submit(&mut self) {
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        let text = capture
+            .edit
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.is_empty() {
+            return;
+        }
+        capture.edit = focused("");
+        capture.error = None;
+        capture.added.push(text.clone());
+        let topic = capture.topic.clone();
         self.call(move |api| {
-            let result = api.archive(&space, &id, archived);
-            Msg::TopicChanged(space, result)
+            let page = topic.as_ref().map(|(s, p, _)| (s.as_str(), p.as_str()));
+            let result = api.add_todo(&api::todo_id(), &text, page);
+            Msg::TodoAdded(text, result)
         });
     }
 
@@ -2210,6 +2513,14 @@ impl State {
                     self.pages.entry(space.id.clone()).or_insert(Load::Loading);
                     self.load_pages(space.id.clone());
                 }
+                // Reopen the Space home shown last, if it's still there.
+                if let Some(Place::Home(space)) = &self.reopen {
+                    let space = space.clone();
+                    self.reopen = None;
+                    if self.here().is_none() && spaces.iter().any(|s| s.id == space) {
+                        self.open_home(&space);
+                    }
+                }
                 self.me = Some(me);
                 self.spaces = Load::Ready(spaces);
                 // Editing depends on the role.
@@ -2228,6 +2539,18 @@ impl State {
                         None => return,
                     },
                 };
+                // Reopen the page shown last, if it's still there.
+                if let Some(Place::Page(sp, id)) = self.reopen.clone()
+                    && sp == space
+                {
+                    self.reopen = None;
+                    if self.here().is_none()
+                        && let Load::Ready(pages) = &load
+                        && pages.iter().any(|p| p.id == id)
+                    {
+                        self.select(sp, id);
+                    }
+                }
                 self.pages.insert(space, load);
             }
             Msg::Page(space, page, result) => {
@@ -2410,11 +2733,31 @@ impl State {
                     self.load_pages(space);
                 }
             }
-            Msg::Moved(space, from, result) => {
+            Msg::Moved {
+                space,
+                from,
+                notice,
+                result,
+            } => {
                 self.load_pages(space.clone());
+                if self.home.as_ref().is_some_and(|h| h.space == space) {
+                    self.load_home();
+                }
                 match result {
                     // The page shown moved if it or a page above it did.
                     Ok(moved) => {
+                        if let Some(notice) = notice {
+                            self.undo = Some(Undo {
+                                notice,
+                                action: UndoAction::MoveBack {
+                                    space: space.clone(),
+                                    id: moved.id.clone(),
+                                    path: from.clone(),
+                                },
+                                due: None,
+                                held: false,
+                            });
+                        }
                         if let Some(Load::Ready(page)) = &mut self.page
                             && self.selected.as_ref().is_some_and(|(sp, _)| sp == &space)
                             && let Some(rest) = page.path.strip_prefix(&from)
@@ -2430,6 +2773,87 @@ impl State {
                     }
                 }
             }
+            Msg::Archived {
+                space,
+                id,
+                notice,
+                result,
+            } => {
+                match result {
+                    Ok(_) => {
+                        // The page shown went with it: show its Space's home.
+                        let topic = self.page_path(&space, &id);
+                        let shown = match &self.page {
+                            Some(Load::Ready(p))
+                                if self.selected.as_ref().is_some_and(|(s, _)| *s == space) =>
+                            {
+                                Some(p.path.clone())
+                            }
+                            _ => None,
+                        };
+                        if let (Some(t), Some(p)) = (topic, shown)
+                            && (p == t || p.starts_with(&format!("{t}/")))
+                        {
+                            self.open_home(&space);
+                        }
+                        self.undo = Some(Undo {
+                            notice,
+                            action: UndoAction::Restore {
+                                space: space.clone(),
+                                id,
+                            },
+                            due: None,
+                            held: false,
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(message) = self.failed(error) {
+                            self.notice = Some(format!("Couldn't archive the topic: {message}"));
+                        }
+                    }
+                }
+                if self.home.as_ref().is_some_and(|h| h.space == space) {
+                    self.load_home();
+                } else {
+                    self.load_pages(space);
+                }
+            }
+            Msg::Searched(query, result) => match result {
+                Ok(hits) => self.searched(query, hits),
+                Err(error) => {
+                    // An empty list says "No pages match"; a lost session signs out.
+                    if self.failed(error).is_some() {
+                        self.searched(query, Vec::new());
+                    }
+                }
+            },
+            Msg::TodoAdded(text, result) => match result {
+                Ok(added) => {
+                    if self.home.as_ref().is_some_and(|h| h.space == added.space) {
+                        self.load_home();
+                    }
+                    // The page shown has a new to-do: show it, unless edits
+                    // are on their way, which bring the page back anyway.
+                    if self.shown(&added.space, &added.page.id)
+                        && self.saving == 0
+                        && !self.pending()
+                    {
+                        let (space, page) = (added.space, added.page.id);
+                        self.call(move |api| {
+                            let result = api.page(&space, &page);
+                            Msg::Page(space, page, result)
+                        });
+                    }
+                }
+                Err(error) => {
+                    if let Some(message) = self.failed(error)
+                        && let Some(capture) = &mut self.capture
+                    {
+                        capture.added.retain(|t| *t != text);
+                        capture.error = Some(format!("Couldn't add “{text}”: {message}"));
+                    }
+                }
+            },
             Msg::Attachment(src, Ok(bytes)) => {
                 if let Some(cache) = &self.cache {
                     self.images.insert(src.clone(), cache.load(bytes));
@@ -2471,6 +2895,19 @@ impl State {
             }
         }
     }
+}
+
+/// "Archived “Pymble first term” with 3 pages and 2 to-dos": what an
+/// archived topic took with it, counting its pages and open to-dos.
+fn archived_notice(title: &str, pages: usize, todos: usize) -> String {
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    let with = match (pages, todos) {
+        (0, 0) => String::new(),
+        (p, 0) => format!(" with {}", count(p, "page")),
+        (0, t) => format!(" with {}", count(t, "to-do")),
+        (p, t) => format!(" with {} and {}", count(p, "page"), count(t, "to-do")),
+    };
+    format!("Archived “{title}”{with}")
 }
 
 /// An object block's Markdown source, for editing: a simple block's text,
@@ -2579,11 +3016,52 @@ pub fn pick_image(tx: &mut Tx) {
 fn setup(s: &mut State, waker: Waker) {
     s.cache = Some(ImageCache::new(waker.clone()));
     s.waker = Some(waker);
-    // Headless runs (snapshots, scenes) stay off the network and Keychain.
+    // Headless runs (snapshots, scenes) stay off the network, Keychain and
+    // the place file.
     if rune::is_headless() {
         return;
     }
+    s.place_file = std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home).join("Library/Application Support/education.outlearn.notes/mac.json")
+    });
+    s.reopen = s
+        .place_file
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     s.spawn(|| Msg::Restored(Api::restore().map(Arc::new)));
+}
+
+/// App-wide shortcuts, before any field sees them: ⌘K, ⌘[, ⌘] and ⌘N.
+fn on_key_capture(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if !matches!(s.phase, Phase::SignedIn) || ev.mods.shift || ev.mods.alt || ev.mods.ctrl {
+        return false;
+    }
+    if ev.is_command('k') {
+        if s.palette.is_some() {
+            s.close_palette();
+        } else {
+            s.capture = None;
+            s.open_palette(false);
+        }
+    } else if ev.is_command('[') {
+        s.go_back();
+    } else if ev.is_command(']') {
+        s.go_forward();
+    } else if ev.is_command('n') {
+        s.new_page();
+    } else {
+        return false;
+    }
+    true
+}
+
+/// ⌃⌥T from any app: brings Notes forward with quick capture open.
+fn capture_shortcut(s: &mut State, tx: &mut Tx) {
+    if matches!(s.phase, Phase::SignedIn) {
+        s.open_capture();
+    }
+    tx.focus_window("main");
 }
 
 /// A focused editor holding `text`, with the caret at its end.
@@ -2619,6 +3097,21 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     if let Some(key) = s.focus_due.take() {
         tx.focus(key, false);
         changed = true;
+    }
+    let (searching, search_at) = s.palette_poll(clock);
+    changed |= searching;
+    if let Some(at) = search_at {
+        tx.wake_at(at);
+    }
+    // The Undo notice goes after its time, unless the pointer is on it.
+    if let Some(undo) = &mut s.undo {
+        let due = *undo.due.get_or_insert(clock + UNDO_FOR);
+        if clock >= due && !undo.held {
+            s.undo = None;
+            changed = true;
+        } else if !undo.held {
+            tx.wake_at(due);
+        }
     }
     if s.saving == 0 {
         changed |= s.save_due(clock);
@@ -2976,6 +3469,62 @@ fn main() {
                 s.segments.clear();
             }),
             ("home", home_sample),
+            ("palette", |s| {
+                home_sample(s);
+                s.open_palette(false);
+            }),
+            ("palette-search", |s| {
+                home_sample(s);
+                s.open_palette(false);
+                if let Some(p) = &mut s.palette {
+                    p.query = focused("pym");
+                    p.asked = "pym".into();
+                    p.hits = vec![api::SearchHit {
+                        space: "sp_personal".into(),
+                        id: "pg_or000003".into(),
+                        path: "outlearn-reflections/ideas".into(),
+                        title: "Ideas".into(),
+                        snippet: "…a reflection on the **Pymble** handover…".into(),
+                    }];
+                }
+            }),
+            ("palette-move", |s| {
+                sample(s);
+                let shown = s.page.take();
+                home_sample(s);
+                s.select("sp_personal".into(), "pg_or000002".into());
+                s.page = shown;
+                if let Some(Load::Ready(page)) = &mut s.page {
+                    page.id = "pg_or000002".into();
+                    page.path = "outlearn-reflections/a-year-of-ai".into();
+                }
+                s.open_palette(true);
+            }),
+            ("capture", |s| {
+                sample(s);
+                s.open_capture();
+                if let Some(c) = &mut s.capture {
+                    c.topic = Some((
+                        "sp_personal".into(),
+                        "pg_3k9x2m7q".into(),
+                        "Notes app".into(),
+                    ));
+                    c.added = vec!["Email Sam about the Pymble handover".into()];
+                    c.edit = focused("Book Year 9 camp bus");
+                }
+            }),
+            ("undo", |s| {
+                home_sample(s);
+                s.undo = Some(Undo {
+                    notice: archived_notice("Outlearn reflections", 2, 1),
+                    action: UndoAction::Restore {
+                        space: "sp_personal".into(),
+                        id: "pg_or000001".into(),
+                    },
+                    due: None,
+                    held: false,
+                });
+            }),
         ],
         min_size: Some((640.0, 400.0)),
         ..AppSpec::new("Notes", (1040.0, 680.0), init, view::view)
@@ -2985,7 +3534,16 @@ fn main() {
         traffic_lights: Some((16.0, 25.0)),
         drag_regions: true,
     };
-    rune::App::new(spec).chrome(chrome).run();
+    rune::App::new(spec)
+        .chrome(chrome)
+        .on_key_capture(on_key_capture)
+        .global_shortcut_named(
+            "ctrl+alt+t",
+            "add-todo",
+            "Add a to-do in Notes",
+            capture_shortcut,
+        )
+        .run();
 }
 
 #[cfg(test)]
@@ -3001,6 +3559,26 @@ mod tests {
         }
         state.rebuild();
         state
+    }
+
+    /// The sample page, as the server answers a write.
+    fn a_page() -> Page {
+        let mut s = init();
+        sample(&mut s);
+        match s.page {
+            Some(Load::Ready(page)) => page,
+            _ => unreachable!("the sample shows a page"),
+        }
+    }
+
+    /// Shows the home sample's page `id` at `path`, as loaded.
+    fn show(s: &mut State, id: &str, path: &str) {
+        s.select("sp_personal".into(), id.into());
+        s.page = Some(Load::Ready(Page {
+            id: id.into(),
+            path: path.into(),
+            ..a_page()
+        }));
     }
 
     fn runtime(role: &str) -> Runtime<State> {
@@ -3635,15 +4213,34 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("topic-name/pg_or000001").is_none());
 
-        // Archive asks first, saying what goes with it.
-        rt.update(|s, _| s.confirm_archive(Some("pg_or000001".into())));
-        // The rows below slide down to make room.
-        for _ in 0..60 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(rt.find("archive-confirm/pg_or000001").is_some());
-        tap(&mut rt, "archive-no");
-        assert!(rt.find("archive-confirm/pg_or000001").is_none());
+        // Archive acts at once, then offers Undo, saying what went with it.
+        rt.update(|s, _| {
+            s.receive(Msg::Archived {
+                space: "sp_personal".into(),
+                id: "pg_or000001".into(),
+                notice: archived_notice("Outlearn reflections", 2, 1),
+                result: Ok(a_page()),
+            })
+        });
+        assert_eq!(
+            rt.state.undo.as_ref().map(|u| u.notice.as_str()),
+            Some("Archived “Outlearn reflections” with 2 pages and 1 to-do")
+        );
+        assert!(matches!(
+            rt.state.undo.as_ref().map(|u| &u.action),
+            Some(UndoAction::Restore { id, .. }) if id == "pg_or000001"
+        ));
+        rt.update(|s, _| s.undo());
+        assert!(rt.state.undo.is_none());
+        assert_eq!(archived_notice("Ideas", 0, 0), "Archived “Ideas”");
+        assert_eq!(
+            archived_notice("Ideas", 1, 0),
+            "Archived “Ideas” with 1 page"
+        );
+        assert_eq!(
+            archived_notice("Ideas", 0, 3),
+            "Archived “Ideas” with 3 to-dos"
+        );
         // The inbox has no menu; other topics do.
         assert!(rt.find("topic-actions/pg_td000001").is_none());
         assert!(rt.find("topic-actions/pg_or000001").is_some());
@@ -3668,6 +4265,224 @@ mod tests {
         // Pressing it again only folds the Space's pages.
         rt.update(|s, _| s.press_space("sp_personal"));
         assert!(rt.state.home.is_some() && rt.state.collapsed.contains("sp_personal"));
+    }
+
+    #[test]
+    fn the_palette_finds_pages_and_runs_actions_and_back_retraces_them() {
+        let mut state = state("owner");
+        home_sample(&mut state);
+        let mut rt = runtime_of(state);
+        let labels =
+            |s: &State| -> Vec<String> { s.palette_items().into_iter().map(|i| i.label).collect() };
+        let query = |rt: &mut Runtime<State>, q: &str| {
+            rt.update(|s, _| {
+                if let Some(p) = &mut s.palette {
+                    p.query = focused(q);
+                }
+            })
+        };
+
+        // With no query: the page shown before, then actions with shortcuts.
+        rt.update(|s, _| s.open_palette(false));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("palette-query").is_some());
+        let items = rt.state.palette_items();
+        assert_eq!(items[0].label, "Notes app");
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label == "Go back" && i.shortcut == "⌘[")
+        );
+        assert!(!items.iter().any(|i| i.label == "Go forward"));
+        assert!(items.iter().any(|i| i.label == "Go to Notes team"));
+
+        // Each word starts a word of the title, in any order.
+        query(&mut rt, "ai ye");
+        let items = rt.state.palette_items();
+        assert_eq!(items[0].label, "Draft: a year of AI at Knox");
+        assert_eq!(items[0].detail, "Myles's notes · Outlearn reflections");
+        query(&mut rt, "go f");
+        assert_eq!(labels(&rt.state), Vec::<String>::new());
+
+        // Text hits follow titles, without repeating a page already listed,
+        // and only for the query they answer.
+        query(&mut rt, "pym");
+        let hit = |id: &str, title: &str, snippet: &str| api::SearchHit {
+            space: "sp_personal".into(),
+            id: id.into(),
+            path: "outlearn-reflections/ideas".into(),
+            title: title.into(),
+            snippet: snippet.into(),
+        };
+        rt.update(|s, _| {
+            s.searched("py".into(), vec![hit("pg_3k9x2m7q", "Notes app", "")]);
+            s.searched(
+                "pym".into(),
+                vec![
+                    hit("pg_py000001", "Pymble early thoughts", "**Pymble**"),
+                    hit(
+                        "pg_or000003",
+                        "Ideas",
+                        "# Ideas\n\n- [ ] …the **Pymble** handover…",
+                    ),
+                ],
+            );
+        });
+        let items = rt.state.palette_items();
+        assert_eq!(labels(&rt.state), ["Pymble early thoughts", "Ideas"]);
+        assert_eq!(
+            items[1].detail,
+            "Myles's notes · Outlearn reflections · …the Pymble handover…"
+        );
+
+        // Down then Return opens the highlighted row and closes the palette.
+        rt.update(|s, _| {
+            s.palette_key(&Key::Down);
+            s.palette_key(&Key::Up);
+            s.palette_run(None);
+        });
+        assert!(rt.state.palette.is_none());
+        let page = |id: &str| Some(Place::Page("sp_personal".into(), id.into()));
+        let home = Some(Place::Home("sp_personal".into()));
+        assert_eq!(rt.state.here(), page("pg_py000001"));
+
+        // Back and Forward retrace where the window went.
+        rt.update(|s, _| s.go_back());
+        assert_eq!(rt.state.here(), home);
+        rt.update(|s, _| s.go_back());
+        assert_eq!(rt.state.here(), page("pg_3k9x2m7q"));
+        assert!(rt.state.back.is_empty());
+        rt.update(|s, _| s.go_forward());
+        assert_eq!(rt.state.here(), home);
+        rt.update(|s, _| s.go_forward());
+        assert_eq!(rt.state.here(), page("pg_py000001"));
+        assert!(rt.state.ahead.is_empty());
+        // Going somewhere new drops what was ahead.
+        rt.update(|s, _| {
+            s.go_back();
+            show(s, "pg_or000002", "outlearn-reflections/a-year-of-ai");
+        });
+        assert!(rt.state.ahead.is_empty());
+
+        // Moving the page shown: the top of its Space, or into any page but
+        // the one it's in, itself and the To-dos page.
+        rt.update(|s, _| s.open_palette(true));
+        assert_eq!(
+            labels(&rt.state),
+            [
+                "Top of Myles's notes",
+                "Notes app",
+                "Imported",
+                "Ideas",
+                "Pymble early thoughts",
+                "Year 9 camp"
+            ]
+        );
+        query(&mut rt, "pym");
+        assert_eq!(labels(&rt.state), ["Pymble early thoughts"]);
+        rt.update(|s, _| {
+            s.close_palette();
+            s.receive(Msg::Moved {
+                space: "sp_personal".into(),
+                from: "outlearn-reflections/a-year-of-ai".into(),
+                notice: Some("Moved “Draft: a year of AI at Knox” to Pymble early thoughts".into()),
+                result: Ok(Page {
+                    id: "pg_or000002".into(),
+                    path: "pymble-early-thoughts/a-year-of-ai".into(),
+                    ..a_page()
+                }),
+            })
+        });
+        assert!(matches!(
+            rt.state.undo.as_ref().map(|u| &u.action),
+            Some(UndoAction::MoveBack { id, path, .. })
+                if id == "pg_or000002" && path == "outlearn-reflections/a-year-of-ai"
+        ));
+        // An undone move offers no Undo of its own.
+        rt.update(|s, _| {
+            s.undo();
+            s.receive(Msg::Moved {
+                space: "sp_personal".into(),
+                from: "pymble-early-thoughts/a-year-of-ai".into(),
+                notice: None,
+                result: Ok(a_page()),
+            })
+        });
+        assert!(rt.state.undo.is_none());
+
+        // Quick capture files to the topic shown, and keeps the field ready.
+        rt.update(|s, _| {
+            show(s, "pg_or000002", "outlearn-reflections/a-year-of-ai");
+            s.open_capture();
+            *s.capture_edit() = focused("  Buy   oat milk ");
+            s.capture_submit();
+        });
+        rt.frame(1.0 / 60.0);
+        let capture = rt.state.capture.as_ref().expect("capture");
+        assert_eq!(
+            capture.topic.as_ref().map(|t| t.2.as_str()),
+            Some("Outlearn reflections")
+        );
+        assert_eq!(capture.added, ["Buy oat milk"]);
+        assert!(capture.edit.text.is_empty());
+        assert!(rt.find("capture-goes").is_some());
+        // One that fails says so and leaves the list.
+        rt.update(|s, _| {
+            s.receive(Msg::TodoAdded(
+                "Buy oat milk".into(),
+                Err(api::Error::Other("Offline.".into())),
+            ))
+        });
+        let capture = rt.state.capture.as_ref().expect("capture");
+        assert!(capture.added.is_empty());
+        assert!(
+            capture
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Couldn't add “Buy oat milk”"))
+        );
+        // On a Space's home it files to To-dos.
+        rt.update(|s, _| {
+            s.open_home("sp_personal");
+            s.open_capture();
+        });
+        assert!(rt.state.capture.as_ref().is_some_and(|c| c.topic.is_none()));
+
+        // Archiving the topic of the page shown leaves for its Space's home.
+        rt.update(|s, _| {
+            s.close_capture();
+            show(s, "pg_or000002", "outlearn-reflections/a-year-of-ai");
+            s.receive(Msg::Archived {
+                space: "sp_personal".into(),
+                id: "pg_or000001".into(),
+                notice: "Archived “Outlearn reflections” with 2 pages".into(),
+                result: Ok(a_page()),
+            })
+        });
+        assert_eq!(rt.state.here(), home);
+        assert!(rt.state.undo.is_some());
+
+        // At launch the app reopens the page it showed last, once its Space's
+        // pages say it's still there.
+        let mut s = init();
+        s.reopen = Some(Place::Page("sp_team".into(), "pg_zz99yy88".into()));
+        s.receive(Msg::Pages("sp_personal".into(), Ok(Vec::new())));
+        assert!(s.here().is_none() && s.reopen.is_some());
+        let plans = PageSummary {
+            id: "pg_zz99yy88".into(),
+            ..Default::default()
+        };
+        s.receive(Msg::Pages("sp_team".into(), Ok(vec![plans])));
+        assert_eq!(
+            s.here(),
+            Some(Place::Page("sp_team".into(), "pg_zz99yy88".into()))
+        );
+        let mut s = init();
+        s.reopen = Some(Place::Page("sp_team".into(), "pg_gone0000".into()));
+        s.receive(Msg::Pages("sp_team".into(), Ok(Vec::new())));
+        assert!(s.here().is_none() && s.reopen.is_none());
     }
 
     #[test]

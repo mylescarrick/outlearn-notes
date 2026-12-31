@@ -167,6 +167,47 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         Some(home) => home_view(s, home, k, &mut layer),
         None => main(s, k, caret),
     };
+    if let Some(p) = &s.palette {
+        crate::palette::view(s, p, k, &mut layer);
+    }
+    if let Some(capture) = &s.capture {
+        capture_view(capture, k, &mut layer);
+    }
+    if let Some(undo) = &s.undo {
+        layer.push(
+            rune_kit::ToastRegion::new()
+                .toast(
+                    rune_kit::Toast::custom(
+                        "undo",
+                        row()
+                            .w_full()
+                            .gap(12.0)
+                            .center_y()
+                            .child(
+                                text(undo.notice.clone())
+                                    .key("undo-notice")
+                                    .font(k.ty.ui)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .grow(1.0)
+                                    .shrink(),
+                            )
+                            .child(
+                                Button::new("Undo")
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut State| s.undo())
+                                    .build(k)
+                                    .key("undo-button"),
+                            ),
+                    )
+                    .width(480.0)
+                    .on_hover_change(|s: &mut State, held, _| s.hold_undo(held))
+                    .build(k),
+                )
+                .build(k),
+        );
+    }
     let split = SplitView::new(panel)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
@@ -563,7 +604,7 @@ fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El 
                 home.space.clone(),
                 topic.path.clone(),
             );
-            let (r, a) = (id.clone(), id.clone());
+            let (r, a, asp) = (id.clone(), id.clone(), home.space.clone());
             let trigger = Button::new(format!("Actions for {}", topic.title))
                 .label_with(|font, ink| text("···").font(font).color(ink))
                 .control_size(ControlSize::Small)
@@ -583,9 +624,9 @@ fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El 
                 )
                 .separator()
                 .item(
-                    MenuItem::new("Archive topic…")
+                    MenuItem::new("Archive topic")
                         .danger(true)
-                        .on_select(move |s: &mut State| s.confirm_archive(Some(a.clone()))),
+                        .on_select(move |s: &mut State| s.archive_topic(&asp, &a)),
                 )
                 .open(home.menu.as_deref() == Some(j.as_str()))
                 .on_close(|s: &mut State| s.topic_menu(None))
@@ -595,66 +636,6 @@ fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El 
             line = line.child(el().w(28.0));
         }
         column = column.child(hairline(k)).child(line);
-        if home.confirm.as_deref() == Some(topic.id.as_str()) {
-            let n = under.len();
-            let goes = match (n, todos.as_str()) {
-                (0, "0" | "–") => "It".to_string(),
-                (0, t) => format!("Its {t} open to-do{}", if t == "1" { "" } else { "s" }),
-                (n, "0" | "–") => format!("Its {n} page{} go", if n == 1 { "" } else { "s" }),
-                (n, t) => format!(
-                    "Its {n} page{} and {t} open to-do{} go",
-                    if n == 1 { "" } else { "s" },
-                    if t == "1" { "" } else { "s" }
-                ),
-            };
-            let goes = if goes == "It" {
-                "It leaves the sidebar".to_string()
-            } else if n == 0 {
-                format!("{goes} goes with it")
-            } else {
-                format!("{goes} with it")
-            };
-            let yes = id.clone();
-            column = column.child(
-                col()
-                    .key(format!("archive-confirm/{id}"))
-                    .w_full()
-                    .gap(8.0)
-                    .padding(10.0)
-                    .mb(6.0)
-                    .radius(8.0)
-                    .fill(c.layer_02)
-                    .child(
-                        text(format!(
-                            "Archive {}? {goes}. You can restore it from Archived topics below.",
-                            topic.title
-                        ))
-                        .font(k.ty.small)
-                        .color(c.text_base)
-                        .wrap(),
-                    )
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .child(
-                                Button::new("Archive")
-                                    .control_size(ControlSize::Small)
-                                    .variant(ButtonVariant::Danger)
-                                    .on_press(move |s: &mut State| s.archive_topic(&yes, true))
-                                    .build(k)
-                                    .key("archive-yes"),
-                            )
-                            .child(
-                                Button::new("Cancel")
-                                    .control_size(ControlSize::Small)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_press(|s: &mut State| s.confirm_archive(None))
-                                    .build(k)
-                                    .key("archive-no"),
-                            ),
-                    ),
-            );
-        }
         if open {
             let depth = topic.path.matches('/').count();
             for page in under {
@@ -723,7 +704,7 @@ fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El 
         );
         if home.show_archived {
             for topic in archived {
-                let id = topic.id.clone();
+                let (id, sp) = (topic.id.clone(), home.space.clone());
                 let mut line = row()
                     .key(format!("archived/{id}"))
                     .w_full()
@@ -749,7 +730,7 @@ fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El 
                         Button::new("Restore")
                             .control_size(ControlSize::Small)
                             .variant(ButtonVariant::Ghost)
-                            .on_press(move |s: &mut State| s.archive_topic(&id, false))
+                            .on_press(move |s: &mut State| s.restore_topic(&sp, &id))
                             .build(k)
                             .key(format!("restore/{}", topic.id)),
                     );
@@ -772,6 +753,84 @@ fn home_view(s: &State, home: &crate::Home, k: &Kit, layer: &mut Vec<El>) -> El 
                 .child(column)
                 .child(el().grow(1.0)),
         )
+}
+
+/// Quick capture: a to-do field over the window. Return adds and stays
+/// open for the next one; Escape closes it.
+fn capture_view(capture: &crate::Capture, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let goes = match &capture.topic {
+        Some((_, _, title)) => format!("Adds to {title}"),
+        None => "Adds to To-dos".to_string(),
+    };
+    let field = TextInput::new(&capture.edit)
+        .label("New to-do")
+        .placeholder("Add a to-do")
+        .on_edit(|s: &mut State| s.capture_edit())
+        .on_submit(|s: &mut State, _: &mut Tx| s.capture_submit())
+        .on_key(|s: &mut State, ev, _| {
+            let esc = ev.key == Key::Escape;
+            if esc {
+                s.close_capture();
+            }
+            esc
+        })
+        .build(k)
+        .key("capture-text")
+        .w_full();
+    let mut body = col().w_full().gap(8.0).padding(12.0).child(field).child(
+        row()
+            .w_full()
+            .px(2.0)
+            .child(
+                text(goes)
+                    .key("capture-goes")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            )
+            .child(el().grow(1.0))
+            .child(
+                text("Return adds · Esc closes")
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            ),
+    );
+    for (i, added) in capture.added.iter().enumerate() {
+        body = body.child(
+            row()
+                .key(format!("capture-added/{i}"))
+                .px(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(rune::icon(&glyphs::CHECK, 14.0).color(c.icon_faint))
+                .child(
+                    text(added.clone())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        );
+    }
+    if let Some(error) = &capture.error {
+        body = body.child(
+            text(error.clone())
+                .key("capture-error")
+                .font(k.ty.small)
+                .color(c.text_accent)
+                .wrap()
+                .px(2.0),
+        );
+    }
+    rune_kit::Dialog::new("capture", "New to-do")
+        .open(true)
+        .header(false)
+        .width(480.0)
+        .fit()
+        .body_padded(false)
+        .click_outside(true)
+        .on_close(|s: &mut State| s.close_capture())
+        .child(body)
+        .build(k, layer);
 }
 
 fn hairline(k: &Kit) -> El {

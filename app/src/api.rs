@@ -88,6 +88,17 @@ pub struct Todo {
     pub checked: bool,
 }
 
+/// A page whose text has the words searched for.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SearchHit {
+    pub space: String,
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    /// Where the words are, with them wrapped in `**`.
+    pub snippet: String,
+}
+
 /// Where a new to-do went.
 #[derive(Deserialize)]
 pub struct AddedTodo {
@@ -534,6 +545,21 @@ impl Api {
     /// Page IDs and Space IDs are URL-safe, so they go in the path as is.
     pub fn page(&self, space: &str, page: &str) -> Result<Page> {
         self.get(&format!("spaces/{space}/pages/{page}"))
+    }
+
+    /// Pages in every Space whose text has the words in `query`, each word
+    /// matched as a prefix.
+    pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        let q: String = query
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        self.get(&format!("search?q={q}"))
     }
 
     /// Every page's to-dos, done ones too.
