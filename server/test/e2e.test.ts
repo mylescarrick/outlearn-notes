@@ -397,6 +397,19 @@ test("the app's JSON API reads Spaces and pages with the same token as /mcp", as
   expect((await get(`spaces/${team}/pages/${page.id}`)).json.path).toBe("plan/next-steps")
   expect((await get("spaces/personal/pages")).json.pages.length).toBeGreaterThan(0)
 
+  // Search matches words as prefixes, across Spaces or in one.
+  const hits = (await get("search?q=Nex%20ste")).json
+  expect(hits).toEqual([
+    expect.objectContaining({
+      space: team,
+      id: page.id,
+      path: "plan/next-steps",
+      title: "Next steps",
+    }),
+  ])
+  expect((await get(`search?q=next&space=${spaces[0].id}`)).json).toEqual([])
+  expect((await get("search?q=")).json).toEqual([])
+
   expect(await get(`spaces/${team}/pages/nope`)).toEqual({
     status: 404,
     json: { error: 'No page "nope" in this Space.' },

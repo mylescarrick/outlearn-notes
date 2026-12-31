@@ -19,6 +19,7 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
 //   POST  /mcp/api/todos                               add one {text, id?, space?, page? | topic?}
 //   PATCH /mcp/api/todos                               tick one {space, page, todo, checked, expect}
+//   GET   /mcp/api/search?q=<words>                    pages whose text has the words, in every Space (&space=: one)
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
 //   GET   /mcp/api/spaces/<space>/attachments/<id>     an attachment and a download URL
@@ -120,7 +121,8 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     .map(decodeURIComponent)
   const [first, space = "", kind] = parts
   const key =
-    parts.length === 1 && (first === "me" || first === "spaces" || first === "todos")
+    parts.length === 1 &&
+    (first === "me" || first === "spaces" || first === "todos" || first === "search")
       ? first
       : first === "spaces" && kind === "pages"
         ? parts.length === 3
@@ -173,6 +175,12 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
       case "PATCH todos": {
         const { space, page, todo, checked, expect } = await body(setTodoBody)
         return Response.json(await ops.setTodo(space, page, todo, checked, expect))
+      }
+      case "GET search": {
+        const params = new URL(request.url).searchParams
+        return Response.json(
+          await ops.search(params.get("q") ?? "", params.get("space") || undefined),
+        )
       }
       case "GET pages": {
         const archived = new URL(request.url).searchParams.get("archived") === "1"
