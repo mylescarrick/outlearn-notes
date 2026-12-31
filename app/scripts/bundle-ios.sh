@@ -11,6 +11,7 @@ case ${1:?$usage} in
   *) echo "$usage" >&2; exit 2 ;;
 esac
 out=${2:?$usage}
+rustup target add "$target" # A fresh Mac doesn't have it.
 build=${NOTES_BUILD:-1}
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 
