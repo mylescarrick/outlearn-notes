@@ -75,7 +75,11 @@ Adapted from portona-deploy and outlearn26.
   Access, for setting up `/authorize`; `debug` (`--scopes debug`) adds Workers logs and
   tail; `ai` (`--scopes ai`) adds calling Workers AI, for the assistant in `cf dev`.
 - In an orb, `cf-login` prints an `ACTION REQUIRED cloudflare-login` line with a link and code, and
-  exits 75. Show the link and code to the user, wait for them to approve, then rerun it.
+  exits 75. Do everything else that can go first, because the code lasts 5 minutes. Then end your
+  turn with the whole link, whose `?user_code=` fills in the code, as a Markdown link, when it
+  expires in Sydney time, and the code alone in a `copy` code block in case the page asks for it.
+  Never put the code in bold or inline: Myles copies it on his phone. Once he approves, rerun it;
+  if it expired, rerunning gives a new link.
 - Keep one login for a whole sequence of work, so Myles approves one code rather than one per
   deploy. Before asking, work out what the sequence needs and sign in once with the smallest scope
   set that covers all of it: changing sets needs a new approval.

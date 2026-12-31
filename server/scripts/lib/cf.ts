@@ -129,7 +129,7 @@ export async function ensureCfLogin({
     [
       "",
       `ACTION REQUIRED cloudflare-login url=${pending.url} code=${pending.code} expires=${pending.expiresAt}`,
-      `Sign in to Cloudflare (${scopeSet} scopes): open the link, enter the code, and approve.`,
+      `Sign in to Cloudflare (${scopeSet} scopes): open the link, which has the code filled in, and approve.`,
       `  Link: ${pending.url}`,
       `  Code: ${pending.code}`,
       `  Expires: ${expires.toLocaleTimeString("en-AU", { timeZone: "Australia/Sydney" })} Sydney (${Math.max(0, Math.round((expires.getTime() - Date.now()) / 60_000))} min)`,
@@ -222,12 +222,15 @@ async function startDeviceLogin(env: NodeJS.ProcessEnv, scopeSet: ScopeSet): Pro
   while (Date.now() - startedAt < 30_000) {
     await new Promise((done) => setTimeout(done, 250))
     const output = readFileSync(logFile, "utf8")
-    const url = output.match(/https:\/\/\S+\/device\S*/)?.[0]
+    const page = output.match(/https:\/\/\S+\/device\S*/)?.[0]
     const code = output.match(/enter the code:\s+(\S+)/)?.[1]
-    if (url && code && child.pid) {
+    if (page && code && child.pid) {
+      // cf opens this link in a browser itself but prints only the bare one.
+      const url = new URL(page)
+      url.searchParams.set("user_code", code)
       const minutes = Number(output.match(/You have (\d+) minutes/)?.[1] ?? 5)
       const pending = {
-        url,
+        url: url.href,
         code,
         expiresAt: new Date(startedAt + minutes * 60_000).toISOString(),
         pid: child.pid,

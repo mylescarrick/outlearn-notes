@@ -99,8 +99,8 @@ environment variables on `mylescarrick/notes`, so every orb has them; never comm
 
 Normally a release deploys (below). To deploy a change by hand:
 
-1. `bun run cf-login`, and approve the link and code it prints (in an orb it exits 75; rerun it
-   after approving).
+1. `bun run cf-login`, and approve at the link it prints, which has the code filled in (in an orb
+   it exits 75; rerun it after approving).
 2. Apply new migrations, if any: `env -u CLOUDFLARE_API_TOKEN bunx cf d1 list`, then
    `env -u CLOUDFLARE_API_TOKEN bunx cf d1 migrations apply <database-id>`.
 3. `bun run deploy`. It refuses to deploy unless all four variables are set.
