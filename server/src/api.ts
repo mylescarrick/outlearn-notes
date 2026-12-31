@@ -14,11 +14,12 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/spaces                              Spaces, with the caller's role
 //   GET   /mcp/api/spaces/<space>/pages                the Space's page list (?archived=1: and archived ones)
 //   POST  /mcp/api/spaces/<space>/pages                create a page {path, title, markdown?}
-//   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks
+//   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks, with its to-dos
 //   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?, path?, archived?}
 //   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
 //   POST  /mcp/api/todos                               add one {text, id?, space?, page? | topic?}
-//   PATCH /mcp/api/todos                               tick one {space, page, todo, checked, expect}
+//   PATCH /mcp/api/todos                               tick or reword one {space, page, todo, checked, expect, text?}
+//   POST  /mcp/api/todos/delete                        delete one {space, page, todo, expect}
 //   GET   /mcp/api/search?q=<words>                    pages whose text has the words, in every Space (&space=: one)
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
@@ -101,7 +102,9 @@ const setTodoBody = z.object({
   todo: z.string(),
   checked: z.boolean(),
   expect: z.string(),
+  text: z.string().min(1).max(2000).optional(),
 })
+const deleteTodoBody = setTodoBody.pick({ space: true, page: true, todo: true, expect: true })
 const askBody = z.object({
   id: z.string().regex(/^[a-z0-9]{12}$/),
   text: z.string().trim().min(1).max(4000),
@@ -124,17 +127,19 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     parts.length === 1 &&
     (first === "me" || first === "spaces" || first === "todos" || first === "search")
       ? first
-      : first === "spaces" && kind === "pages"
-        ? parts.length === 3
-          ? "pages"
-          : "page"
-        : first === "spaces" && kind === "versions" && parts.length === 3
-          ? "versions"
-          : first === "spaces" && kind === "attachments" && parts.length <= 4
-            ? parts.length === 3
-              ? "attachments"
-              : "attachment"
-            : "none"
+      : first === "todos" && space === "delete" && parts.length === 2
+        ? "delete-todo"
+        : first === "spaces" && kind === "pages"
+          ? parts.length === 3
+            ? "pages"
+            : "page"
+          : first === "spaces" && kind === "versions" && parts.length === 3
+            ? "versions"
+            : first === "spaces" && kind === "attachments" && parts.length <= 4
+              ? parts.length === 3
+                ? "attachments"
+                : "attachment"
+              : "none"
   // A page path's slashes may arrive encoded or not.
   const page = parts.slice(3).join("/")
   const body = async <T>(schema: z.ZodType<T>) => {
@@ -173,8 +178,12 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
         return Response.json(result, { status: result.added ? 201 : 200 })
       }
       case "PATCH todos": {
-        const { space, page, todo, checked, expect } = await body(setTodoBody)
-        return Response.json(await ops.setTodo(space, page, todo, checked, expect))
+        const { space, page, todo, checked, expect, text } = await body(setTodoBody)
+        return Response.json(await ops.setTodo(space, page, todo, checked, expect, text))
+      }
+      case "POST delete-todo": {
+        const { space, page, todo, expect } = await body(deleteTodoBody)
+        return Response.json(await ops.deleteTodo(space, page, todo, expect))
       }
       case "GET search": {
         const params = new URL(request.url).searchParams

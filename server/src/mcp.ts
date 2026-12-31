@@ -162,7 +162,7 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     },
     ({ space, page }) =>
       run(async () => {
-        const { source: _source, ...rest } = await ops.readPage(space, page)
+        const { source: _source, todos: _todos, ...rest } = await ops.readPage(space, page)
         return rest
       }),
   )

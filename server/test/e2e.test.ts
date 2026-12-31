@@ -806,6 +806,28 @@ test("to-dos: added once, listed by Space and page, ticked on their page", async
   expect((await listed())[0][1]).toHaveLength(2)
   expect((await listed("?done=1"))[0][1]).toHaveLength(3)
 
+  // Rewording and deleting one. The page lists its to-dos as the list does.
+  const doomed = { text: "Buy mlk", id: "mmmmmmmm1234" }
+  await todos("POST", doomed)
+  const milk = { space: "personal", page: "to-dos", todo: doomed.id }
+  const reworded = { ...milk, checked: false, expect: "Buy mlk", text: " Buy\nmilk " }
+  expect((await todos("PATCH", reworded)).status).toBe(200)
+  expect((await todos("PATCH", reworded)).status).toBe(409)
+  expect((await todos("PATCH", { ...reworded, expect: "Buy milk", text: " " })).status).toBe(400)
+  const read = async () => {
+    const res = await fetch(`${origin}/mcp/api/spaces/personal/pages/to-dos`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    return ((await res.json()) as any).todos.map((t: any) => [t.id, t.text, t.checked])
+  }
+  const renewed = ["abcdefgh1234", "Renew passport", true]
+  expect(await read()).toEqual([renewed, [doomed.id, "Buy milk", false]])
+  const remove = async (body: object) => (await todos("POST", body, "/delete")).status
+  expect(await remove({ ...milk, expect: "Buy mlk" })).toBe(409)
+  expect(await remove({ ...milk, expect: "Buy milk" })).toBe(200)
+  expect(await remove({ ...milk, expect: "Buy milk" })).toBe(409)
+  expect(await read()).toEqual([renewed])
+
   // Refusals: a stale tick, someone else's Space, a viewer, bad input.
   expect((await todos("PATCH", { ...tick, checked: false, expect: "Old text" })).status).toBe(409)
   expect(

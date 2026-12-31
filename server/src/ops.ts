@@ -284,9 +284,23 @@ export function operations(user: UserProps, origin: string, as?: Actor) {
       return { space: space.id, ...(await stub.addTodo(actor, { ...input, text })) }
     },
 
-    async setTodo(spaceId: string, page: string, todo: string, checked: boolean, expect: string) {
+    async setTodo(
+      spaceId: string,
+      page: string,
+      todo: string,
+      checked: boolean,
+      expect: string,
+      words?: string,
+    ) {
+      const text = words?.replace(/\s+/g, " ").trim()
+      if (text === "") throw new BadInput("A to-do needs text.")
       const { space, stub } = await open(spaceId, "editor")
-      return { space: space.id, ...(await stub.setTodo(actor, page, todo, checked, expect)) }
+      return { space: space.id, ...(await stub.setTodo(actor, page, todo, checked, expect, text)) }
+    },
+
+    async deleteTodo(spaceId: string, page: string, todo: string, expect: string) {
+      const { space, stub } = await open(spaceId, "editor")
+      return { space: space.id, ...(await stub.deleteTodo(actor, page, todo, expect)) }
     },
 
     // Searches one Space, or every Space the caller is in.

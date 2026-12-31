@@ -26,7 +26,7 @@ import {
   toSimple,
   writeRich,
 } from "./rich"
-import { addTodo, checkTodo, todosOf } from "./todos"
+import { addTodo, checkTodo, removeTodo, rewordTodo, type Todo, todosOf } from "./todos"
 
 // One Space: the single writer for its pages. Edits apply to the pages
 // table at once, so readers see them immediately, and are committed to the
@@ -322,6 +322,7 @@ export class Space extends DurableObject<Env> {
       updatedAt: row.updated_at,
       updatedBy: row.updated_by,
       blocks: page.blocks as Array<Block | RichBlock>,
+      todos: listed(page),
       markdown: markdownOf(page),
       source: row.source,
     }
@@ -356,7 +357,7 @@ export class Space extends DurableObject<Env> {
         id: row.id,
         path: row.path,
         title: row.title,
-        todos: todosOf(load(row)).filter((t) => t.text.trim() && (includeDone || !t.checked)),
+        todos: listed(load(row)).filter((t) => includeDone || !t.checked),
       }))
       .filter((page) => page.todos.length > 0)
   }
@@ -710,10 +711,46 @@ export class Space extends DurableObject<Env> {
     return { page, todo, added: true, newPage: target.row === null }
   }
 
-  // Ticks or unticks a to-do. `expect` is its text as the caller read it: a
-  // Markdown task item is known only by its place in its block, so without
-  // it a list that changed could get the wrong item ticked.
-  async setTodo(actor: Actor, ref: string, id: string, checked: boolean, expect: string) {
+  // Ticks or unticks a to-do, and rewords it when given `text`.
+  async setTodo(
+    actor: Actor,
+    ref: string,
+    id: string,
+    checked: boolean,
+    expect: string,
+    text?: string,
+  ) {
+    const verb = text !== undefined ? "Reword" : checked ? "Tick" : "Untick"
+    const page = await this.changeTodo(actor, ref, id, expect, verb, (page, todo) => {
+      const reworded = text !== undefined && text !== todo.text
+      if (todo.checked === checked && !reworded) return false
+      if (todo.checked !== checked) checkTodo(page, id, checked)
+      if (reworded) rewordTodo(page, id, text)
+      return true
+    })
+    return { page, todo: id, checked }
+  }
+
+  async deleteTodo(actor: Actor, ref: string, id: string, expect: string) {
+    const page = await this.changeTodo(actor, ref, id, expect, "Delete", (page) => {
+      removeTodo(page, id)
+      return true
+    })
+    return { page, todo: id }
+  }
+
+  // Applies `change` to a page for one of its to-dos, unless it returns false.
+  // `expect` is the to-do's text as the caller read it: a Markdown task item is
+  // known only by its place in its block, so without it a list that changed
+  // could get the wrong item changed.
+  private async changeTodo(
+    actor: Actor,
+    ref: string,
+    id: string,
+    expect: string,
+    verb: string,
+    change: (page: AnyPage, todo: Todo) => boolean,
+  ): Promise<PageSummary> {
     const find = () => {
       const row = this.row(ref)
       const page = load(row)
@@ -723,19 +760,18 @@ export class Space extends DurableObject<Env> {
           `${CONFLICT} to-do "${id}" ${todo ? "changed" : "was deleted"} since you loaded it.`,
         )
       }
-      return { row, page, todo }
+      const next = structuredClone(page)
+      return { row, page, next, changed: change(next, todo) }
     }
-    const { row, todo } = find()
-    if (todo.checked === checked) return { page: this.summary(row.id), todo: id, checked }
-    const message = `${checked ? "Tick" : "Untick"} a to-do on ${row.path}`
+    const { row, changed } = find()
+    if (!changed) return this.summary(row.id)
+    const message = `${verb} a to-do on ${row.path}`
     const { page } = await this.edit(actor, filesOf(row.file), message, () => {
       const now = find()
-      const next = structuredClone(now.page)
-      checkTodo(next, id, checked)
-      this.putPage(next, now.row.path, now.row.archived === 1, actor)
-      return { pageId: now.row.id, ...measure(now.page, next) }
+      this.putPage(now.next, now.row.path, now.row.archived === 1, actor)
+      return { pageId: now.row.id, ...measure(now.page, now.next) }
     })
-    return { page, todo: id, checked }
+    return page
   }
 
   // Sets a page's content back to what it was at a commit.
@@ -1235,6 +1271,9 @@ const richMarkdownFile = (page: RichPage) => {
   const simple = toSimple(page)
   return writePage({ ...simple, extra: { format: "rich", ...simple.extra } })
 }
+
+// The to-dos on a page that say something.
+const listed = (page: AnyPage) => todosOf(page).filter((t) => t.text.trim())
 
 function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>) {
   const index = (id: string) => {
