@@ -537,6 +537,93 @@ pub fn tasks(markdown: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Part of a page's Markdown, set in by `indent` columns.
+#[derive(Debug, PartialEq)]
+pub enum Piece {
+    /// The `n`th task item, on a line of its own, and its words' Markdown.
+    Task {
+        n: usize,
+        indent: usize,
+        words: String,
+    },
+    /// Anything else. The task items it holds count from `first`.
+    Text {
+        first: usize,
+        indent: usize,
+        markdown: String,
+    },
+}
+
+/// Splits Markdown so each task item that's one line of a bullet list stands
+/// alone. `tasks` is where they are, from [`tasks`]; the rest stay as text.
+pub fn pieces(markdown: &str, tasks: &[usize]) -> Vec<Piece> {
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    // Whether a line can't be more of the item above it.
+    let ends_item = |line: Option<&&str>| {
+        let Some(line) = line.map(|l| l.trim()) else {
+            return true;
+        };
+        let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        line.is_empty()
+            || ["- ", "* ", "+ "].iter().any(|m| line.starts_with(m))
+            || (number.len() < line.len() && (number.starts_with(". ") || number.starts_with(") ")))
+    };
+    let mut pieces = Vec::new();
+    // The lines of the text piece being read, set in as its first is.
+    let mut text: Vec<&str> = Vec::new();
+    let mut base = 0;
+    let mut first = 0;
+    let mut n = 0;
+    let flush = |text: &mut Vec<&str>, pieces: &mut Vec<Piece>, first, indent| {
+        let markdown = text.join("\n").trim_end().to_owned();
+        if !markdown.is_empty() {
+            pieces.push(Piece::Text {
+                first,
+                indent,
+                markdown,
+            });
+        }
+        text.clear();
+    };
+    let lines: Vec<&str> = markdown.split('\n').collect();
+    let mut start = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let end = start + line.len();
+        let here = tasks[n..].iter().take_while(|at| **at < end).count();
+        let indent = indent_of(line);
+        if here == 1 {
+            let bracket = tasks[n] - start;
+            let marker = line[indent..bracket].trim_end();
+            if ["-", "*", "+"].contains(&marker) && ends_item(lines.get(i + 1)) {
+                flush(&mut text, &mut pieces, first, base);
+                pieces.push(Piece::Task {
+                    n,
+                    indent,
+                    words: line[bracket + 3..].trim().to_owned(),
+                });
+                n += 1;
+                start = end + 1;
+                continue;
+            }
+        }
+        if !line.trim().is_empty() {
+            if !text.is_empty() && indent < base {
+                flush(&mut text, &mut pieces, first, base);
+            }
+            if text.is_empty() {
+                (base, first) = (indent, n);
+            }
+            text.push(line.get(base..).unwrap_or(line));
+        } else if !text.is_empty() {
+            text.push("");
+        }
+        n += here;
+        start = end + 1;
+    }
+    flush(&mut text, &mut pieces, first, base);
+    pieces
+}
+
 /// The attachments a page shows as images (`att:<id>`).
 pub fn images(page: &api::Page) -> Vec<String> {
     use pulldown_cmark::{Event, Parser, Tag};
@@ -618,6 +705,36 @@ mod tests {
         let f: Fixture =
             serde_json::from_str(include_str!("../../spec/fixtures/rich/basic.json")).unwrap();
         f.blocks
+    }
+
+    #[test]
+    fn task_items_stand_alone_and_the_rest_of_the_page_stays_whole() {
+        let source = "Intro\n\n- [ ] a **b**\n  - detail\n    - deeper\n  - [x] nested\n- after\n\n1. [ ] numbered\n\n```\n- [ ] code\n```\n\n* [ ] two\n  lines\n* [ ] last";
+        let task = |n, indent, words: &str| Piece::Task {
+            n,
+            indent,
+            words: words.into(),
+        };
+        let text = |first, indent, markdown: &str| Piece::Text {
+            first,
+            indent,
+            markdown: markdown.into(),
+        };
+        let expected = [
+            text(0, 0, "Intro"),
+            task(0, 0, "a **b**"),
+            text(1, 2, "- detail\n  - deeper"),
+            task(1, 2, "nested"),
+            text(
+                2,
+                0,
+                "- after\n\n1. [ ] numbered\n\n```\n- [ ] code\n```\n\n* [ ] two\n  lines",
+            ),
+            task(4, 0, "last"),
+        ];
+        assert_eq!(pieces(source, &tasks(source)), expected);
+        // An indented code block keeps its indent.
+        assert_eq!(pieces("a\n\n    code", &[]), [text(0, 0, "a\n\n    code")]);
     }
 
     #[test]
@@ -758,6 +875,7 @@ mod tests {
             updated_by: None,
             format: "rich".into(),
             blocks: fixture(),
+            todos: vec![],
         };
         let markdown = super::markdown(&page);
         for expected in [

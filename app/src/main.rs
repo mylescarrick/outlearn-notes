@@ -3312,6 +3312,7 @@ fn sample(s: &mut State) {
         updated_by: Some("Myles".into()),
         format: "simple".into(),
         blocks: fixture.blocks,
+        todos: Vec::new(),
     }));
     s.rebuild();
     if let Some(png) = sample_png() {
@@ -3341,6 +3342,7 @@ fn rich_sample(s: &mut State) {
         updated_by: Some("Myles".into()),
         format: "rich".into(),
         blocks: fixture.blocks,
+        todos: Vec::new(),
     }));
     s.segments.clear();
     s.rebuild();

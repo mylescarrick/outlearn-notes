@@ -154,6 +154,9 @@ pub struct Page {
     #[serde(default = "simple")]
     pub format: String,
     pub blocks: Vec<Block>,
+    /// The to-dos in the blocks, in order.
+    #[serde(default)]
+    pub todos: Vec<Todo>,
 }
 
 fn simple() -> String {
@@ -598,7 +601,8 @@ impl Api {
         )
     }
 
-    /// Ticks or unticks a to-do. `expect` is its text as last read.
+    /// Ticks or unticks a to-do, and rewords it to `text` when given. `expect`
+    /// is its text as last read.
     pub fn set_todo(
         &self,
         space: &str,
@@ -606,39 +610,25 @@ impl Api {
         todo: &str,
         checked: bool,
         expect: &str,
+        text: Option<&str>,
     ) -> Result<()> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "space": space, "page": page, "todo": todo, "checked": checked, "expect": expect,
         });
+        if let Some(text) = text {
+            body["text"] = text.into();
+        }
         self.call::<serde_json::Value>("todos", Some(("PATCH", body)))?;
         Ok(())
     }
 
-    /// Ticks or unticks the `n`th of a page's `count` to-dos, counting as they
-    /// read down it. Refused as a conflict if the page doesn't match that any
-    /// more.
-    pub fn set_nth_todo(
-        &self,
-        space: &str,
-        page: &str,
-        n: usize,
-        count: usize,
-        checked: bool,
-    ) -> Result<()> {
-        let changed = || Error::Conflict("The page has changed. Try again.".into());
-        let todos: Vec<Todo> = self
-            .todos()?
-            .into_iter()
-            .filter(|s| s.space.id == space)
-            .flat_map(|s| s.pages)
-            .filter(|p| p.id == page)
-            .flat_map(|p| p.todos)
-            .collect();
-        let todo = todos.get(n).ok_or_else(changed)?;
-        if todos.len() != count || todo.checked == checked {
-            return Err(changed());
-        }
-        self.set_todo(space, page, &todo.id, checked, &todo.text)
+    /// Deletes a to-do. `expect` is its text as last read.
+    pub fn delete_todo(&self, space: &str, page: &str, todo: &str, expect: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "space": space, "page": page, "todo": todo, "expect": expect,
+        });
+        self.call::<serde_json::Value>("todos/delete", Some(("POST", body)))?;
+        Ok(())
     }
 
     /// Applies block edits, all or none, and returns the page as it is now.
