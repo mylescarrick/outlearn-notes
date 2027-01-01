@@ -703,7 +703,18 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
             ..Default::default()
         };
         let sent = if todo.deleted {
-            api.delete_todo(&at.space, &at.page, &there.id, &there.text)
+            // What the person saw before deleting, not the latest from sync.
+            let notes = todo
+                .noted
+                .as_deref()
+                .or_else(|| todo.notes.as_ref().map(|n| n.text.as_str()));
+            api.delete_todo(
+                &at.space,
+                &at.page,
+                &there.id,
+                &there.text,
+                notes.unwrap_or_default(),
+            )
         } else if change != api::TodoChange::default() {
             api.set_todo(&at.space, &at.page, &there.id, &there.text, &change)
                 .map(drop)
@@ -867,7 +878,9 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
     for (mut there, here) in list.into_iter().zip(pairs) {
         let mut shift = None;
         if let Some((here, over)) = here.map(|i| (&todos[i], &unders[i])) {
-            let unsent = here.waiting() && !settled(here);
+            // A refresh during Undo must not authorise deleting new notes.
+            let stale_delete = here.deleted && here.noted.is_none() && here.notes != there.notes;
+            let unsent = here.waiting() && !settled(here) && !stale_delete;
             if unsent && here.says(&there.text) {
                 there.done = here.done;
                 there.deleted = here.deleted;
@@ -6362,6 +6375,26 @@ mod tests {
             }
             std::fs::remove_dir_all(path.parent().unwrap()).ok();
         }
+    }
+
+    #[test]
+    fn a_refresh_during_undo_does_not_confirm_deleting_notes_added_elsewhere() {
+        let mut todos = vec![on("pg", "a", "Collect keys", false)];
+        let mut there = todos[0].clone();
+        todos[0].deleted = true;
+        there.notes = Some(Text {
+            text: "Before six".into(),
+            marks: vec![],
+        });
+        merge(
+            &mut todos,
+            Synced {
+                list: Some(vec![there]),
+                ..Synced::default()
+            },
+        );
+        assert!(!todos[0].deleted && !todos[0].waiting());
+        assert_eq!(todos[0].notes.as_ref().unwrap().text, "Before six");
     }
 
     #[test]

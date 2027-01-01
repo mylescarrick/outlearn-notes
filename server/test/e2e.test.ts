@@ -1069,9 +1069,36 @@ test("to-dos under to-dos, and their notes, over the API and MCP", async () => {
 
   // Deleting one takes what's under it when asked; else that moves up.
   const gone = { ...on, todo: child.id, expect: child.text }
-  expect((await api("POST", "todos/delete", gone)).status).toBe(200)
+  // Build 8 sends the title but has never seen the notes. A queued delete
+  // must not remove notes added elsewhere, even when the title still matches.
+  expect((await api("POST", "todos/delete", gone)).status).toBe(409)
+  expect((await api("POST", "todos/delete", { ...gone, expectNotes: "Old" })).status).toBe(409)
+  expect(
+    (await api("PATCH", "todos", { ...gone, checked: false, text: "Choose a host" })).status,
+  ).toBe(200)
+  expect((await shape(pod.id)).slice(2)).toEqual([
+    "0xDone",
+    "1 Choose a host: Ask Sam",
+    "2xDeeper: n",
+  ])
+  const seen = { ...gone, expect: "Choose a host", expectNotes: "Ask Sam" }
+  expect((await api("POST", "todos/delete", seen)).status).toBe(200)
   expect((await shape(pod.id)).slice(2)).toEqual(["0xDone", "1xDeeper: n"])
-  await api("POST", "todos/delete", { ...on, todo: done.id, expect: "Done", under: true })
+  const tree = { ...on, todo: done.id, expect: "Done", under: true }
+  expect((await api("POST", "todos/delete", tree)).status).toBe(409)
+  const deeper = (await read(pod.id)).todos.at(-1)
+  expect(
+    (
+      await api("POST", "todos/delete", {
+        ...on,
+        todo: deeper.id,
+        expect: "Deeper",
+        expectNotes: "n",
+      })
+    ).status,
+  ).toBe(200)
+  expect((await api("POST", "todos", { ...on, text: "Plain", parent: done.id })).status).toBe(201)
+  expect((await api("POST", "todos/delete", tree)).status).toBe(200)
   expect(await shape(pod.id)).toEqual(["0 Plan", "0xPlan"])
 
   // Refusals change nothing.
@@ -1088,6 +1115,14 @@ test("to-dos under to-dos, and their notes, over the API and MCP", async () => {
   const old = await make("old", "- [ ] one\n\n  n1\n- [ ] two\n\n  n2\n- [ ] three\n\n  n3")
   const [one, two, three] = old.blocks
   const plain = ({ notes: _notes, id: _id, rev: _rev, ...b }: any) => b
+  // Mac 0.8.0 can move a task past an unchanged block and reword it in
+  // the same save. There is no reliable way to attach its unseen notes.
+  const move = await edit(old.id, [
+    { op: "delete", block: two.id, rev: 1 },
+    { op: "insert", after: three.id, values: [{ ...plain(two), text: "second" }] },
+  ])
+  expect(move.status).toBe(409)
+  expect((await read(old.id)).blocks).toEqual(old.blocks)
   await edit(old.id, [
     { op: "replace", block: one.id, rev: 1, value: { ...plain(one), text: "one!" } },
     { op: "delete", block: two.id, rev: 1 },

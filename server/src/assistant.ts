@@ -558,7 +558,7 @@ export class Assistant extends DurableObject<Env> {
       const as = change.as ?? said({ text: change.text, level: 0, checked: false })
       // Not when it has to-dos under it: they were put there since.
       if (!todo || said(todo) !== as || todosUnder(now.todos, todo.id).length > 0) return false
-      await ops.deleteTodo(SPACE, now.id, todo.id, todo.text)
+      await ops.deleteTodo(SPACE, now.id, todo.id, todo.text, false, todo.notes?.text)
       if (change.newPage) {
         const left = await ops.readPage(SPACE, now.id)
         // Not once it's been renamed: it's the person's topic now.

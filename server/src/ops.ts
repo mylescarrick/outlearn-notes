@@ -330,9 +330,19 @@ export function operations(user: UserProps, origin: string, as?: Actor) {
       return { space: space.id, ...done }
     },
 
-    async deleteTodo(spaceId: string, page: string, todo: string, expect: string, under = false) {
+    async deleteTodo(
+      spaceId: string,
+      page: string,
+      todo: string,
+      expect: string,
+      under = false,
+      expectNotes = "",
+    ) {
       const { space, stub } = await open(spaceId, "editor")
-      return { space: space.id, ...(await stub.deleteTodo(actor, page, todo, expect, under)) }
+      return {
+        space: space.id,
+        ...(await stub.deleteTodo(actor, page, todo, expect, under, expectNotes)),
+      }
     },
 
     // Searches one Space, or every Space the caller is in.

@@ -798,10 +798,18 @@ impl Api {
         Ok(())
     }
 
-    /// Deletes a to-do and what's under it. `expect` is its text as last read.
-    pub fn delete_todo(&self, space: &str, page: &str, todo: &str, expect: &str) -> Result<()> {
+    /// Deletes a to-do only if its title and notes still match.
+    pub fn delete_todo(
+        &self,
+        space: &str,
+        page: &str,
+        todo: &str,
+        expect: &str,
+        expect_notes: &str,
+    ) -> Result<()> {
         let body = serde_json::json!({
             "space": space, "page": page, "todo": todo, "expect": expect, "under": true,
+            "expectNotes": expect_notes,
         });
         self.call::<serde_json::Value>("todos/delete", Some(("POST", body)))?;
         Ok(())

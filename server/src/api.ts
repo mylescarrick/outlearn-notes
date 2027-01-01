@@ -20,7 +20,7 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
 //   POST  /mcp/api/todos                               add one {text, marks?, notes?, id?, space?, page? | topic?, parent?, parentExpect?}
 //   PATCH /mcp/api/todos                               change one {space, page, todo, expect, checked?, under?, text?, marks?, level?, parent?, parentExpect?, notes?, expectNotes?}
-//   POST  /mcp/api/todos/delete                        delete one {space, page, todo, expect, under?}
+//   POST  /mcp/api/todos/delete                        delete one {space, page, todo, expect, expectNotes?, under?}
 //   GET   /mcp/api/search?q=<words>                    pages whose text has the words, in every Space (&space=: one)
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
@@ -138,6 +138,7 @@ const deleteTodoBody = setTodoBody.pick({
   page: true,
   todo: true,
   expect: true,
+  expectNotes: true,
   under: true,
 })
 const askBody = z.object({
@@ -256,8 +257,8 @@ export async function handleApi(
         return Response.json(await ops.setTodo(space, page, todo, expect, strip(change)))
       }
       case "POST delete-todo": {
-        const { space, page, todo, expect, under } = await body(deleteTodoBody)
-        return Response.json(await ops.deleteTodo(space, page, todo, expect, under))
+        const { space, page, todo, expect, under, expectNotes } = await body(deleteTodoBody)
+        return Response.json(await ops.deleteTodo(space, page, todo, expect, under, expectNotes))
       }
       case "GET search": {
         const params = new URL(request.url).searchParams

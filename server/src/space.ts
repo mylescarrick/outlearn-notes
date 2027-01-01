@@ -817,10 +817,22 @@ export class Space extends DurableObject<Env> {
 
   // Deletes a to-do and its notes, and with `under` the to-dos under it, which
   // otherwise move up a level.
-  async deleteTodo(actor: Actor, ref: string, id: string, expect: string, under = false) {
+  async deleteTodo(
+    actor: Actor,
+    ref: string,
+    id: string,
+    expect: string,
+    under = false,
+    expectNotes = "",
+  ) {
     let gone: Array<string> = []
-    const done = await this.changeTodo(actor, ref, id, expect, "Delete", (page) => {
-      gone = under ? todosUnder(todosOf(page), id).map((t) => t.id) : []
+    const done = await this.changeTodo(actor, ref, id, expect, "Delete", (page, todo) => {
+      const children = under ? todosUnder(todosOf(page), id) : []
+      // Older phones saw only the title. Current phones delete children
+      // first, so a remaining child with notes hasn't been confirmed either.
+      if ((todo.notes?.text ?? "") !== expectNotes || children.some((t) => t.notes))
+        throw new Invalid(`${CONFLICT} check the to-do's notes before deleting it.`)
+      gone = children.map((t) => t.id)
       // From the end, as deleting one from a block of Markdown renumbers the
       // ones after it.
       for (const t of [id, ...gone].toReversed()) removeTodo(page, t)
@@ -1433,6 +1445,10 @@ function keepNotes(before: Array<RichBlock>, page: RichPage, silent: Set<string>
       page.blocks.splice(at + 1, 0, normalizeBlock(text))
     }
   }
+  // An older editor can move and rename a to-do as a delete and an
+  // insert. Neither the ID nor the words tell us where its notes belong.
+  if (lost.some((old) => find(old.id) < 0) && page.blocks.some(open))
+    throw new Invalid(`${CONFLICT} update the app before moving and renaming a to-do with notes.`)
 }
 
 function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>, silent: Set<string>) {
