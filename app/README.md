@@ -110,8 +110,9 @@ because you're signed out, partway through signing in or offline, and offers the
 
 Unsent work stays with its server and account. After signing in, confirm before attaching work
 captured while signed out or on an older version that did not record the account. If a Team Space
-refuses your edits, **Review** lets you move the edited paragraphs to “Unsent from …” in Personal,
-where Guillam can read them. **Back** leaves them on the phone.
+refuses your edits or new to-dos, **Review** lets you move them to “Unsent from …” in Personal, where
+Guillam can read them. To-dos take their notes and the new to-dos under them. **Back** leaves them
+all on the phone.
 
 ```sh
 rustup target add aarch64-apple-ios-sim
@@ -142,7 +143,7 @@ and the Keychain:
 ```sh
 cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, rich-page, slash-menu, page-picker, convert-refused, editing, uploading, conflict, signed-out, signing-in, loading
 cargo run -p notes-app -- --scene guillam --snap assistant.png --scale 2 # also guillam-chat, guillam-page, guillam-empty, guillam-followups, guillam-memory, guillam-unsent
-NOTES_PHONE=1 cargo run -p notes-app -- --scene needs-you --snap phone.png --scale 2  # also ask, ask-proposal, ask-card, ask-result, ask-empty, ask-refused, followups, memory, nested, details, page, recover
+NOTES_PHONE=1 cargo run -p notes-app -- --scene needs-you --snap phone.png --scale 2  # also ask, ask-proposal, ask-card, ask-result, ask-empty, ask-refused, followups, memory, nested, details, page, recover, recover-todos
 cargo test -p notes-app
 ```
 

@@ -300,7 +300,7 @@ struct Synced {
     list: Option<Vec<Todo>>,
     /// The changes to pages' text as they were sent, now done with.
     texts: Vec<Change>,
-    /// The pages whose text the server won't change.
+    /// The pages the server won't change, or add to-dos to.
     refused: Vec<String>,
     /// The pages that were changed or are being read, as they are after.
     pages: Vec<Page>,
@@ -309,6 +309,16 @@ struct Synced {
     /// New words for a to-do that had changed on the server, so weren't kept.
     lost: Option<String>,
     error: Option<api::Error>,
+}
+
+impl Synced {
+    /// Notes that a new to-do wasn't added. A conflict can pass by itself.
+    fn turned_down(&mut self, todo: &Todo, error: api::Error) {
+        if let (api::Error::Refused(_), Some(topic)) = (&error, &todo.topic) {
+            self.refused.push(topic.page.clone());
+        }
+        self.error = Some(error);
+    }
 }
 
 /// What a sync has to send.
@@ -509,7 +519,9 @@ fn add_under(
                 out.added.push((todos[i].id.clone(), place));
                 out.settled.push(todos[i].clone());
             }
-            Err(e @ (api::Error::Refused(_) | api::Error::Conflict(_))) => out.error = Some(e),
+            Err(e @ (api::Error::Refused(_) | api::Error::Conflict(_))) => {
+                out.turned_down(&todos[i], e);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -658,7 +670,9 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
                 out.settled.push(todo.clone());
             }
             // It stays on the phone; the others still go.
-            Err(e @ (api::Error::Refused(_) | api::Error::Conflict(_))) => out.error = Some(e),
+            Err(e @ (api::Error::Refused(_) | api::Error::Conflict(_))) => {
+                out.turned_down(todo, e);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -837,6 +851,19 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
     let Some(list) = synced.list else {
         return;
     };
+    // Added by a request whose answer was lost, then refused when sent again.
+    for todo in todos.iter_mut().filter(|t| t.at.is_none() && !t.deleted) {
+        let page = todo.topic.as_ref().map(|t| &t.page);
+        let there = list.iter().find(|there| {
+            todo.is(&there.id)
+                && there.topic.as_ref().map(|t| &t.page) == page
+                && (&there.text, &there.notes) == (&todo.text, &todo.notes)
+        });
+        if let Some(there) = there {
+            todo.name = Some(todo.key());
+            todo.at = there.at.clone();
+        }
+    }
     let sent = |todo: &Todo| synced.settled.iter().find(|s| s.key() == todo.key());
     let settled = |todo: &Todo| {
         sent(todo).is_some_and(|s| {
@@ -2339,30 +2366,15 @@ impl State {
         {
             self.notify(format!("Changed elsewhere, so not saved: “{text}”"), None);
         }
-        // A copy in Personal becomes readable by the assistant. Keep the
-        // edits in the account's outbox until the person chooses to move them.
-        self.recovering = false;
-        self.refused = synced.refused.iter().find_map(|page| {
-            let c = self
-                .store
-                .texts
-                .iter()
-                .find(|c| c.page == *page && c.now.is_some())?;
-            let home = self
-                .store
-                .spaces
-                .iter()
-                .find(|e| e.space.kind == "personal")?;
-            (c.space != home.space.id).then(|| Topic {
-                page: page.clone(),
-                space: c.space.clone(),
-                title: self
-                    .shown(page)
-                    .or_else(|| self.kept_page(page))
-                    .map_or_else(|| page_title(self, &c.space, page), |p| p.title),
-            })
-        });
+        // Without the server's list, a to-do may have reached it after all.
+        let listed = synced.list.is_some();
+        let refused = std::mem::take(&mut synced.refused);
         merge(&mut self.store.todos, synced);
+        // A copy in Personal becomes readable by the assistant. Keep the
+        // work in the account's outbox until the person chooses to move it.
+        self.recovering = false;
+        let mut refused = refused.iter().filter(|_| listed);
+        self.refused = refused.find_map(|page| self.out_of_reach(page));
         self.save();
         // The server can be reached again, so the page lists can too.
         let back = !retry && self.pages_error.take().is_some();
@@ -2382,8 +2394,42 @@ impl State {
         }
     }
 
-    /// Moves the words waiting for a page this person can't change any more, or
-    /// see, to a page of their own.
+    /// The new to-dos waiting for a page.
+    fn new_on(&self, page: &str) -> Vec<usize> {
+        let todos = self.store.todos.iter().enumerate();
+        let new = todos.filter(|(_, t)| {
+            let on = t.topic.as_ref().is_some_and(|t| t.page == page);
+            on && t.at.is_none() && !t.deleted
+        });
+        new.map(|(i, _)| i).collect()
+    }
+
+    /// A page the server won't change, if what waits for it could move to a
+    /// page of this person's own.
+    fn out_of_reach(&self, page: &str) -> Option<Topic> {
+        let mut topic = match self.new_on(page).first() {
+            Some(&i) => self.store.todos[i].topic.clone()?,
+            None => {
+                let here = |c: &&Change| c.page == page && c.now.is_some();
+                let change = self.store.texts.iter().find(here)?;
+                self.topic_of(&change.space, page)?
+            }
+        };
+        let personal = |e: &&SpacePages| e.space.kind == "personal";
+        let home = self.store.spaces.iter().find(personal)?;
+        // On a page of their own it isn't for want of access, so moving it
+        // wouldn't help.
+        if topic.space == home.space.id {
+            return None;
+        }
+        if let Some(page) = self.shown(page).or_else(|| self.kept_page(page)) {
+            topic.title = page.title;
+        }
+        Some(topic)
+    }
+
+    /// Moves what waits for a page this person can't change any more, or see,
+    /// to a page of their own.
     fn rescue(&mut self) {
         let Some(source) = self.refused.clone() else {
             return;
@@ -2397,19 +2443,9 @@ impl State {
         let Some(home) = home.map(|e| e.space.id.clone()) else {
             return;
         };
-        let here = |c: &&Change| c.page == page;
-        // On a page of their own it isn't for want of access, so moving them
-        // wouldn't help.
-        let Some(space) = self.store.texts.iter().find(here).map(|c| c.space.clone()) else {
-            return;
-        };
-        if space == home {
-            return;
-        }
         let shown = self.shown(page).or_else(|| self.kept_page(page));
-        let title = source.title;
+        let here = |c: &&Change| c.page == page && c.now.is_some();
         let mut words: Vec<Change> = self.store.texts.iter().filter(here).cloned().collect();
-        words.retain(|c| c.now.is_some());
         // As they come on the page, not as they were typed.
         words.sort_by_key(|c| {
             let blocks = shown.iter().flat_map(|p| &p.blocks);
@@ -2418,15 +2454,25 @@ impl State {
                 .find(|(_, b)| b.id == c.block || b.id == c.copy)
                 .map_or(usize::MAX, |(i, _)| i)
         });
+        let new = self.new_on(page);
+        // How many of those going each is under. One under a to-do that's on
+        // the page already goes without it.
+        let depths: Vec<usize> = new
+            .iter()
+            .map(|&i| {
+                let over = above(&self.store.todos, i).into_iter();
+                over.take_while(|j| new.contains(j)).count()
+            })
+            .collect();
         let mut moved = None;
-        if !words.is_empty() {
-            moved = self.make_page(&home, &format!("Unsent from {title}"));
+        if !words.is_empty() || !new.is_empty() {
+            moved = self.make_page(&home, &format!("Unsent from {}", source.title));
             if moved.is_none() {
                 return;
             }
         }
-        let before = self.store.texts.clone();
-        self.store.texts.retain(|c| c.page != page);
+        let before = (self.store.texts.clone(), self.store.todos.clone());
+        self.store.texts.retain(|c| c.page != source.page);
         if let Some(to) = &moved {
             for change in words {
                 let id = api::todo_id();
@@ -2441,9 +2487,17 @@ impl State {
                     copy: api::todo_id(),
                 });
             }
+            for (i, depth) in new.into_iter().zip(depths) {
+                let todo = &mut self.store.todos[i];
+                todo.topic = Some(to.clone());
+                todo.level = depth.min(3) as u8;
+                if depth == 0 {
+                    todo.under = None;
+                }
+            }
         }
         if !self.save() {
-            self.store.texts = before;
+            (self.store.texts, self.store.todos) = before;
             return;
         }
         self.refused = None;
@@ -2453,7 +2507,7 @@ impl State {
             self.notify(format!("Moved to “{}”", to.title), None);
         }
         // The page, and what this person may do with it, have changed.
-        self.read_page(space, page.to_owned());
+        self.read_page(source.space, source.page);
         self.refresh();
         self.sync();
     }
@@ -3453,13 +3507,52 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     } else if s.recovering
         && let Some(source) = &s.refused
     {
+        let noted = |i: &usize| s.store.todos[*i].notes.is_some();
+        let noted = s.new_on(&source.page).iter().any(noted);
+        let (title, what, them, action) = match unsent(s, &source.page) {
+            (_, 0) => (
+                "Move edits to Personal?",
+                "edited paragraphs".into(),
+                "them",
+                "Move edits",
+            ),
+            (false, 1) => (
+                "Move to-do to Personal?",
+                if noted {
+                    "to-do and its notes"
+                } else {
+                    "to-do"
+                }
+                .into(),
+                "it",
+                "Move to-do",
+            ),
+            (false, n) => (
+                "Move to-dos to Personal?",
+                match noted {
+                    true => format!("{} and their notes", count(n)),
+                    false => count(n),
+                },
+                "them",
+                "Move to-dos",
+            ),
+            (true, n) => (
+                "Move edits and to-dos to Personal?",
+                match noted {
+                    true => format!("edited paragraphs, {} and their notes", count(n)),
+                    false => format!("edited paragraphs and {}", count(n)),
+                },
+                "them",
+                "Move all",
+            ),
+        };
         (
-            "Move edits to Personal?",
+            title,
             format!(
-                "Guillam can read the edited paragraphs from “{}” once you move them to Personal. Go back to keep them on this iPhone.",
+                "Guillam can read the {what} from “{}” once you move {them} to Personal. Go back to keep {them} on this iPhone.",
                 source.title
             ),
-            "Move edits",
+            action,
             State::rescue,
         )
     } else if let Some((title, description, action)) = s.personal.confirmation() {
@@ -4255,6 +4348,12 @@ fn topic_group(s: &State, topic: Topic, items: &[(usize, &Todo)], k: &Kit) -> El
     }
 }
 
+/// Whether edits wait for a page, and how many new to-dos do.
+fn unsent(s: &State, page: &str) -> (bool, usize) {
+    let edit = |c: &Change| c.page == page && c.now.is_some();
+    (s.store.texts.iter().any(edit), s.new_on(page).len())
+}
+
 /// Whether to-dos are reaching the server, when they aren't, and what to do
 /// about it. Above the list, where neither the keyboard nor a long list hides
 /// it.
@@ -4295,9 +4394,15 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
                 && !s.syncing
                 && let Some(source) = &s.refused =>
         {
+            let (what, they) = match unsent(s, &source.page) {
+                (_, 0) => ("save edits".into(), "They’re"),
+                (false, 1) => ("add a to-do".into(), "It’s"),
+                (false, n) => (format!("add {}", count(n)), "They’re"),
+                (true, n) => (format!("save edits and {}", count(n)), "They’re"),
+            };
             (
                 format!(
-                    "Couldn’t save edits to “{}”. They’re on this iPhone.",
+                    "Couldn’t {what} to “{}”. {they} on this iPhone.",
                     source.title
                 ),
                 Some(action("Review", "banner/review", |s| s.recovering = true)),
@@ -5891,6 +5996,15 @@ pub fn run() {
                 s.refused = s.topic_of("sp_team", "pg_releases");
                 s.recovering = true;
             }),
+            ("recover-todos", |s| {
+                sample_nested(s);
+                sample_session(s, Arc::new(Api::unreachable()));
+                s.refused = s.topic_of("sp_team", "pg_releases");
+                s.recovering = true;
+                for t in s.store.todos.iter_mut().filter(|t| t.topic.is_some()) {
+                    t.topic = s.refused.clone();
+                }
+            }),
             ("empty", |s| s.session = Session::SignedOut),
             ("topics", |s| {
                 sample(s);
@@ -6885,6 +6999,7 @@ mod tests {
         let refuse = |s: &mut State, page: &str| {
             let refused = Synced {
                 refused: vec![page.into()],
+                list: Some(Vec::new()),
                 error: Some(api::Error::Refused("A viewer.".into())),
                 ..Synced::default()
             };
@@ -6934,6 +7049,126 @@ mod tests {
         // What's refused on their own page has nowhere better to go.
         refuse(&mut s, "pg_garden");
         assert_eq!((s.store.made.len(), waiting(&s, "pg_garden").len()), (1, 1));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn to_dos_for_a_page_out_of_reach_move_once_with_their_notes_and_family() {
+        let path = scratch("rescue-todos");
+        let mut s = init();
+        sample(&mut s);
+        s.path = Some(path.clone());
+        let releases = s.topic_of("sp_team", "pg_releases");
+        let new = |id: &str, under: Option<&str>, level| Todo {
+            id: id.into(),
+            text: id.to_uppercase(),
+            under: under.map(String::from),
+            level,
+            topic: releases.clone(),
+            ..Todo::default()
+        };
+        let notes = Some(Text {
+            text: "See the plan".into(),
+            marks: vec![
+                serde_json::json!({ "type": "page", "page": "pg_beds", "from": 8, "to": 12 }),
+            ],
+        });
+        let there = Todo {
+            at: Some(Place {
+                space: "sp_team".into(),
+                page: "pg_releases".into(),
+            }),
+            ..new("there", None, 0)
+        };
+        let lost = new("lost", None, 0);
+        s.store.todos = vec![
+            there.clone(),
+            // Under the one that's on the page, with one under it.
+            new("child", Some("there"), 1),
+            new("grandchild", Some("child"), 2),
+            Todo {
+                notes: notes.clone(),
+                done: true,
+                lingers: true,
+                ..new("noted", None, 0)
+            },
+            new("below", Some("noted"), 1),
+            Todo {
+                deleted: true,
+                ..new("deleted", None, 0)
+            },
+            // The server took it, but the phone never heard.
+            lost.clone(),
+            Todo {
+                topic: s.topic_of("sp_personal", "pg_garden"),
+                ..new("garden", None, 0)
+            },
+        ];
+        sample_session(&mut s, Arc::new(Api::unreachable()));
+        let refuse = |s: &mut State, list: Option<Vec<Todo>>| {
+            let mut refused = Synced {
+                list,
+                ..Synced::default()
+            };
+            refused.turned_down(
+                &new("noted", None, 0),
+                api::Error::Refused("A viewer.".into()),
+            );
+            s.synced(refused);
+        };
+        let list = || {
+            let lost = Todo {
+                at: there.at.clone(),
+                ..lost.clone()
+            };
+            Some(vec![there.clone(), lost])
+        };
+        let on = |s: &State, page: &str| -> Vec<(String, Option<String>, u8)> {
+            let new = s.new_on(page).into_iter().map(|i| &s.store.todos[i]);
+            new.map(|t| (t.id.clone(), t.under.clone(), t.level))
+                .collect()
+        };
+        // Until the server's list says which ones it has, nothing is offered.
+        refuse(&mut s, None);
+        assert_eq!(s.refused, None);
+        refuse(&mut s, list());
+        let waiting = on(&s, "pg_releases");
+        let ids: Vec<&str> = waiting.iter().map(|(id, ..)| &**id).collect();
+        assert_eq!(ids, ["child", "grandchild", "noted", "below"]);
+        let mut rt = runtime(s);
+        tap(&mut rt, "banner/review");
+        tap(&mut rt, "stay");
+        assert!(rt.state.store.made.is_empty());
+        assert_eq!(on(&rt.state, "pg_releases"), waiting);
+        tap(&mut rt, "banner/review");
+        tap(&mut rt, "confirm");
+        let mut s = rt.state;
+        let made = s.store.made[0].page.clone();
+        assert_eq!(made.title, "Unsent from Releases");
+        let moved =
+            |id: &str, under: Option<&str>, level| (id.into(), under.map(String::from), level);
+        let all = [
+            moved("child", None, 0),
+            moved("grandchild", Some("child"), 1),
+            moved("noted", None, 0),
+            moved("below", Some("noted"), 1),
+        ];
+        assert_eq!(on(&s, &made.id), all);
+        assert!(on(&s, "pg_releases").is_empty());
+        assert_eq!(on(&s, "pg_garden").len(), 1);
+
+        // Kept over a restart, notes, tick and all.
+        s.store = Store::load(&path).expect("reads");
+        assert_eq!(on(&s, &made.id), all);
+        let noted = s.todo("noted").unwrap();
+        assert_eq!((noted.notes, noted.done), (notes, true));
+        // With access back, the team's page still has only its own.
+        s.synced(Synced {
+            list: list(),
+            ..Synced::default()
+        });
+        assert!(on(&s, "pg_releases").is_empty());
+        assert_eq!(on(&s, &made.id), all);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
