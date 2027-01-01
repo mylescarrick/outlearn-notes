@@ -294,6 +294,8 @@ struct Synced {
     list: Option<Vec<Todo>>,
     /// The changes to pages' text as they were sent, now done with.
     texts: Vec<Change>,
+    /// The pages whose text the server won't change.
+    refused: Vec<String>,
     /// The pages that were changed or are being read, as they are after.
     pages: Vec<Page>,
     /// The title of a page whose text had changed there too.
@@ -363,7 +365,7 @@ fn send_text(api: &Api, changes: &[Change]) -> Result<(Page, bool), api::Error> 
         tries += 1;
         match api.edit(space, id, &plan.edits, None) {
             // It changed again in between.
-            Err(api::Error::Conflict(_)) if tries < 3 => {}
+            Err(api::Error::Conflict(_) | api::Error::Refused(_)) if tries < 3 => {}
             result => return Ok((result?, plan.clashed)),
         }
     }
@@ -386,11 +388,12 @@ fn send_texts(api: &Api, mut texts: Vec<Change>, out: &mut Synced) -> Result<(),
                 out.texts.extend(here);
                 out.pages.push(page);
             }
-            // The words stay on the phone; the others still go. What was
-            // deleted here is gone there, or out of reach.
+            // The others still go. What was deleted here is gone there, or out
+            // of reach; [`State::rescue`] keeps the words.
             Err(e @ api::Error::Refused(_)) => {
                 let gone = here.into_iter().filter(|c| c.now.is_none());
                 out.texts.extend(gone);
+                out.refused.push(id);
                 out.error = Some(e);
             }
             Err(e) => return Err(e),
@@ -2229,8 +2232,12 @@ impl State {
         {
             self.notify(format!("Changed elsewhere, so not saved: “{text}”"), None);
         }
+        let refused = std::mem::take(&mut synced.refused);
         merge(&mut self.store.todos, synced);
         self.save();
+        for page in refused {
+            self.rescue(&page);
+        }
         // The server can be reached again, so the page lists can too.
         let back = !retry && self.pages_error.take().is_some();
         if new_pages || back {
@@ -2243,6 +2250,77 @@ impl State {
         } else if retry {
             self.retry();
         }
+    }
+
+    /// Moves the words waiting for a page this person can't change any more, or
+    /// see, to a page of their own.
+    fn rescue(&mut self, page: &str) {
+        let personal = |e: &&SpacePages| e.space.kind == "personal";
+        let home = self.store.spaces.iter().find(personal);
+        let Some(home) = home.map(|e| e.space.id.clone()) else {
+            return;
+        };
+        let here = |c: &&Change| c.page == page;
+        // On a page of their own it isn't for want of access, so moving them
+        // wouldn't help.
+        let Some(space) = self.store.texts.iter().find(here).map(|c| c.space.clone()) else {
+            return;
+        };
+        if space == home {
+            return;
+        }
+        let shown = self.shown(page).or_else(|| self.kept_page(page));
+        let title = match &shown {
+            Some(page) => page.title.clone(),
+            None => page_title(self, &space, page),
+        };
+        let mut words: Vec<Change> = self.store.texts.iter().filter(here).cloned().collect();
+        words.retain(|c| c.now.is_some());
+        // As they come on the page, not as they were typed.
+        words.sort_by_key(|c| {
+            let blocks = shown.iter().flat_map(|p| &p.blocks);
+            blocks
+                .enumerate()
+                .find(|(_, b)| b.id == c.block || b.id == c.copy)
+                .map_or(usize::MAX, |(i, _)| i)
+        });
+        let mut moved = None;
+        if !words.is_empty() {
+            moved = self.make_page(&home, &format!("Unsent from {title}"));
+            if moved.is_none() {
+                return;
+            }
+        }
+        let before = self.store.texts.clone();
+        self.store.texts.retain(|c| c.page != page);
+        if let Some(to) = &moved {
+            for change in words {
+                let id = api::todo_id();
+                self.store.texts.push(Change {
+                    space: to.space.clone(),
+                    page: to.page.clone(),
+                    block: id.clone(),
+                    // After whatever is there, as no block has this ID.
+                    after: Some(String::new()),
+                    was: None,
+                    now: change.now.map(|b| api::Block { id, ..b }),
+                    copy: api::todo_id(),
+                });
+            }
+        }
+        if !self.save() {
+            self.store.texts = before;
+            return;
+        }
+        if let Some(to) = moved
+            && self.notice.is_none()
+        {
+            self.notify(format!("Moved to “{}”", to.title), None);
+        }
+        // The page, and what this person may do with it, have changed.
+        self.read_page(space, page.to_owned());
+        self.refresh();
+        self.sync();
     }
 
     /// Tries what hasn't reached the server again in a while.
@@ -2500,10 +2578,20 @@ impl State {
         }
     }
 
+    fn read_page(&self, space: String, page: String) {
+        if let Session::SignedIn(api) = &self.session {
+            let api = api.clone();
+            self.spawn(move || {
+                let result = api.page(&space, &page);
+                Msg::Page(page, result)
+            });
+        }
+    }
+
     fn open_page(&mut self, space: String, page: String, tx: &mut Tx) {
-        let Session::SignedIn(api) = &self.session else {
+        if !matches!(self.session, Session::SignedIn(_)) {
             return;
-        };
+        }
         let page = self.real(&page).to_owned();
         if page.starts_with(MADE) {
             // There's nothing on it but what was added here.
@@ -2511,7 +2599,7 @@ impl State {
             let blank = blank_page(&page, title);
             self.opened.insert(page.clone(), Load::Ready(blank));
         } else {
-            self.load_page(api.clone(), space.clone(), page.clone());
+            self.load_page(space.clone(), page.clone());
         }
         let stack = match self.tab {
             Tab::Todos => &mut self.todos,
@@ -2527,16 +2615,13 @@ impl State {
     }
 
     /// Shows a page as last read, and reads it again.
-    fn load_page(&mut self, api: Arc<Api>, space: String, page: String) {
+    fn load_page(&mut self, space: String, page: String) {
         if !matches!(self.opened.get(&page), Some(Load::Ready(_))) {
             let kept = self.kept_page(&page);
             let load = kept.map_or(Load::Loading, Load::Ready);
             self.opened.insert(page.clone(), load);
         }
-        self.spawn(move || {
-            let result = api.page(&space, &page);
-            Msg::Page(page, result)
-        });
+        self.read_page(space, page);
     }
 
     /// Opens a to-do, over the list or its page.
@@ -2548,10 +2633,10 @@ impl State {
         }
         tx.blur();
         // Its page has the finished ones under it, which the list leaves out.
-        if let Session::SignedIn(api) = &self.session
+        if matches!(self.session, Session::SignedIn(_))
             && let Some(at) = self.todo(key).and_then(|t| t.at)
         {
-            self.load_page(api.clone(), at.space, at.page);
+            self.load_page(at.space, at.page);
         }
         let stack = match self.tab {
             Tab::Todos => &mut self.todos,
@@ -2664,7 +2749,11 @@ impl State {
             Msg::Spaces(Err(error)) => self.failed(error),
             Msg::Page(_, Ok(page)) => self.put_page(page),
             Msg::Page(id, Err(error)) => {
-                let unsent = self.store.texts.iter().any(|c| c.page == id);
+                // Or still being typed, in a field that closes only once it's
+                // saved.
+                let typing = matches!(&self.field, Some(Field { entry: Entry::Text(spot), .. })
+                    if spot.page == id);
+                let unsent = typing || self.store.texts.iter().any(|c| c.page == id);
                 let ready = matches!(self.opened.get(&id), Some(Load::Ready(_)));
                 // The page as last read is better than an error in its place,
                 // unless it has gone.
@@ -2679,6 +2768,11 @@ impl State {
                 }
                 if let Some(file) = self.page_file(&id).filter(|_| ready) {
                     std::fs::remove_file(file).ok();
+                }
+                if matches!(error, api::Error::Refused(_)) {
+                    let gone = "This page is gone, or isn't shared with you any more.";
+                    self.opened.insert(id, Load::Failed(gone.into()));
+                    return;
                 }
                 self.opened.insert(id, Load::Failed(error.to_string()));
                 self.failed(error);
@@ -5956,6 +6050,90 @@ mod tests {
         let sent = s.store.texts.clone();
         merge_texts(&mut s.store.texts, &sent, &[]);
         assert!(s.store.texts.is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn words_for_a_page_out_of_reach_move_to_one_of_your_own() {
+        let path = scratch("rescue");
+        let mut s = init();
+        sample(&mut s);
+        s.path = Some(path.clone());
+        let api = Arc::new(Api::unreachable());
+        s.session = Session::SignedIn(api.clone());
+        let page = |id: &str, title: &str| -> Page {
+            let para = |id: &str, text: &str| serde_json::json!({ "id": id, "rev": 1, "type": "paragraph", "text": text });
+            serde_json::from_value(serde_json::json!({
+                "id": id, "path": "p", "title": title, "updatedAt": "1", "format": "rich",
+                "blocks": [para("a", "One"), para("b", "Two"), para("c", "Three")],
+            }))
+            .unwrap()
+        };
+        s.put_page(page("pg_releases", "Releases"));
+        s.put_page(page("pg_garden", "Garden"));
+        let write = |s: &mut State, space: &str, page: &str, block: usize, text: &str| {
+            let was = s.shown(page).unwrap().blocks[block].clone();
+            let mut edit = doc::block_editor(Some(&was), true);
+            if text.is_empty() {
+                edit = TextEdit::default();
+            } else {
+                edit.insert(text);
+            }
+            let spot = Spot {
+                space: space.into(),
+                page: page.into(),
+                was: Some(was),
+                after: None,
+            };
+            s.write(&spot, &edit).unwrap();
+        };
+        // The last first, one deleted, and one on a page that still works.
+        write(&mut s, "sp_team", "pg_releases", 2, "!");
+        write(&mut s, "sp_team", "pg_releases", 0, "!");
+        write(&mut s, "sp_team", "pg_releases", 1, "");
+        write(&mut s, "sp_personal", "pg_garden", 0, "!");
+        s.notice = None;
+        let refuse = |s: &mut State, page: &str| {
+            let refused = Synced {
+                refused: vec![page.into()],
+                error: Some(api::Error::Refused("A viewer.".into())),
+                ..Synced::default()
+            };
+            s.synced(&api, refused);
+        };
+        let waiting = |s: &State, page: &str| -> Vec<String> {
+            let here = s.store.texts.iter().filter(|c| c.page == page);
+            here.map(|c| c.now.as_ref().unwrap().text.clone()).collect()
+        };
+        refuse(&mut s, "pg_releases");
+        let made = s.store.made[0].clone();
+        assert_eq!(
+            (&*made.space, &*made.page.title),
+            ("sp_personal", "Unsent from Releases")
+        );
+        assert_eq!(waiting(&s, &made.page.id), ["One!", "Three!"]);
+        assert!(waiting(&s, "pg_releases").is_empty());
+        assert_eq!(waiting(&s, "pg_garden"), ["One!"]);
+        assert_eq!(
+            s.notice.as_ref().unwrap().text,
+            "Moved to “Unsent from Releases”"
+        );
+        // Below what's on the new page, in order, and kept over a restart.
+        let kept = Store::load(&path).expect("reads").texts;
+        let mut there = page("pg_new", "Unsent from Releases");
+        let of = kept.iter().filter(|c| c.page == made.page.id);
+        assert!(!pending::plan(&mut there, of).clashed);
+        let texts: Vec<&str> = there.blocks.iter().map(|b| &*b.text).collect();
+        assert_eq!(texts, ["One", "Two", "Three", "One!", "Three!"]);
+
+        // More from the same page joins them.
+        write(&mut s, "sp_team", "pg_releases", 1, "?");
+        refuse(&mut s, "pg_releases");
+        assert_eq!(s.store.made.len(), 1);
+        assert_eq!(waiting(&s, &made.page.id), ["One!", "Three!", "Two?"]);
+        // What's refused on their own page has nowhere better to go.
+        refuse(&mut s, "pg_garden");
+        assert_eq!((s.store.made.len(), waiting(&s, "pg_garden").len()), (1, 1));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
