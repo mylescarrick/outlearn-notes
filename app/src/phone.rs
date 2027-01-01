@@ -2030,7 +2030,7 @@ impl State {
         let pages = entry.map_or(Vec::new(), |e| crate::slash::pages(&e.pages, typed, ""));
         // One the server hasn't made has no ID to link to yet.
         let made = pages.into_iter().filter(|p| !p.id.starts_with(MADE));
-        made.take(4).collect()
+        made.take(LINK_PAGES).collect()
     }
 
     /// Asks where to link what's selected, or takes its link off.
@@ -3718,7 +3718,8 @@ fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
 /// Where to link to, in place of the bar: the pages that what's typed names,
 /// then the field.
 fn link_bar(s: &State, link: &TextEdit, k: &Kit) -> El {
-    let mut bar = col().w_full();
+    // As tall whatever is typed: iOS loses letters typed while its field moves.
+    let mut bar = col().w_full().h(44.0 * LINK_PAGES as f32).justify_end();
     for page in s.link_pages() {
         let (url, name) = (format!("notes:{}", page.id), page.title.clone());
         bar = bar.child(
@@ -3773,7 +3774,7 @@ fn link_bar(s: &State, link: &TextEdit, k: &Kit) -> El {
         .preserve_focus_on_press(true)
         .child(text("Cancel").font(k.ty.body).color(k.c.text_base))
         .on_press(|s: &mut State, tx: &mut Tx| s.close_link(tx));
-    bar.child(
+    col().w_full().child(bar).child(
         row()
             .w_full()
             .h(TAB_BAR)
@@ -4392,6 +4393,9 @@ const LINE: Shape = Shape {
     level: 0,
     notes: Notes::Line,
 };
+
+/// How many pages to link to are offered at once.
+const LINK_PAGES: usize = 4;
 
 /// How far a to-do is set in for each one it's under.
 const SET_IN: f32 = 28.0;
