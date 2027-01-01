@@ -933,3 +933,154 @@ test("topics: rename moves them with their pages; archive and restore take their
     path: "year-9-camp-2",
   })
 })
+
+test("to-dos under to-dos, and their notes, over the API and MCP", async () => {
+  const token = await signIn(origin)
+  const api = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${origin}/mcp/api/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? null : JSON.stringify(body),
+    })
+    return { status: res.status, json: (await res.json()) as any }
+  }
+  const make = async (path: string, markdown: string, format = "rich") =>
+    (await api("POST", "spaces/personal/pages", { path, title: path, markdown, format })).json
+  const read = async (id: string) => (await api("GET", `spaces/personal/pages/${id}`)).json
+  const edit = (id: string, edits: Array<object>) =>
+    api("PATCH", `spaces/personal/pages/${id}`, { edits })
+  const shape = async (id: string) =>
+    (await read(id)).todos.map(
+      (t: any) =>
+        `${t.level}${t.checked ? "x" : " "}${t.text}${t.notes ? `: ${t.notes.text}` : ""}`,
+    )
+
+  // A Markdown page becomes rich to take a place or notes, whatever the IDs.
+  const pod = await make("podcast", "Intro\n\n- [ ] Plan\n- [ ] Plan\n- [x] Done", "simple")
+  const on = { space: "personal", page: pod.id }
+  const [, plan] = pod.todos
+  const sub = { ...on, text: " Pick  a [host] ", id: "subsubsub123", parent: plan.id }
+  const marks = [{ from: 9, to: 15, type: "link", url: "https://a.example" }]
+  const added = await api("POST", "todos", {
+    ...sub,
+    marks,
+    parentExpect: "Plan",
+    notes: { text: "See https://b.example" },
+  })
+  expect(added.status).toBe(201)
+  expect((await api("POST", "todos", sub)).json.added).toBe(false)
+  const now = await read(pod.id)
+  expect(now.format).toBe("rich")
+  expect(now.todos.map((t: any) => [t.text, t.level])).toEqual([
+    ["Plan", 0],
+    ["Plan", 0],
+    ["Pick a [host]", 1],
+    ["Done", 0],
+  ])
+  const [, parent, child, done] = now.todos
+  expect(child).toMatchObject({
+    id: sub.id,
+    parent: parent.id,
+    marks: [{ from: 7, to: 13, type: "link", url: "https://a.example" }],
+    notes: { text: "See https://b.example" },
+  })
+  // Search finds words that are only in notes.
+  expect((await api("GET", "search?q=b.example")).json.map((h: any) => h.id)).toEqual([pod.id])
+
+  // Both changed the notes, and both are kept. Ticking over the API ticks what's
+  // under it only when asked, as build 8 of the iPhone app doesn't ask.
+  const change = { ...on, todo: child.id, expect: child.text }
+  await api("PATCH", "todos", { ...change, notes: { text: "Mac" }, expectNotes: child.notes.text })
+  await api("PATCH", "todos", {
+    ...change,
+    notes: { text: "Phone" },
+    expectNotes: child.notes.text,
+  })
+  const tick = { ...on, todo: parent.id, expect: "Plan", checked: true }
+  expect((await api("PATCH", "todos", tick)).json.under).toEqual([])
+  expect(await shape(pod.id)).toEqual([
+    "0 Plan",
+    "0xPlan",
+    "1 Pick a [host]: Mac\n\nPhone",
+    "0xDone",
+  ])
+  // The finished parent stays in the list for the open one under it.
+  const mcp = (await myles.call("list_todos", { space: "personal" })).json[0].pages.find(
+    (p: any) => p.id === pod.id,
+  )
+  expect(mcp.todos.map((t: any) => [t.text, t.checked, t.notes])).toEqual([
+    ["Plan", false, undefined],
+    ["Plan", true, undefined],
+    ["Pick a [host]", false, "Mac\n\nPhone"],
+  ])
+  expect((await api("PATCH", "todos", { ...tick, under: true })).json.under).toEqual([child.id])
+
+  // Agents write notes as Markdown, move to-dos, and tick what's under one.
+  const set = { ...on, todo: child.id, expect: child.text }
+  await myles.call("set_todo", { ...set, checked: false })
+  await myles.call("set_todo", {
+    ...set,
+    notes: "Ask [Sam](https://s.example)",
+    expect_notes: "Mac\n\nPhone",
+  })
+  await myles.call("set_todo", { ...set, parent: done.id, parent_expect: "Done" })
+  await myles.call("add_todo", { ...on, text: "Deeper", parent: child.id, notes: "**n**" })
+  expect(await shape(pod.id)).toEqual([
+    "0 Plan",
+    "0xPlan",
+    "0xDone",
+    "1 Pick a [host]: Ask Sam",
+    "2 Deeper: n",
+  ])
+  await myles.call("set_todo", { ...on, todo: done.id, expect: "Done" })
+  expect((await shape(pod.id)).slice(2)).toEqual([
+    "0xDone",
+    "1xPick a [host]: Ask Sam",
+    "2xDeeper: n",
+  ])
+
+  // Deleting one takes what's under it when asked; else that moves up.
+  const gone = { ...on, todo: child.id, expect: child.text }
+  expect((await api("POST", "todos/delete", gone)).status).toBe(200)
+  expect((await shape(pod.id)).slice(2)).toEqual(["0xDone", "1xDeeper: n"])
+  await api("POST", "todos/delete", { ...on, todo: done.id, expect: "Done", under: true })
+  expect(await shape(pod.id)).toEqual(["0 Plan", "0xPlan"])
+
+  // Refusals change nothing.
+  const late = await api("POST", "todos", { ...on, text: "x", parent: child.id })
+  expect(late.status).toBe(409)
+  expect((await api("POST", "todos", { text: "x", parent: parent.id })).status).toBe(400)
+  const numbered = await make("numbered", "1. [ ] one\n2. [ ] two")
+  const odd = { space: "personal", page: numbered.id, todo: numbered.todos[0].id, expect: "one" }
+  expect((await api("PATCH", "todos", { ...odd, notes: { text: "n" } })).status).toBe(400)
+  expect((await api("PATCH", "todos", { ...odd, checked: true })).status).toBe(200)
+
+  // An editor that doesn't know about notes, as the Mac app before 0.9.0: it
+  // replaces, inserts and deletes whole to-do blocks without them.
+  const old = await make("old", "- [ ] one\n\n  n1\n- [ ] two\n\n  n2\n- [ ] three\n\n  n3")
+  const [one, two, three] = old.blocks
+  const plain = ({ notes: _notes, id: _id, rev: _rev, ...b }: any) => b
+  await edit(old.id, [
+    { op: "replace", block: one.id, rev: 1, value: { ...plain(one), text: "one!" } },
+    { op: "delete", block: two.id, rev: 1 },
+    { op: "insert", after: three.id, values: [plain(two)] },
+    { op: "replace", block: three.id, rev: 1, value: { type: "paragraph", text: "three" } },
+  ])
+  expect((await read(old.id)).markdown).toBe(
+    "- [ ] one!\n\n  n1\n\nthree\n\nn3\n\n- [ ] two\n\n  n2",
+  )
+  // One that knows can remove them, and deleting a to-do deletes its notes.
+  const after = await read(old.id)
+  await edit(old.id, [
+    { op: "replace", block: one.id, value: { ...plain(after.blocks[0]), notes: null } },
+    { op: "delete", block: after.blocks.at(-1).id },
+    { op: "replace", block: three.id, value: { type: "paragraph", text: "three", notes: null } },
+  ])
+  expect((await read(old.id)).markdown).toBe("- [ ] one!\n\nthree\n\nn3")
+  expect((await read(old.id)).blocks[1]).not.toHaveProperty("notes")
+  // A level that skips one is fitted.
+  await edit(old.id, [
+    { op: "insert", after: one.id, values: [{ type: "todo", level: 3, text: "deep" }] },
+  ])
+  expect(await shape(old.id)).toEqual(["0 one!", "1 deep"])
+})

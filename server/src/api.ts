@@ -1,8 +1,9 @@
 import { env } from "cloudflare:workers"
 import { z } from "zod"
 import type { Assistant } from "./assistant"
-import { BadInput, Forbidden, Missing, type Operations } from "./ops"
+import { BadInput, Forbidden, Missing, NOTES_LIMIT, type Operations } from "./ops"
 import { strip } from "./mcp"
+import type { Mark, Text } from "./rich"
 import { CONFLICT } from "./space"
 
 // The app's HTTP JSON API, as thin as the MCP tools. It lives under
@@ -17,9 +18,9 @@ import { CONFLICT } from "./space"
 //   GET   /mcp/api/spaces/<space>/pages/<id or path>   one page, parsed into blocks, with its to-dos
 //   PATCH /mcp/api/spaces/<space>/pages/<id or path>   block edits {edits, title?, format?, force?, path?, archived?}
 //   GET   /mcp/api/todos                               open to-dos by Space and page (?done=1: all)
-//   POST  /mcp/api/todos                               add one {text, id?, space?, page? | topic?}
-//   PATCH /mcp/api/todos                               tick or reword one {space, page, todo, checked, expect, text?}
-//   POST  /mcp/api/todos/delete                        delete one {space, page, todo, expect}
+//   POST  /mcp/api/todos                               add one {text, marks?, notes?, id?, space?, page? | topic?, parent?, parentExpect?}
+//   PATCH /mcp/api/todos                               change one {space, page, todo, expect, checked?, under?, text?, marks?, level?, parent?, parentExpect?, notes?, expectNotes?}
+//   POST  /mcp/api/todos/delete                        delete one {space, page, todo, expect, under?}
 //   GET   /mcp/api/search?q=<words>                    pages whose text has the words, in every Space (&space=: one)
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
@@ -38,6 +39,12 @@ import { CONFLICT } from "./space"
 // A new to-do goes to the personal Space's To-dos page unless it names a
 // Space, a page or a topic (a top-level page's title, made if it's new). Its
 // `id` is the block's, made by the app: adding the same one twice adds it once.
+//
+// `under: true` ticks or deletes the to-dos under one with it; without it, those
+// under a deleted one move up. `notes` are {text, marks?}, or null for none.
+// When they've changed from `expectNotes`, both are kept, the new ones below. A
+// to-do on a simple page that's given notes or a place makes the page rich, and
+// the answer's `todo` is its new ID.
 //
 // An assistant request's `id` is made by the app too, so sending it again never
 // runs it twice. One that takes long answers with `status: "running"`; GET it
@@ -85,8 +92,17 @@ const createBody = z.object({
   format: z.enum(["simple", "rich"]).optional(),
   message: z.string().max(500).optional(),
 })
+// Marks are checked and tidied as a page's are (src/rich.ts).
+const marks = z
+  .array(z.looseObject({ from: z.number().int(), to: z.number().int(), type: z.string() }))
+  .transform((m) => m as Array<Mark>)
+const notes = z
+  .object({ text: z.string().max(NOTES_LIMIT), marks: marks.optional() })
+  .transform((n) => strip(n) as Text)
 const addTodoBody = z.object({
   text: z.string().min(1).max(2000),
+  marks: marks.optional(),
+  notes: notes.optional(),
   // Always 12 characters, so one never meets another block's ID by chance.
   id: z
     .string()
@@ -95,16 +111,31 @@ const addTodoBody = z.object({
   space: z.string().default("personal"),
   page: z.string().optional(),
   topic: z.string().trim().min(1).max(200).optional(),
+  parent: z.string().optional(),
+  parentExpect: z.string().optional(),
 })
 const setTodoBody = z.object({
   space: z.string(),
   page: z.string(),
   todo: z.string(),
-  checked: z.boolean(),
   expect: z.string(),
+  checked: z.boolean().optional(),
+  under: z.boolean().optional(),
   text: z.string().min(1).max(2000).optional(),
+  marks: marks.optional(),
+  level: z.number().int().min(0).max(3).optional(),
+  parent: z.string().nullable().optional(),
+  parentExpect: z.string().optional(),
+  notes: notes.nullable().optional(),
+  expectNotes: z.string().optional(),
 })
-const deleteTodoBody = setTodoBody.pick({ space: true, page: true, todo: true, expect: true })
+const deleteTodoBody = setTodoBody.pick({
+  space: true,
+  page: true,
+  todo: true,
+  expect: true,
+  under: true,
+})
 const askBody = z.object({
   id: z.string().regex(/^[a-z0-9]{12}$/),
   text: z.string().trim().min(1).max(4000),
@@ -178,12 +209,12 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
         return Response.json(result, { status: result.added ? 201 : 200 })
       }
       case "PATCH todos": {
-        const { space, page, todo, checked, expect, text } = await body(setTodoBody)
-        return Response.json(await ops.setTodo(space, page, todo, checked, expect, text))
+        const { space, page, todo, expect, ...change } = await body(setTodoBody)
+        return Response.json(await ops.setTodo(space, page, todo, expect, strip(change)))
       }
       case "POST delete-todo": {
-        const { space, page, todo, expect } = await body(deleteTodoBody)
-        return Response.json(await ops.deleteTodo(space, page, todo, expect))
+        const { space, page, todo, expect, under } = await body(deleteTodoBody)
+        return Response.json(await ops.deleteTodo(space, page, todo, expect, under))
       }
       case "GET search": {
         const params = new URL(request.url).searchParams
@@ -238,7 +269,7 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     if (message.startsWith(CONFLICT)) return error(409, message)
     if (/^No (page|block|attachment) /.test(message)) return error(404, message)
     if (
-      /^(A page already exists|A page can't move inside itself|The page "[^"]*" is archived|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(
+      /^(A page already exists|A page can't move inside itself|The page "[^"]*" is archived|Invalid page path|Converting to simple loses|This page is simple|This to-do is in a list|To-dos nest|A to-do can't|A replace needs|A block needs)/.test(
         message,
       )
     )

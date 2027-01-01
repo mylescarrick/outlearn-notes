@@ -9,7 +9,8 @@
 //!
 //! The editor has no to-do line, so a to-do is a paragraph that starts with
 //! a checkbox pill (an atomic chip, [`todo_pill`]); a page link is a pill
-//! whose id is `page:<page id>`.
+//! whose id is `page:<page id>`. Its notes are the soft lines after it
+//! (`outline.rs`).
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,7 +42,25 @@ pub fn content(b: &api::Block) -> Value {
     if texty || !b.text.is_empty() {
         map.insert("text".into(), b.text.clone().into());
     }
+    if b.kind() == "todo" && b.text.contains('\n') {
+        return one_line(map);
+    }
     Value::Object(map)
+}
+
+/// A to-do whose words have line breaks, with the lines after the first as
+/// the start of its notes, which is how the editor shows and saves them.
+fn one_line(todo: Map<String, Value>) -> Value {
+    let all = doc_of(&[Value::Object(todo.clone())]);
+    let back = blocks_of(&all).into_iter().next();
+    back.map_or(Value::Object(todo), |(v, _)| v)
+}
+
+/// How deep some content (as [`canon`] writes it) is in a list, if it's in one.
+pub fn level_of(canon: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(canon).ok()?;
+    matches!(v["type"].as_str()?, "todo" | "bullet" | "numbered")
+        .then(|| v["level"].as_u64().unwrap_or(0))
 }
 
 /// Content as a comparable string (serde_json sorts the keys).
@@ -103,6 +122,8 @@ fn json_of(m: &Mark) -> Option<Map<String, Value>> {
         Mark::Strike => ("strike", None),
         Mark::Code => ("code", None),
         Mark::Underline => ("underline", None),
+        // An address in the text, which the page doesn't mark.
+        Mark::Link(url) if crate::outline::own_link(url).is_none() => return None,
         Mark::Link(url) => match url.strip_prefix("notes:") {
             Some(page) => ("page", Some(("page", page.to_string()))),
             None => ("link", Some(("url", url.clone()))),
@@ -139,7 +160,7 @@ pub fn todo_pill(todo: Todo) -> (String, String) {
     let id = format!("todo:{}:{}:{n}", u8::from(todo.checked), todo.level);
     let label = format!(
         "{}{}",
-        "\u{2003}\u{2003}".repeat(todo.level as usize),
+        "\u{2003}\u{2002}".repeat(todo.level as usize),
         if todo.checked { "\u{2611}" } else { "\u{2610}" }
     );
     (id, label)
@@ -175,7 +196,16 @@ pub fn doc_of(blocks: &[Value]) -> Doc {
     let mut doc = Doc::default();
     for v in blocks {
         let kind = block_kind(v);
-        let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+        let words = v.get("text").and_then(Value::as_str).unwrap_or("");
+        let todo = (v["type"] == "todo").then(|| Todo {
+            checked: v["checked"] == true,
+            level: v["level"].as_u64().unwrap_or(0).min(3) as u8,
+        });
+        let notes = todo.and_then(|_| v["notes"]["text"].as_str());
+        let text = match notes {
+            Some(notes) => format!("{words}\n{notes}"),
+            None => words.to_string(),
+        };
         let start = if doc.blocks.is_empty() {
             0
         } else {
@@ -186,14 +216,14 @@ pub fn doc_of(blocks: &[Value]) -> Doc {
             if i > 0 && kind != Block::Code {
                 doc.soft.push((doc.blocks.len()) as u32);
             }
-            doc.blocks.push(kind);
+            doc.blocks.push(match todo {
+                // A line of its notes, set in under it.
+                Some(todo) if i > 0 => Block::Bullet(todo.level),
+                _ => kind,
+            });
         }
-        let start = match v.get("type").and_then(Value::as_str) {
-            Some("todo") => {
-                let todo = Todo {
-                    checked: v.get("checked").and_then(Value::as_bool) == Some(true),
-                    level: v.get("level").and_then(Value::as_u64).unwrap_or(0).min(3) as u8,
-                };
+        let start = match todo {
+            Some(todo) => {
                 let (id, label) = todo_pill(todo);
                 doc.text.push_str(&label);
                 doc.marks
@@ -202,22 +232,26 @@ pub fn doc_of(blocks: &[Value]) -> Doc {
             }
             _ => start,
         };
-        doc.text.push_str(text);
-        for m in v
-            .get("marks")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let (Some(from), Some(to), Some(mark)) = (
-                m.get("from").and_then(Value::as_u64),
-                m.get("to").and_then(Value::as_u64),
-                mark_of(m),
-            ) else {
-                continue;
-            };
-            let range = start + byte_at(text, from as usize)..start + byte_at(text, to as usize);
-            doc.marks.push(MarkRange::new(range, mark));
+        doc.text.push_str(&text);
+        let parts = [
+            (start, words, v.get("marks")),
+            (
+                start + words.len() + 1,
+                notes.unwrap_or(""),
+                v["notes"].get("marks"),
+            ),
+        ];
+        for (start, text, marks) in parts {
+            for m in marks.and_then(Value::as_array).into_iter().flatten() {
+                let (Some(from), Some(to), Some(mark)) =
+                    (m["from"].as_u64(), m["to"].as_u64(), mark_of(m))
+                else {
+                    continue;
+                };
+                let range =
+                    start + byte_at(text, from as usize)..start + byte_at(text, to as usize);
+                doc.marks.push(MarkRange::new(range, mark));
+            }
         }
     }
     doc
@@ -240,13 +274,16 @@ pub fn editor(doc: &Doc) -> TextEdit {
         .allow_color(true)
         .allow_blocks(crate::rich::ALLOWED_BLOCKS);
     edit.set_marks(doc.marks.clone());
+    crate::outline::link_addresses(&mut edit);
     edit
 }
 
 /// The editor's lines as rich block contents, each with the lines it came
 /// from. Empty paragraphs separate nothing and are dropped.
 pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
-    let mut out: Vec<(Value, Range<usize>, Range<usize>)> = Vec::new();
+    // Each block with its lines, the bytes of its text, and those of a to-do's
+    // notes.
+    let mut out: Vec<(Value, Range<usize>, Range<usize>, Option<Range<usize>>)> = Vec::new();
     let mut start = 0;
     for (i, line) in doc.text.split('\n').enumerate() {
         let range = start..start + line.len();
@@ -257,12 +294,21 @@ pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
             .flatten();
         // A checkbox starts a to-do, so its line never continues the one above.
         let soft = doc.soft.contains(&(i as u32)) && todo.is_none();
-        let last_kind = out.last().map(|(v, _, _)| block_kind(v));
-        let joins = matches!(out.last(), Some((_, lines, _)) if lines.end == i)
+        if let Some((v, lines, _, notes)) = out.last_mut()
+            && soft
+            && lines.end == i
+            && v["type"] == "todo"
+        {
+            lines.end = i + 1;
+            notes.get_or_insert(range.clone()).end = range.end;
+            continue;
+        }
+        let last_kind = out.last().map(|(v, ..)| block_kind(v));
+        let joins = matches!(out.last(), Some((_, lines, ..)) if lines.end == i)
             && ((kind == Block::Code && last_kind == Some(Block::Code))
                 || (soft && last_kind == Some(kind) && kind != Block::Rule));
         if joins {
-            let (v, lines, bytes) = out.last_mut().expect("joins one");
+            let (v, lines, bytes, _) = out.last_mut().expect("joins one");
             let text = v["text"].as_str().unwrap_or("").to_string();
             v["text"] = format!("{text}\n{line}").into();
             lines.end = i + 1;
@@ -288,7 +334,7 @@ pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
                 v.insert("checked".into(), true.into());
             }
             v.insert("text".into(), doc.text[pill.end..range.end].into());
-            out.push((Value::Object(v), i..i + 1, pill.end..range.end));
+            out.push((Value::Object(v), i..i + 1, pill.end..range.end, None));
             continue;
         }
         if kind == Block::Paragraph && line.trim().is_empty() {
@@ -301,16 +347,29 @@ pub fn blocks_of(doc: &Doc) -> Vec<(Value, Range<usize>)> {
         if kind != Block::Rule {
             v.insert("text".into(), line.into());
         }
-        out.push((Value::Object(v), i..i + 1, range));
+        out.push((Value::Object(v), i..i + 1, range, None));
     }
     out.into_iter()
-        .map(|(mut v, lines, bytes)| {
+        .map(|(mut v, lines, bytes, notes)| {
             if v.get("type").and_then(Value::as_str) != Some("code")
                 && v.get("type").and_then(Value::as_str) != Some("rule")
             {
                 let marks = marks_in(doc, &bytes);
                 if !marks.is_empty() {
                     v["marks"] = Value::Array(marks);
+                }
+            }
+            // Without the blank lines at their end, as the server keeps them.
+            let text = notes
+                .as_ref()
+                .map_or("", |n| doc.text[n.clone()].trim_end());
+            if let Some(notes) = notes
+                && !text.is_empty()
+            {
+                v["notes"] = json!({ "text": text });
+                let marks = marks_in(doc, &(notes.start..notes.start + text.len()));
+                if !marks.is_empty() {
+                    v["notes"]["marks"] = Value::Array(marks);
                 }
             }
             (v, lines)
@@ -379,7 +438,8 @@ pub fn stay_apart(a: &api::Block, b: &api::Block) -> bool {
 /// subsequence so an edit in one place never rewrites blocks elsewhere.
 /// Between matches, changed blocks are replaced in place and the rest
 /// deleted or inserted; replacements and deletions name the revision they
-/// were based on, so the server refuses them if the block changed since.
+/// were based on, so the server refuses them if the block changed since. They
+/// say when a to-do has no notes, as the server keeps those an edit leaves out.
 pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edit> {
     let (n, m) = (base.len(), new.len());
     // lcs[i][j]: the longest match of base[i..] and new[j..].
@@ -393,7 +453,13 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
             };
         }
     }
-    let value = |s: &String| serde_json::from_str(s).unwrap_or(json!({}));
+    let value = |s: &String, noted: bool| {
+        let mut v: Value = serde_json::from_str(s).unwrap_or(json!({}));
+        if (noted || v["type"] == "todo") && v.get("notes").is_none() {
+            v["notes"] = Value::Null;
+        }
+        v
+    };
     let mut edits = Vec::new();
     // The block new ones go after: the last kept or replaced block.
     let mut after: Option<String> = anchor.map(String::from);
@@ -415,7 +481,7 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
         for (b, v) in old.iter().zip(added) {
             edits.push(api::Edit::ReplaceBlock {
                 block: b.id.clone(),
-                value: value(v),
+                value: value(v, b.canon.contains("\"notes\":")),
                 rev: b.rev,
             });
             after = Some(b.id.clone());
@@ -429,7 +495,7 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
         if added.len() > old.len() {
             edits.push(api::Edit::InsertBlocks {
                 after: after.clone(),
-                values: added[old.len()..].iter().map(value).collect(),
+                values: added[old.len()..].iter().map(|v| value(v, false)).collect(),
             });
         }
         if i == n {
@@ -476,12 +542,19 @@ pub fn markdown(page: &api::Page) -> String {
             "todo" => {
                 let level = b.rest.get("level").and_then(Value::as_u64).unwrap_or(0);
                 let ticked = b.rest.get("checked").and_then(Value::as_bool) == Some(true);
-                let item = format!(
-                    "{}- [{}] {}",
-                    "  ".repeat(level.min(3) as usize),
+                let indent = "  ".repeat(level.min(3) as usize);
+                let mut item = format!(
+                    "{indent}- [{}] {}",
                     if ticked { "x" } else { " " },
                     line(&value)
                 );
+                for l in notes(&mut value["notes"]).lines() {
+                    item.push_str(&if l.is_empty() {
+                        "\n".into()
+                    } else {
+                        format!("\n{indent}  {l}")
+                    });
+                }
                 match out.last_mut() {
                     Some(list) if after_todo => *list = format!("{list}\n{item}"),
                     _ => out.push(item),
@@ -653,6 +726,26 @@ fn link_pages(value: &mut Value) {
     }
 }
 
+/// A to-do's notes as the Markdown paragraphs under it, after a blank line.
+fn notes(value: &mut Value) -> String {
+    if value["text"].as_str().is_none_or(str::is_empty) {
+        return String::new();
+    }
+    link_pages(value);
+    value["type"] = "paragraph".into();
+    let mut doc = doc_of(std::slice::from_ref(value));
+    // A blank line ends a paragraph.
+    let lines: Vec<&str> = doc.text.split('\n').collect();
+    let blank = |l: usize| lines[l].trim().is_empty();
+    let soft = |l: &u32| !blank(*l as usize) && !blank(*l as usize - 1);
+    doc.soft = doc.soft.iter().copied().filter(soft).collect();
+    let paragraphs: Vec<String> = crate::rich::groups(&doc)
+        .into_iter()
+        .map(|g| g.text)
+        .collect();
+    format!("\n{}", paragraphs.join("\n\n"))
+}
+
 /// A to-do's or cell's text and marks as one line of Markdown.
 fn line(value: &Value) -> String {
     let mut paragraph = value.clone();
@@ -697,14 +790,90 @@ fn table(value: &Value) -> String {
 mod tests {
     use super::*;
 
-    fn fixture() -> Vec<api::Block> {
+    fn read(json: &str) -> Vec<api::Block> {
         #[derive(serde::Deserialize)]
         struct Fixture {
             blocks: Vec<api::Block>,
         }
-        let f: Fixture =
-            serde_json::from_str(include_str!("../../spec/fixtures/rich/basic.json")).unwrap();
+        let f: Fixture = serde_json::from_str(json).unwrap();
         f.blocks
+    }
+
+    fn fixture() -> Vec<api::Block> {
+        read(include_str!("../../spec/fixtures/rich/basic.json"))
+    }
+
+    fn todos() -> Vec<api::Block> {
+        read(include_str!("../../spec/fixtures/rich/todos.json"))
+    }
+
+    #[test]
+    fn notes_round_trip_through_the_editor_and_read_as_markdown() {
+        let contents: Vec<Value> = todos().iter().map(content).collect();
+        let edit = editor(&doc_of(&contents));
+        let back: Vec<Value> = blocks_of(&Doc::of(&edit))
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(back, contents);
+
+        let page: api::Page = serde_json::from_value(json!({
+            "id": "pg", "path": "p", "title": "P", "updatedAt": "", "format": "rich",
+            "blocks": serde_json::to_value(
+                serde_json::from_str::<Value>(include_str!("../../spec/fixtures/rich/todos.json"))
+                    .unwrap()["blocks"].clone()
+            ).unwrap(),
+        }))
+        .unwrap();
+        let markdown = markdown(&page);
+        for expected in [
+            "  - [ ] Pick a host\n\n    Compare **prices** ✓ first:\n    \\- \\[the list\\](x) 1. Transistor\n\n    See the [plan](notes:pg_zz99yy88), or https://a.example/b_c_d?e=1\n    - [ ] Ask",
+            "- [ ] Read https://lnkd.example/p/x_y\n\n  Just one line",
+        ] {
+            assert!(markdown.contains(expected), "{expected}\n---\n{markdown}");
+        }
+        assert_eq!(tasks(&markdown).len(), 5);
+    }
+
+    /// A to-do's words are one line; one written elsewhere with more keeps
+    /// them all, and isn't a change until it's edited.
+    #[test]
+    fn a_to_dos_second_line_is_shown_as_notes() {
+        let block: api::Block = serde_json::from_value(json!({
+            "id": "a", "rev": 1, "type": "todo", "text": "one\ntwo ✓ b",
+            "marks": [{"from": 10, "to": 11, "type": "bold"}], "notes": {"text": "three"},
+        }))
+        .unwrap();
+        let expected = json!({"type": "todo", "text": "one", "notes": {
+            "text": "two ✓ b\nthree", "marks": [{"from": 6, "to": 7, "type": "bold"}]}});
+        assert_eq!(content(&block), expected);
+        let edit = editor(&doc_of(&[content(&block)]));
+        assert_eq!(written(&edit), [base_of(&block).canon]);
+    }
+
+    #[test]
+    fn edits_say_when_a_to_dos_notes_go() {
+        let base: Vec<Base> = todos().iter().map(base_of).collect();
+        let new = |v: Value| vec![canon(&v)];
+        let notes = |edits: &[api::Edit]| match edits {
+            [api::Edit::ReplaceBlock { value, .. }] => value.get("notes").cloned(),
+            [api::Edit::InsertBlocks { values, .. }] => values[0].get("notes").cloned(),
+            other => panic!("{other:?}"),
+        };
+        let (read, plain) = (&base[5..], &base[4..5]);
+        let todo = json!({"type": "todo", "text": "Read"});
+        assert_eq!(
+            notes(&diff(read, &new(todo.clone()), None)),
+            Some(Value::Null)
+        );
+        assert_eq!(notes(&diff(&[], &new(todo), None)), Some(Value::Null));
+        // As a paragraph with the notes in its text.
+        let text = json!({"type": "paragraph", "text": "Read\nJust one line"});
+        assert_eq!(
+            notes(&diff(read, &new(text.clone()), None)),
+            Some(Value::Null)
+        );
+        assert_eq!(notes(&diff(plain, &new(text), None)), None);
     }
 
     #[test]
@@ -810,7 +979,7 @@ mod tests {
         let back: Vec<Value> = blocks_of(&doc).into_iter().map(|(v, _)| v).collect();
         assert_eq!(back, contents);
         // An empty paragraph between blocks is dropped.
-        doc.text.push_str("\n");
+        doc.text.push('\n');
         doc.blocks.push(Block::Paragraph);
         assert_eq!(blocks_of(&doc).len(), 4);
     }

@@ -25,8 +25,12 @@ to-do, quote, code, divider, image and a page link; type to filter, arrows and R
 Escape to close. **`[[`** opens a picker of the Space's pages and puts the page in as a chip; a
 click on the chip opens it, once unsaved edits have landed. On a simple page the link goes in as
 Markdown, `[title](notes:<page id>)`. **To-dos** (rich pages): `/to-do`, or `[] ` at a line's
-start; click the box to tick it, Tab and Shift-Tab nest it, Return starts the next one and Return
-on an empty one ends the list. In the editor a to-do is a paragraph that starts with a checkbox
+start; click the box to tick it, which ticks the to-dos under it too, with Undo. Tab and Shift-Tab
+move one in and out with what's under it, up to three deep. Return starts the next one; on an empty
+one it moves out, then ends the list. Shift-Return starts a to-do's **notes**, where Return adds a
+line and Return on an empty last line starts the next to-do. Web addresses in to-dos and their notes
+show as links and open on a click; paste one over words to link them, or use **Link**, which also
+finds pages by name. In the editor a to-do is a paragraph that starts with a checkbox
 chip, and a page link is a chip too: Rune's atomic `Mark::Pill`, which the caret steps over.
 
 Blocks the editor can't show that way (images, tables, code with a language, a list item with two

@@ -22,6 +22,7 @@
 
 mod api;
 mod doc;
+mod outline;
 mod palette;
 mod phone;
 mod rich;
@@ -41,6 +42,7 @@ use rune_kit::shell::PaneState;
 
 use api::{Api, Edit, Me, Page, PageSummary, Space};
 use doc::Todo;
+use outline::Travel;
 use rich::Base;
 use slash::{Action, Trigger};
 use table::Table;
@@ -222,6 +224,15 @@ impl Run {
             .collect()
     }
 
+    /// Keeps to-dos and links in order after a change.
+    fn settle(&mut self, travel: Option<Travel>) {
+        if self.rich {
+            outline::settle(&mut self.edit, travel);
+        } else {
+            outline::link_addresses(&mut self.edit);
+        }
+    }
+
     /// The lines each of its blocks covers, in order.
     fn block_lines(&self) -> Vec<std::ops::Range<usize>> {
         let lines = rich::Doc::of(&self.edit);
@@ -299,6 +310,11 @@ pub enum UndoAction {
         space: String,
         id: String,
         path: String,
+    },
+    /// To-dos ticked with the one they're under: their run and checkboxes.
+    Untick {
+        run: usize,
+        pills: Vec<String>,
     },
 }
 
@@ -480,6 +496,8 @@ pub struct State {
     /// Where Escape closed a menu (its run and where its query starts), so
     /// it stays closed while that query is typed on.
     menu_closed: Option<(usize, usize)>,
+    /// The key being handled is undo or redo.
+    travel: Option<Travel>,
     /// A page link was clicked: open the page once unsaved edits have landed.
     open_due: Option<(String, String)>,
     queued: Vec<Queued>,
@@ -549,6 +567,7 @@ fn init() -> State {
         naming: None,
         menu_sel: 0,
         menu_closed: None,
+        travel: None,
         open_due: None,
         queued: Vec::new(),
         table_due: None,
@@ -898,11 +917,13 @@ impl State {
     /// A run changed: Markdown typed at a line's start becomes formatting,
     /// and the run saves once typing pauses.
     pub fn changed(&mut self, key: usize, clock: f64) {
+        let travel = self.travel.take();
         if let Some(run) = self.run_mut(key) {
             rich::shortcuts(&mut run.edit);
             if run.rich {
                 todo_shortcut(&mut run.edit);
             }
+            run.settle(travel);
             run.changed = Some(clock);
         }
         self.menu_sel = 0;
@@ -938,7 +959,7 @@ impl State {
     }
 
     /// A key in a run, before its editor: the menu's keys while it's open,
-    /// Tab and Shift-Tab on a to-do, and ⌘S.
+    /// Tab, Shift-Tab and Backspace on a to-do, Return in its notes, and ⌘S.
     pub fn run_key(&mut self, key: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.is_command('s') {
             self.save_now();
@@ -961,10 +982,29 @@ impl State {
             }
             return true;
         }
-        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt {
-            return self.indent_todo(key, if ev.mods.shift { -1 } else { 1 }, tx.clock());
+        self.travel = ev.is_command('z').then_some(match ev.mods.shift {
+            true => Travel::Redo,
+            false => Travel::Undo,
+        });
+        let plain = !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl;
+        if !plain || !self.can_edit() {
+            return false;
         }
-        false
+        let shift = ev.mods.shift;
+        let Some(run) = self.run_mut(key).filter(|run| run.rich) else {
+            return false;
+        };
+        let done = match ev.key {
+            Key::Tab => outline::indent(&mut run.edit, if shift { -1 } else { 1 }),
+            Key::Backspace => outline::backspace(&mut run.edit),
+            Key::Enter if !shift => outline::return_in_notes(&mut run.edit),
+            _ => false,
+        };
+        if done {
+            run.settle(None);
+            run.changed = Some(tx.clock());
+        }
+        done
     }
 
     /// Row `i` of the open menu: a block to make, or a page to link.
@@ -1024,6 +1064,7 @@ impl State {
                 }
             }
         }
+        run.settle(None);
         run.changed = Some(tx.clock());
         self.menu_sel = 0;
         self.focus_due = Some(format!("run/{key}"));
@@ -1073,24 +1114,33 @@ impl State {
             if !self.can_edit() {
                 return true;
             }
-            let found = self
-                .run(key)
-                .and_then(|run| run.edit.pills().find(|(_, p)| *p == id).map(|(r, _)| r));
-            if let (Some(range), Some(run)) = (found, self.run_mut(key)) {
-                let (anchor, focus) = (run.edit.anchor, run.edit.focus);
-                let (id, label) = doc::todo_pill(Todo {
-                    checked: !todo.checked,
-                    ..todo
-                });
-                // ☐ and ☑ are the same length, so the caret stays put.
-                run.edit.replace_with_pill(range, id, &label);
-                run.edit.set_selection(anchor, focus);
-                run.changed = Some(clock);
-            }
+            let Some(run) = self.run_mut(key) else {
+                return true;
+            };
+            let pills = outline::tick(&mut run.edit, id);
+            run.changed = Some(clock);
+            let under = pills.len() - usize::from(!pills.is_empty() && !todo.checked);
+            self.undo = (under > 0).then(|| Undo {
+                notice: format!(
+                    "Ticked with {under} to-do{} under it",
+                    if under == 1 { "" } else { "s" }
+                ),
+                action: UndoAction::Untick { run: key, pills },
+                due: None,
+                held: false,
+            });
             return true;
         }
-        let (Some(page), Some((space, _))) = (id.strip_prefix("page:"), self.selected.clone())
-        else {
+        match id.strip_prefix("page:") {
+            Some(page) => self.open_page(page),
+            None => false,
+        }
+    }
+
+    /// Opens a page linked from the one shown, in the same Space, once what's
+    /// unsaved has landed.
+    fn open_page(&mut self, page: &str) -> bool {
+        let Some((space, _)) = self.selected.clone() else {
             return false;
         };
         for segment in &mut self.segments {
@@ -1104,37 +1154,22 @@ impl State {
         true
     }
 
-    /// Tab or Shift-Tab on a to-do: its level, 0 to 3.
-    fn indent_todo(&mut self, key: usize, by: i8, clock: f64) -> bool {
-        let Some(run) = self.run_mut(key) else {
-            return false;
-        };
-        let caret = run.edit.focus;
-        let Some((todo, pill)) = doc::todo_line(&run.edit, caret) else {
-            return false;
-        };
-        let level = (todo.level as i8 + by).clamp(0, 3) as u8;
-        if level != todo.level {
-            let (id, label) = doc::todo_pill(Todo { level, ..todo });
-            let after = caret.saturating_sub(pill.end);
-            run.edit.replace_with_pill(pill.clone(), id, &label);
-            run.edit.set_caret(pill.start + label.len() + after);
-            run.changed = Some(clock);
+    /// A link clicked: a page opens here, and an address in the browser.
+    pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        let url = outline::target(url);
+        if let Some(page) = url.strip_prefix("notes:") {
+            self.open_page(page);
+        } else if let Err(e) = tx.open_url(url) {
+            self.notice = Some(format!("Couldn't open {url}: {e}"));
         }
-        true
     }
 
     /// Return in a run's paragraph. Rune's rich fields submit there (a chat
     /// composer sends); a page starts a new paragraph, as Option-Return does.
     pub fn new_paragraph(&mut self, key: usize, clock: f64) {
         if let Some(run) = self.run_mut(key) {
-            // Return on an empty to-do ends the list, as in other editors.
-            let todo = doc::todo_line(&run.edit, run.edit.focus);
-            if let Some((_, pill)) = &todo
-                && run.edit.text[pill.end..].split('\n').next() == Some("")
-            {
-                run.edit.set_selection(pill.start, pill.end);
-                run.edit.insert("");
+            if run.rich && outline::return_on_todo(&mut run.edit) {
+                run.settle(None);
                 run.changed = Some(clock);
                 return;
             }
@@ -1149,12 +1184,6 @@ impl State {
                 },
                 None,
             );
-            // A to-do's next line is a to-do too.
-            if let Some((todo, _)) = todo
-                && doc::todo_line(&run.edit, run.edit.focus).is_none()
-            {
-                make_todo(&mut run.edit, todo.level);
-            }
             run.changed = Some(clock);
         }
     }
@@ -1489,6 +1518,10 @@ impl State {
     /// A cell changed: the table saves once typing pauses.
     pub fn table_changed(&mut self, id: &str, clock: f64) {
         if let Some(t) = self.table_mut(id) {
+            t.cells
+                .iter_mut()
+                .flatten()
+                .for_each(outline::link_addresses);
             t.changed = Some(clock);
         }
     }
@@ -1629,7 +1662,14 @@ impl State {
         let (Some(a), Some(b)) = (group_of(run.edit.anchor), group_of(run.edit.focus)) else {
             return Vec::new();
         };
-        let (from, to) = (a.min(b), a.max(b));
+        let (from, mut to) = (a.min(b), a.max(b));
+        // What's under a to-do moves with it.
+        let level = |i: usize| doc::level_of(&run.base.get(i)?.canon);
+        if let Some(own) = level(from).filter(|_| run.rich) {
+            while level(to + 1).is_some_and(|l| l > own) {
+                to += 1;
+            }
+        }
         run.base
             .get(from..=to.min(run.base.len().saturating_sub(1)))
             .map(|bases| bases.iter().collect())
@@ -1765,6 +1805,7 @@ impl State {
         };
         if let Some(run) = self.run_mut(key) {
             change(&mut run.edit);
+            run.settle(None);
             run.changed = Some(tx.clock());
         }
         tx.focus(format!("run/{key}"), false);
@@ -1775,26 +1816,47 @@ impl State {
         let Some(run) = self.active_run() else {
             return;
         };
-        if run.edit.active_link().is_some() {
+        if run.edit.active_link().and_then(outline::own_link).is_some() {
             self.format(tx, &|e| e.set_link(None));
             return;
         }
-        self.link = Some(focused("https://"));
+        self.link = Some(focused(""));
         tx.focus("link-url", false);
     }
 
-    /// Links the active run's selection to the URL typed.
-    pub fn apply_link(&mut self, tx: &mut Tx) {
-        let Some(url) = self.link.take().map(|e| e.text.trim().to_string()) else {
-            return;
+    /// The pages that what's typed in the link field could name.
+    pub fn link_pages(&self) -> Vec<&PageSummary> {
+        let typed = self.link.as_ref().map_or("", |e| e.text.trim());
+        let (Some((space, page)), None) = (&self.selected, outline::address_of(typed)) else {
+            return vec![];
         };
-        if url.is_empty() || url == "https://" {
-            if let Some(key) = self.active {
-                tx.focus(format!("run/{key}"), false);
-            }
-            return;
+        match self.pages.get(space) {
+            Some(Load::Ready(pages)) if !typed.is_empty() => slash::pages(pages, typed, page),
+            _ => vec![],
         }
-        self.format(tx, &move |e| e.set_link(Some(&url)));
+    }
+
+    /// Links the active run's selection to the address typed, or else to the
+    /// first page it names. Neither leaves the field open.
+    pub fn apply_link(&mut self, tx: &mut Tx) {
+        let typed = self.link.as_ref().map_or("", |e| e.text.trim());
+        let page = self.link_pages().first().map(|p| format!("notes:{}", p.id));
+        match outline::address_of(typed).or(page) {
+            Some(url) => self.link_to(&url, tx),
+            None if typed.is_empty() => {
+                self.link = None;
+                if let Some(key) = self.active {
+                    tx.focus(format!("run/{key}"), false);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Links the active run's selection.
+    pub fn link_to(&mut self, url: &str, tx: &mut Tx) {
+        self.link = None;
+        self.format(tx, &|e| e.set_link(Some(url)));
     }
 
     /// The block an image goes after: the one at the active run's caret,
@@ -1894,6 +1956,23 @@ impl State {
 
     /// A paste into a run: image files or a picture upload; anything else
     /// pastes as text.
+    /// Text pasted in run `key`: an address over selected words links them,
+    /// and lines pasted in a to-do's notes stay in them.
+    pub fn paste_text(&mut self, key: usize, text: &str, clock: f64) -> bool {
+        let Some(run) = self.run_mut(key) else {
+            return false;
+        };
+        let done = outline::paste_link(&mut run.edit, text)
+            || (run.rich
+                && text.trim_end().contains('\n')
+                && outline::paste_in_notes(&mut run.edit, text));
+        if done {
+            run.settle(None);
+            run.changed = Some(clock);
+        }
+        done
+    }
+
     pub fn paste(&mut self, content: &ClipboardContent) -> bool {
         let files: Vec<PathBuf> = content
             .files()
@@ -2292,6 +2371,12 @@ impl State {
             return;
         };
         match undo.action {
+            UndoAction::Untick { run, pills } => {
+                if let Some(run) = self.run_mut(run) {
+                    outline::untick(&mut run.edit, &pills);
+                    run.changed = Some(NOW);
+                }
+            }
             UndoAction::Restore { space, id } => self.restore_topic(&space, &id),
             UndoAction::MoveBack { space, id, path } => {
                 let from = self.page_path(&space, &id).unwrap_or_default();
@@ -3348,6 +3433,32 @@ fn rich_sample(s: &mut State) {
     s.rebuild();
 }
 
+/// A page of nested to-dos with notes and links.
+fn todos_sample(s: &mut State) {
+    rich_sample(s);
+    if let Some(Load::Ready(page)) = &mut s.page {
+        page.title = "Podcast".into();
+        page.blocks = serde_json::from_value(serde_json::json!([
+            {"id": "t0", "rev": 1, "type": "heading", "level": 1, "text": "Podcast"},
+            {"id": "t1", "rev": 1, "type": "todo", "text": "Start an Ed tech podcast"},
+            {"id": "t2", "rev": 1, "type": "todo", "level": 1, "text": "Pick a host for the files",
+             "notes": {"text": "Transistor looks simplest: https://transistor.example/pricing\nAsk what Sam pays, and whether the school's plan would cover a second show without a new contract.",
+                       "marks": [{"from": 71, "to": 74, "type": "bold"}]}},
+            {"id": "t3", "rev": 1, "type": "todo", "level": 2, "text": "Compare three", "checked": true},
+            {"id": "t4", "rev": 1, "type": "todo", "level": 3, "text": "Check export",
+             "notes": {"text": "RSS, and the audio itself"}},
+            {"id": "t5", "rev": 1, "type": "todo", "level": 1, "text": "Name it"},
+            {"id": "t6", "rev": 1, "type": "bullet", "level": 2, "text": "Short, and easy to say"},
+            {"id": "t7", "rev": 1, "type": "todo", "text": "2027 predictions, something like https://lnkd.example/p/guk4iWrM"},
+            {"id": "t8", "rev": 1, "type": "paragraph", "text": "See the trailer notes for more.",
+             "marks": [{"from": 8, "to": 21, "type": "link", "url": "https://trailer.example"}]},
+        ]))
+        .expect("blocks");
+    }
+    s.segments.clear();
+    s.rebuild();
+}
+
 /// The rich sample page with `typed` typed at the end of its first run.
 fn typing_in_rich_sample(s: &mut State, typed: &str) {
     rich_sample(s);
@@ -3398,6 +3509,16 @@ fn main() {
                     s.focus_due = Some(format!("run/{}", run.key));
                 }
             }),
+            ("todos", todos_sample),
+            ("todos-ticked", |s| {
+                todos_sample(s);
+                let Some(Segment::Run(run)) = s.segments.first() else {
+                    return;
+                };
+                let id = run.edit.pills().next().map(|(_, id)| id.to_string());
+                let key = run.key;
+                s.pill_pressed(key, &id.unwrap_or_default(), 0.0);
+            }),
             ("slash-menu", |s| typing_in_rich_sample(s, "\n/")),
             ("caret", |s| typing_in_rich_sample(s, "")),
             ("link-field", |s| {
@@ -3407,7 +3528,7 @@ fn main() {
                     run.edit.set_selection(at, at + 3);
                     s.active = Some(run.key);
                 }
-                s.link = Some(focused("https://"));
+                s.link = Some(focused("wel"));
                 s.link_at = Some((44.0, 22.0));
                 s.focus_due = Some("link-url".into());
             }),
@@ -3766,10 +3887,14 @@ mod tests {
             }
         };
         rt.state.run_edit(first).set_caret(usize::MAX);
-        // Return after a to-do starts another; Return on an empty one ends the list.
-        press(&mut rt, Key::Enter, false);
-        let edit = rt.state.run_edit(first);
-        assert!(doc::todo_line(edit, edit.focus).is_some());
+        // Return after a to-do starts another; Return on an empty one moves it
+        // out a level, then ends the list.
+        for level in [1, 0] {
+            press(&mut rt, Key::Enter, false);
+            let edit = rt.state.run_edit(first);
+            let todo = doc::todo_line(edit, edit.focus).map(|(todo, _)| todo.level);
+            assert_eq!(todo, Some(level));
+        }
         press(&mut rt, Key::Enter, false);
         let edit = rt.state.run_edit(first);
         assert!(doc::todo_line(edit, edit.focus).is_none());
@@ -3780,8 +3905,9 @@ mod tests {
         typing(&mut rt, "milk");
         press(&mut rt, Key::Tab, false);
         // Then a page link from "[[".
-        press(&mut rt, Key::Enter, false);
-        press(&mut rt, Key::Enter, false);
+        for _ in 0..3 {
+            press(&mut rt, Key::Enter, false);
+        }
         typing(&mut rt, "See [[wel");
         press(&mut rt, Key::Enter, false);
         assert!(rt.state.menu().is_none());
@@ -4593,5 +4719,129 @@ mod tests {
         tap(&mut rt, "block/b2e4");
         assert!(rt.state.editing.is_none());
         assert!(rt.find("format").is_none());
+    }
+
+    #[test]
+    fn notes_nesting_ticks_and_links_work_by_key_and_click() {
+        use rune::Mods;
+        let mut state = state("owner");
+        todos_sample(&mut state);
+        let mut rt = runtime_of(state);
+        let key = run_keys(&rt.state)[0];
+        let field = format!("run/{key}");
+        let press = |rt: &mut Runtime<State>, key: Key, mods: Mods| {
+            rt.key(KeyEvent { key, mods });
+            rt.frame(1.0 / 60.0);
+        };
+        let none = Mods::default();
+        let shift = Mods {
+            shift: true,
+            ..none
+        };
+        let block = |rt: &Runtime<State>, i: usize| -> serde_json::Value {
+            serde_json::from_str(&rt.state.run(key).unwrap().written()[i]).unwrap()
+        };
+
+        // A click on an address opens it; on a link too.
+        for url in ["https://lnkd.example/p/guk4iWrM", "https://trailer.example"] {
+            let at = rt.find(&format!("auto:{url}")).or(rt.find(url));
+            let (x, y) = at.unwrap_or_else(|| panic!("no link to {url}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.take_url_requests(), [url]);
+        }
+
+        // Shift-Return starts a to-do's notes; Return there adds a line.
+        tap(&mut rt, &field);
+        let e = rt.state.run_edit(key);
+        e.set_caret(e.text.find("podcast").unwrap() + "podcast".len());
+        press(&mut rt, Key::Enter, shift);
+        for c in ["a", "b"] {
+            press(&mut rt, Key::Text(c.into()), none);
+        }
+        press(&mut rt, Key::Enter, none);
+        press(&mut rt, Key::Text("c".into()), none);
+        assert_eq!(block(&rt, 1)["notes"]["text"], "ab\nc");
+        // Return twice leaves them for a to-do, first of those under it.
+        press(&mut rt, Key::Enter, none);
+        press(&mut rt, Key::Enter, none);
+        press(&mut rt, Key::Text("new".into()), none);
+        let new = serde_json::json!({"type": "todo", "level": 1, "text": "new"});
+        assert_eq!(block(&rt, 2), new);
+        // Shift-Tab moves it out, with what follows under it.
+        press(&mut rt, Key::Tab, shift);
+        assert_eq!(block(&rt, 2)["level"], serde_json::Value::Null);
+        // There's no room to move it back: what it took under it is three deep.
+        press(&mut rt, Key::Tab, none);
+        assert_eq!(block(&rt, 2)["level"], serde_json::Value::Null);
+        let cmd = Mods { cmd: true, ..none };
+        press(&mut rt, Key::Command('z'), cmd);
+        assert_eq!(block(&rt, 2), new);
+
+        // Deleting the parent's line moves up what was under it, in one undo.
+        let e = rt.state.run_edit(key);
+        let before = doc::written(e);
+        let start = e.text.find("\u{2610}Start").unwrap();
+        let end = start + e.text[start..].find("\nab").unwrap() + 6;
+        e.set_selection(start, end);
+        press(&mut rt, Key::Backspace, none);
+        assert_eq!(block(&rt, 1)["level"], serde_json::Value::Null);
+        press(&mut rt, Key::Command('z'), cmd);
+        assert_eq!(rt.state.run(key).unwrap().written(), before);
+
+        // Ticking a parent offers Undo for what it ticked under it.
+        let id = rt.state.run(key).unwrap().edit.pills().next().unwrap();
+        let id = id.1.to_string();
+        rt.update(|s, _| {
+            s.pill_pressed(key, &id, 1.0);
+        });
+        rt.frame(1.0 / 60.0);
+        let ticked = |rt: &Runtime<State>| {
+            let all = rt.state.run(key).unwrap().written();
+            all.iter()
+                .filter(|w| w.contains("\"checked\":true"))
+                .count()
+        };
+        assert_eq!(ticked(&rt), 6);
+        let notice = rt.state.undo.as_ref().map(|u| u.notice.clone());
+        assert_eq!(notice.as_deref(), Some("Ticked with 4 to-dos under it"));
+        rt.frame(1.0);
+        tap(&mut rt, "undo-button");
+        assert_eq!(ticked(&rt), 1);
+        // The button took the keys; the format bar shows with the editor's.
+        tap(&mut rt, &field);
+
+        // Link: an address, or a page by name.
+        for (typed, mark) in [
+            (
+                "a.example/b",
+                serde_json::json!({"type": "link", "url": "https://a.example/b"}),
+            ),
+            (
+                "wel",
+                serde_json::json!({"type": "page", "page": "pg_00000000"}),
+            ),
+        ] {
+            let at = rt.state.run_edit(key).text.find("Name").unwrap();
+            rt.update(|s, _| s.run_edit(key).set_selection(at, at + 4));
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            tap(&mut rt, "fmt/link");
+            for c in typed.chars() {
+                press(&mut rt, Key::Text(c.into()), none);
+            }
+            press(&mut rt, Key::Enter, none);
+            let all = rt.state.run(key).unwrap().written();
+            let named = all.iter().find(|w| w.contains("Name it")).unwrap();
+            let named: serde_json::Value = serde_json::from_str(named).unwrap();
+            for (k, v) in mark.as_object().unwrap() {
+                assert_eq!(&named["marks"][0][k], v, "{named}");
+            }
+            let e = rt.state.run_edit(key);
+            e.set_selection(at, at + 4);
+            e.set_link(None);
+        }
     }
 }

@@ -17,7 +17,7 @@ export type Mark =
   | { from: number; to: number; type: "color"; color: string }
   | { from: number; to: number; type: "page"; page: string }
 
-type Text = { text: string; marks?: Array<Mark> }
+export type Text = { text: string; marks?: Array<Mark> }
 // A table cell: one line of text with marks. The first row is the header.
 export type Cell = Text
 export type Align = "left" | "center" | "right" | null
@@ -27,7 +27,7 @@ export type RichBlock = Base &
     | ({ type: "paragraph" } & Text)
     | ({ type: "heading"; level: number } & Text)
     | ({ type: "bullet" | "numbered"; level?: number } & Text)
-    | ({ type: "todo"; level?: number; checked?: boolean } & Text)
+    | ({ type: "todo"; level?: number; checked?: boolean; notes?: Text } & Text)
     | ({ type: "quote" } & Text)
     | { type: "code"; lang?: string; text: string }
     | { type: "rule" }
@@ -50,6 +50,7 @@ export type RichPage = {
 
 const MARK_TYPES = ["bold", "italic", "strike", "code", "underline", "link", "color", "page"]
 const TEXT_TYPES = new Set(["paragraph", "heading", "bullet", "numbered", "todo", "quote"])
+export const LIST_TYPES = new Set(["bullet", "numbered", "todo"])
 const KEY_ORDER = [
   "id",
   "rev",
@@ -65,6 +66,7 @@ const KEY_ORDER = [
   "rows",
   "text",
   "marks",
+  "notes",
 ]
 
 const cps = (s: string) => Array.from(s)
@@ -119,7 +121,10 @@ export function normalizeBlock(input: RichBlock): RichBlock {
   if (b.type === "todo") {
     if (b.checked === true) b.checked = true
     else delete b.checked
-  }
+    const notes = normalizeNotes(b.notes)
+    if (notes) b.notes = notes
+    else delete b.notes
+  } else if (b.notes === null) delete b.notes
   if (TEXT_TYPES.has(b.type)) {
     b.text = typeof b.text === "string" ? b.text : ""
     const marks = normalizeMarks(
@@ -136,6 +141,63 @@ export function normalizeBlock(input: RichBlock): RichBlock {
     if (typeof b.width !== "number" || b.width <= 0 || b.width >= 1) delete b.width
   }
   return b
+}
+
+// A to-do's notes: text with line breaks and marks, or nothing when blank.
+function normalizeNotes(input: unknown): Text | undefined {
+  const n = input as Partial<Text> | null | undefined
+  const text = typeof n?.text === "string" ? n.text.replace(/\r\n?/g, "\n").trimEnd() : ""
+  if (!text) return undefined
+  const marks = normalizeMarks(Array.isArray(n?.marks) ? n.marks : [], text).map(orderMark)
+  return marks.length > 0 ? { text, marks } : { text }
+}
+
+export function joinText(parts: Array<Text>, between = "\n\n"): Text {
+  const marks: Array<Mark> = []
+  let text = ""
+  parts.forEach((p, i) => {
+    if (i > 0) text += between
+    const by = cps(text).length
+    text += p.text
+    for (const m of p.marks ?? []) marks.push({ ...m, from: m.from + by, to: m.to + by })
+  })
+  return { text, marks }
+}
+
+// Notes as Markdown for agents, which `notesFromMarkdown` reads back.
+export const notesMarkdown = ({ text, marks }: Text) =>
+  inlineMarkdown(text, marks ?? []).replace(/ +$/gm, "")
+
+// Notes from Markdown, a line at a time: links and emphasis become marks, and
+// the rest, such as a list's dashes, stays as it's written.
+export function notesFromMarkdown(markdown: string): Text {
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n")
+  return joinText(
+    lines.map((line) => {
+      const [, lead = "", rest = ""] = /^(\s*(?:(?:[-*+]|\d+[.)])\s+)?)(.*)$/.exec(line)!
+      const [only, ...more] = parseMd(rest).children
+      const read = only?.type === "paragraph" && more.length === 0 ? inline(only.children) : null
+      return joinText([{ text: lead }, read ?? { text: rest }], "")
+    }),
+    "\n",
+  )
+}
+
+// Keeps each to-do at most one level below the list item it's under, so its
+// Markdown reads back as the same list. What was side by side stays so.
+export function fitLevels(blocks: Array<RichBlock>) {
+  let above: Array<{ was: number; now: number }> = []
+  blocks.forEach((b, i) => {
+    if (!LIST_TYPES.has(b.type)) {
+      above = []
+      return
+    }
+    const was = (b as { level?: number }).level ?? 0
+    above = above.filter((a) => a.was < was)
+    const now = b.type === "todo" ? Math.min(was, (above.at(-1)?.now ?? -1) + 1) : was
+    above.push({ was, now })
+    if (now !== was) blocks[i] = normalizeBlock({ ...b, level: now, rev: b.rev + 1 } as RichBlock)
+  })
 }
 
 // Rows of cells, all as wide as the widest row (at least one row of one
@@ -294,7 +356,17 @@ function blockMarkdown(b: RichBlock, counts: Array<number>): string {
             : "- "
       // Continuation lines sit under the item's text.
       const indent = "   ".repeat(level)
-      return `${indent}${marker}${inline().replace(/\n/g, `\n${indent}${" ".repeat(marker.length)}`)}`
+      const item = `${indent}${marker}${inline().replace(/\n/g, `\n${indent}${" ".repeat(marker.length)}`)}`
+      const { notes } = b as { notes?: Text }
+      if (b.type !== "todo" || !notes) return item
+      // Notes are paragraphs of the item. A line can't start with spaces
+      // there, and the blank lines between them stay blank.
+      const lines = inlineMarkdown(notes.text, notes.marks ?? [])
+        .replace(/^[ \t]+/gm, "")
+        .replace(/ +(?=\n\n)/g, "")
+        .split("\n")
+        .map((l) => (l ? `${indent}  ${l}` : ""))
+      return `${item}\n\n${lines.join("\n")}`
     }
     case "quote":
       return `> ${inline().replace(/\n/g, "\n> ")}`
@@ -377,6 +449,7 @@ export function inlineMarkdown(
   }
   let out = ""
   const stack: Array<Delim> = []
+  let start = 0
   let i = 0
   while (i < chars.length) {
     const want = delimsAt(i)
@@ -408,13 +481,19 @@ export function inlineMarkdown(
       continue
     }
     const c = chars[i]!
-    const first = i === 0 || chars[i - 1] === "\n"
+    const before = () => chars.slice(start, i).join("")
+    const inWord = () => /^[\p{L}\p{N}]{2}$/u.test(`${chars[i - 1] ?? ""}${chars[i + 1] ?? ""}`)
     if (c === "\n") {
       while (stack.length) out += close(stack.pop()!)
       out += "  \n"
-    } else if (/[\\`*_[\]<~|]/.test(c) || (first && /[#>+=-]/.test(c)) || (heading && c === "#")) {
+      start = i + 1
+    } else if (
+      (/[\\`*_[\]<~|]/.test(c) && !(c === "_" && inWord())) ||
+      (/[#>+=-]/.test(c) && !before().trim()) ||
+      (heading && c === "#")
+    ) {
       out += `\\${c}`
-    } else if ((c === "." || c === ")") && /^\d+$/.test(chars.slice(0, i).join(""))) {
+    } else if ((c === "." || c === ")") && /^\s*\d+$/.test(before())) {
       out += `\\${c}`
     } else {
       out += c
@@ -509,8 +588,17 @@ export function markdownToBlocks(markdown: string): Array<Draft> {
       if (first?.type !== "paragraph" || level > 3) return null
       const t = asText(first)
       if (!t) return null
-      if (task) items.push({ type: "todo", level, checked: item.checked, ...t } as Draft)
-      else items.push({ type: n.ordered ? "numbered" : "bullet", level, ...t } as Draft)
+      // Paragraphs under a to-do, before anything else there, are its notes.
+      const notes: Array<Text> = []
+      while (task && rest[0]?.type === "paragraph") {
+        const note = asText(rest.shift() as Extract<RootContent, { type: "paragraph" }>)
+        if (!note) return null
+        notes.push(note)
+      }
+      if (task) {
+        const more = notes.length > 0 ? { notes: joinText(notes) } : {}
+        items.push({ type: "todo", level, checked: item.checked, ...t, ...more } as Draft)
+      } else items.push({ type: n.ordered ? "numbered" : "bullet", level, ...t } as Draft)
       for (const child of rest) {
         if (child.type !== "list") return null
         const nested = list(child, level + 1)
@@ -614,7 +702,9 @@ export function losses(page: RichPage): Array<string> {
   const lost = new Set<string>()
   for (const b of page.blocks) {
     const cells = b.type === "table" ? (b as { rows: Array<Array<Cell>> }).rows.flat() : []
-    for (const m of [b as { marks?: Array<Mark> }, ...cells].flatMap((t) => t.marks ?? [])) {
+    const { notes } = b as { notes?: Text }
+    const texts = [b as { marks?: Array<Mark> }, ...cells, ...(notes ? [notes] : [])]
+    for (const m of texts.flatMap((t) => t.marks ?? [])) {
       if (m.type === "underline") lost.add("underline")
       if (m.type === "color") lost.add("text colour")
     }

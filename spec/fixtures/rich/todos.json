@@ -1,0 +1,8 @@
+{"format":"rich","version":1,"id":"pg_5t8v1n3c","title":"Podcast","tags":[],"extra":{},"blocks":[
+{"id":"a1b1","rev":3,"type":"todo","checked":true,"text":"Start a podcast"},
+{"id":"a1b2","rev":2,"type":"todo","level":1,"text":"Pick a host","notes":{"text":"Compare prices ✓ first:\n- [the list](x) 1. Transistor\n\nSee the plan, or https://a.example/b_c_d?e=1","marks":[{"from":8,"to":14,"type":"bold"},{"from":63,"to":67,"type":"page","page":"pg_zz99yy88"}]}},
+{"id":"a1b3","rev":1,"type":"todo","level":2,"text":"Ask Sam about theirs"},
+{"id":"a1b4","rev":1,"type":"bullet","level":2,"text":"a plain point"},
+{"id":"a1b5","rev":1,"type":"todo","level":1,"checked":true,"text":"Name it"},
+{"id":"a1b6","rev":1,"type":"todo","text":"Read https://lnkd.example/p/x_y","notes":{"text":"Just one line"}}
+]}
