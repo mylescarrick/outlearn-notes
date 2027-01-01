@@ -4,7 +4,8 @@
 //! To-dos live in a file on the phone, so adding one needs no connection and
 //! no sign-in. Once signed in, [`sync`] sends what changed here, from the list
 //! or on a page, and brings back the to-dos on every page, which is where the
-//! server keeps them. The Spaces and page lists are kept in the same file, so
+//! server keeps them. Each can go under another and have notes, which its own
+//! screen shows ([`details`]). The Spaces and page lists are kept in the same file, so
 //! topics can be picked and made offline too. So are requests to the assistant,
 //! which go once there's a connection, and changes to pages' text ([`pending`]).
 //! Each page that's been read is kept in a file of its own, to open offline.
@@ -4484,6 +4485,22 @@ fn worded(space: &str, words: &Text, style: TextStyle, color: Color, done: bool,
     el.on_link(move |s: &mut State, url: &str, tx: &mut Tx| open_link(s, &space, url, tx))
 }
 
+/// A tap opens a field for some of a to-do. So does a hold, as a tap on a link
+/// in it follows that.
+fn opens(el: El, todo: &Todo, entry: Entry) -> El {
+    let todo = todo.clone();
+    let begin = move |s: &mut State, tx: &mut Tx| {
+        s.hold(&todo);
+        s.begin(entry.clone(), tx);
+    };
+    let held = begin.clone();
+    el.on_press(begin)
+        .on_long_press(move |s: &mut State, _, tx: &mut Tx| {
+            tx.haptic(Haptic::Impact(ImpactStrength::Light));
+            held(s, tx);
+        })
+}
+
 /// The circle ticks a to-do, its words open to be changed, and its notes open
 /// all of it.
 fn todo_row(s: &State, todo: &Todo, shape: Shape, k: &Kit) -> El {
@@ -4503,7 +4520,7 @@ fn todo_row(s: &State, todo: &Todo, shape: Shape, k: &Kit) -> El {
             Notes::Full => worded(&space, notes, k.ty.ui, c.text_muted, false, k).wrap_anywhere(),
             _ => worded(&space, &first, k.ty.ui, c.text_muted, false, k).truncate(),
         };
-        let opened = key.clone();
+        let (opened, held) = (key.clone(), key.clone());
         col()
             .key(format!("{on}notes/{key}"))
             .role("button")
@@ -4515,6 +4532,8 @@ fn todo_row(s: &State, todo: &Todo, shape: Shape, k: &Kit) -> El {
             .press_fill(c.pressed)
             .child(words)
             .on_press(move |s: &mut State, tx: &mut Tx| s.open_todo(&opened, tx))
+            // A tap on a link in them follows it.
+            .on_long_press(move |s: &mut State, _, tx: &mut Tx| s.open_todo(&held, tx))
     });
     let line = row().w_full().min_h(48.0).items_start().pl(set_in);
     if entering(s, &Entry::Reword(key.clone()), depth) {
@@ -4544,7 +4563,7 @@ fn todo_row(s: &State, todo: &Todo, shape: Shape, k: &Kit) -> El {
         .checked(todo.done)
         .child(circle(todo.done, k));
     if editable {
-        let (ticked, reworded) = (todo.clone(), todo.clone());
+        let ticked = todo.clone();
         tick = tick
             .preserve_focus_on_press(true)
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -4552,15 +4571,11 @@ fn todo_row(s: &State, todo: &Todo, shape: Shape, k: &Kit) -> El {
                 s.toggle(&ticked.key());
                 tx.haptic(Haptic::Impact(ImpactStrength::Light));
             });
-        words = words
+        words = opens(words, todo, Entry::Reword(key.clone()))
             .role("button")
             .label(format!("Edit {}", todo.text))
             .preserve_focus_on_press(true)
-            .press_fill(c.pressed)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.hold(&reworded);
-                s.begin(Entry::Reword(reworded.key()), tx);
-            });
+            .press_fill(c.pressed);
     }
     let words = col().grow(1.0).min_w(0.0).child(words).children(notes);
     line.child(tick).child(words)
@@ -4603,33 +4618,47 @@ fn details(s: &State, key: &str, depth: usize, k: &Kit) -> El {
         level: 0,
         notes: Notes::Hidden,
     };
-    let quiet = |key: &'static str, label: &'static str, entry: Entry| {
-        row()
+    let quiet = |key: &'static str, label: &str, entry: Entry| {
+        let row = row()
             .key(key)
             .role("button")
-            .label(label)
+            .label(label.to_owned())
             .w_full()
             .min_h(48.0)
             .px(MARGIN)
             .gap(10.0)
             .items_center()
-            .press_fill(c.pressed)
-            .on_press({
-                let todo = todo.clone();
-                move |s: &mut State, tx: &mut Tx| {
-                    s.hold(&todo);
-                    s.begin(entry.clone(), tx);
-                }
-            })
+            .press_fill(c.pressed);
+        opens(row, &todo, entry)
     };
     let entry = Entry::Notes(key.to_owned());
+    // Notes that are all link leave nowhere else to tap.
+    let edit = (editable && todo.notes.is_some() && !entering(s, &entry, depth)).then(|| {
+        let edit = row()
+            .key("details/edit")
+            .role("button")
+            .label("Edit notes")
+            .min_h(44.0)
+            .px(MARGIN)
+            .items_end()
+            .pb(4.0)
+            .child(
+                text("Edit")
+                    .font(TextStyle {
+                        weight: 500.0,
+                        ..k.ty.small
+                    })
+                    .color(c.text_base),
+            );
+        opens(edit, &todo, entry.clone())
+    });
     let notes = if entering(s, &entry, depth) {
         let line = row().w_full().min_h(96.0).items_start().pl(MARGIN);
         Some(field(s, line, "Add notes or a link", k))
     } else if let Some(notes) = &todo.notes {
         let words = worded(&space, notes, k.ty.body, c.text_base, false, k).wrap_anywhere();
         let body = if editable {
-            quiet("details/notes", "Edit notes", entry)
+            quiet("details/notes", &format!("Notes: {}", notes.text), entry)
         } else {
             row().w_full().px(MARGIN)
         };
@@ -4691,7 +4720,13 @@ fn details(s: &State, key: &str, depth: usize, k: &Kit) -> El {
         .child(card(vec![todo_row(s, &todo, shape, k)], k));
     if let Some(notes) = notes {
         body = body
-            .child(heading("Notes", MARGIN, k))
+            .child(
+                row()
+                    .w_full()
+                    .items_end()
+                    .child(heading("Notes", MARGIN, k).grow(1.0))
+                    .children(edit),
+            )
             .child(card(vec![notes], k));
     }
     if !rows.is_empty() {
@@ -7111,6 +7146,19 @@ mod tests {
         tap(&mut rt, soil);
         assert_eq!(rt.take_url_requests(), [soil]);
         assert!(rt.state.field.is_none());
+        // Held, a link leaves the words it's in to be changed.
+        let (x, y) = rt.find(soil).unwrap();
+        rt.pointer_down(x, y);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_url_requests().is_empty());
+        assert!(
+            matches!(&rt.state.field, Some(Field { entry: Entry::Reword(key), .. }) if key == "q")
+        );
+        tap(&mut rt, "field/done");
 
         // The notes' line opens all of it, where Return adds a line.
         tap(&mut rt, "notes/u");

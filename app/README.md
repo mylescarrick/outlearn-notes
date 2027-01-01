@@ -98,7 +98,9 @@ ready; **Add to** files a to-do under a page, and a page's heading in the list o
 answered, changed and read, with Undo; a request made offline is kept and sent later.
 **Pages** opens previously read pages offline. Tap a paragraph to change it or **Add text** to
 start another. If someone changed the same paragraph, the phone keeps both versions. For a to-do,
-use the indent controls to nest it or **Details** to add notes, links and sub-to-dos. To-dos are
+use the indent controls to nest it up to three steps below a top-level task. **Details** lets you
+add notes, links and sub-to-dos. Tap a link to open it, hold to edit the words around it, or use
+**Edit** beside Notes even when the entire note is a link. To-dos are
 kept in a file on the phone (`Library/Application Support/education.outlearn.notes/phone.json`), so
 they work offline and signed out. Once you sign in, the phone sends what you added and ticked, and
 lists the to-dos on every page. A banner above the list says when they aren't reaching the server,
