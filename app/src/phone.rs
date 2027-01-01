@@ -658,7 +658,7 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
                 out.settled.push(todo.clone());
             }
             // It stays on the phone; the others still go.
-            Err(e @ api::Error::Refused(_)) => out.error = Some(e),
+            Err(e @ (api::Error::Refused(_) | api::Error::Conflict(_))) => out.error = Some(e),
             Err(e) => return Err(e),
         }
     }

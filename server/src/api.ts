@@ -46,7 +46,9 @@ import { CONFLICT } from "./space"
 //
 // `under: true` ticks or deletes the to-dos under one with it; without it, those
 // under a deleted one move up. `notes` are {text, marks?}, or null for none.
-// When they've changed from `expectNotes`, both are kept, the new ones below. A
+// On edit, when they've changed from `expectNotes`, both are kept, the new ones
+// below. Delete requires matching `expectNotes` (default empty) and won't
+// cascade through children with notes. Delete those individually first. A
 // to-do on a simple page that's given notes or a place makes the page rich, and
 // the answer's `todo` is its new ID.
 //
@@ -216,6 +218,7 @@ export async function handleApi(
     if (!parsed.success) throw new BadInput(`Invalid body: ${z.prettifyError(parsed.error)}`)
     return parsed.data
   }
+  let legacyPageAdd = false
   try {
     if (first === "assistant" && parts.length <= 3) {
       if (!personal)
@@ -249,6 +252,8 @@ export async function handleApi(
       }
       case "POST todos": {
         const { space, ...todo } = await body(addTodoBody)
+        // Build 8 has no personal grant. Its queued adds name the Space by ID.
+        legacyPageAdd = !personal && space !== "personal" && !!todo.id && !!todo.page
         const result = await ops.addTodo(space, strip(todo))
         return Response.json(result, { status: result.added ? 201 : 200 })
       }
@@ -305,6 +310,15 @@ export async function handleApi(
     return error(404, "No such endpoint.")
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
+    // A 400/403/404 makes the old phone resend the words to Personal. A
+    // destination conflict keeps them on the phone even after losing access.
+    if (
+      legacyPageAdd &&
+      (e instanceof Missing ||
+        e instanceof Forbidden ||
+        /^(No page |The page ".*" is archived)/.test(message))
+    )
+      return error(409, message)
     if (e instanceof Missing) return error(404, message)
     if (e instanceof Forbidden) return error(403, message)
     if (e instanceof BadInput) return error(400, message)

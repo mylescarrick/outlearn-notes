@@ -553,6 +553,15 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
   const samToken = await signIn(origin, "sam@example.com")
   const plan = await api(samToken, "GET", `spaces/${team.id}/pages/plan`)
   expect(plan.status).toBe(200)
+  // Build 8 resends a refused page addition to the personal inbox on
+  // 400/403/404. A destination conflict leaves it queued on the phone.
+  const queued = { id: "teamonly1234", space: team.id, page: plan.json.id, text: "Check keys" }
+  expect((await api(samToken, "POST", "todos", queued)).status).toBe(409)
+  const removed = { ...queued, space: "sp_unavailable" }
+  expect((await api(samToken, "POST", "todos", removed)).status).toBe(409)
+  const modern = await signIn(origin, "sam@example.com", undefined, true)
+  expect((await api(modern, "POST", "todos", queued)).status).toBe(403)
+  expect((await api(modern, "POST", "todos", removed)).status).toBe(404)
   const refused = await api(samToken, "PATCH", `spaces/${team.id}/pages/plan`, {
     edits: [{ op: "insert", after: null, text: "Sam was here." }],
   })
