@@ -43,10 +43,13 @@ pending suggestions and sources for lines that changed. History is retained in t
 Assistant, separate from the Space's Git history. A weekly brief compares open rich tasks with the
 previous snapshot. Neither the brief nor a scheduled follow-up needs a model call.
 
-Approving a review schedules one Workers AI completion now or at a Sydney date. Only the approved
-question and personal page (up to 20,000 characters) go to it. It has no tools, chat or Memory.
-If the title or Markdown changes before it finishes, Guillam withholds the answer. Cancelling a
-running review discards the result but may not avoid the charge. An interrupted call isn't retried.
+Approve one review now or later, or two to four weekly reviews at the same Sydney time. Confirm
+the ordered `pages` IDs and `weeks` count on acceptance. An older client can only approve one
+page once. Each run sends Workers AI the question and up to four named personal pages (20,000
+characters each), without tools, chat or Memory. A one-off requires the original content. A series
+reads current content and skips missed repeats. A renamed or missing page, or an edit during
+inference, stops the review. Each result can be dismissed separately. Stopping a series discards
+an in-flight answer but may not avoid its charge. An interrupted call isn't retried.
 
 Code Mode has a five-second deadline, a 100 ms CPU limit and 12 personal reads per execution.
 The bridge limits aggregate data to 100,000 characters and the answer to 8,000. No writes, approvals,

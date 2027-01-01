@@ -570,6 +570,48 @@ test("approved reviews run off chat with just the chosen personal page and no to
   await myles.call("add_todo", { page, text: "Bring sunscreen" })
   expect((await decide(old, "accept")).status).toBe(200)
   expect((await finished(old.id)).state).toBe("changed")
+  const second = (await myles.call("add_todo", { topic: "Picnic", text: "Pack lunch" })).json.page
+    .id
+  const compare = async (weekly: boolean) =>
+    JSON.parse(
+      (
+        await ask({
+          calls: [
+            [
+              "propose_review",
+              {
+                page,
+                additional: [second],
+                question,
+                ...(weekly && { due: "tomorrow at 11am", weeks: 3 }),
+              },
+            ],
+          ],
+          toolResult: true,
+        })
+      ).answer,
+    )
+  const multi = await compare(false)
+  expect(multi.additional).toEqual([{ id: second, title: "Picnic" }])
+  // A client which only showed one page must not be able to approve two.
+  expect((await decide(multi, "accept")).status).toBe(409)
+  const agree = (id: string, weeks?: number) =>
+    api("POST", "/review", {
+      action: "accept",
+      id,
+      revision: 1,
+      pages: [page, second],
+      weeks,
+    })
+  expect((await agree(multi.id)).status).toBe(200)
+  const data = JSON.parse((await finished(multi.id)).result)
+  expect(JSON.parse(data.messages[1].content).pages.map((p: any) => p.id)).toEqual([page, second])
+  const series = await compare(true)
+  expect((await agree(series.id)).status).toBe(409)
+  expect((await agree(series.id, 2)).status).toBe(409)
+  const scheduled = (await agree(series.id, 3)).json.cards[0]
+  expect(scheduled).toMatchObject({ id: series.id, weeks: 3, state: "queued" })
+  expect((await decide(scheduled, "dismiss")).status).toBe(200)
   const other = await signIn(origin, "sam@example.com", undefined, true)
   expect((await api("GET", "", undefined, other)).json.cards).toEqual([])
 })

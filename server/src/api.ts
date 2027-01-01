@@ -153,6 +153,8 @@ const reviewBody = z.discriminatedUnion("action", [
     action: z.enum(["accept", "dismiss"]),
     id: askBody.shape.id,
     revision: z.int().positive(),
+    pages: z.array(z.string().max(100)).max(4).optional(),
+    weeks: z.int().min(1).max(4).optional(),
   }),
   z.object({
     action: z.literal("propose"),

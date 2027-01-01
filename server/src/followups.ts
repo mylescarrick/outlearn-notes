@@ -57,6 +57,15 @@ const weekday = (date: string) => new Date(date).getUTCDay()
 const addDays = (date: string, n: number) =>
   new Date(Date.parse(date) + n * 86_400_000).toISOString().slice(0, 10)
 
+// Validate the entire series before asking someone to approve it. A later
+// Sunday can have a missing or repeated hour even if the first one is fine.
+export function weeklyDates(first: string, count: number) {
+  return Array.from({ length: count }, (_, i) => {
+    const due = addDays(first.slice(0, 10), i * 7) + first.slice(10)
+    return { due, at: instant(due) }
+  })
+}
+
 export function nextMonday(now: number): number {
   const today = local(now).slice(0, 10)
   const monday = addDays(today, (8 - weekday(today)) % 7)

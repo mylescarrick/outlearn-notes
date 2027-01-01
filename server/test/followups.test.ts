@@ -67,7 +67,13 @@ function fixture() {
     blocks: [task],
     source: "Trip",
   }
-  const source = { id: "pg_bbbbbbbb", archived: false, source: "10am" }
+  const source = {
+    id: "pg_bbbbbbbb",
+    title: "Timetable",
+    markdown: "10am",
+    archived: false,
+    source: "10am",
+  }
   const writes: unknown[][] = []
   const ops = {
     async readPage(space: string, id: string) {
@@ -113,6 +119,53 @@ test("a late answer cannot revive a dismissed, outdated or interrupted page revi
       expect(result?.state).toBe(action === "edit" ? "changed" : "failed")
       expect(result?.result).not.toContain("Leave at 9am")
     }
+  }
+})
+
+test("weekly reviews use current pages once per Sydney date and stop after the approved runs", async () => {
+  setSystemTime(monday)
+  try {
+    const { cards, page, source } = fixture()
+    const propose = (due: string) =>
+      cards().propose("walk", "turn", "When?", {
+        kind: "review",
+        page: page.id,
+        additional: [source.id],
+        due,
+        weeks: 2,
+      })
+    await expect(propose("28 March 2027 at 2:30am")).rejects.toThrow(/twice/)
+    const review = await propose("29 March 2027 at 9am")
+    await cards().queue(review!, { async push() {} } as unknown as LifecycleJobs)
+    const reads: string[] = []
+    const wake = () =>
+      cards().run("walk", async (_, pages) => {
+        reads.push(pages[1]!.markdown)
+        return pages[1]!.markdown
+      })
+    const first = Date.parse("2027-03-29T09:00:00+11:00")
+    const last = Date.parse("2027-04-05T09:00:00+10:00")
+    expect(await wake()).toEqual({ rescheduleAt: first })
+    setSystemTime(first)
+    expect(await wake()).toEqual({ rescheduleAt: last })
+    expect(await wake()).toEqual({ rescheduleAt: last })
+    expect(cards().get("walk")).toMatchObject({
+      state: "queued",
+      weeks: 1,
+      due: "2027-04-05 09:00",
+    })
+    source.markdown = "11am"
+    setSystemTime(last)
+    expect(await wake()).toBeUndefined()
+    await wake()
+    expect(reads).toEqual(["10am", "11am"])
+    expect(
+      cards()
+        .list()
+        .map((c) => c.result),
+    ).toEqual(["10am", "11am"])
+  } finally {
+    setSystemTime()
   }
 })
 

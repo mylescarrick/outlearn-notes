@@ -169,11 +169,13 @@ pub(super) fn card_remembered(c: &Card, memory: &str) -> bool {
 pub(super) fn card_status(c: &Card) -> String {
     let due = c.due.as_deref().map(crate::followup_time);
     let state = match (c.state.as_str(), due) {
+        ("proposed", Some(due)) if c.weeks.is_some() => format!("Starts {due}"),
         ("proposed", Some(due)) => format!("Suggested for {due}"),
         ("proposed", None) => "Suggested".into(),
         ("queued", Some(due)) => format!("Scheduled for {due}"),
         ("queued", None) => "Starting soon".into(),
-        ("running", _) => "Reading the page…".into(),
+        ("running", _) => "Reviewing…".into(),
+        ("ready", Some(due)) => format!("Ready · {due}"),
         ("ready", _) => "Ready".into(),
         ("changed", _) => "Source changed".into(),
         ("failed", _) => "Failed".into(),
@@ -185,6 +187,12 @@ pub(super) fn card_status(c: &Card) -> String {
     } else {
         "Page review"
     };
+    if let Some(weeks) = c
+        .weeks
+        .filter(|_| matches!(c.state.as_str(), "queued" | "running"))
+    {
+        return format!("Weekly · {weeks} left · {state}");
+    }
     format!("{kind} · {state}")
 }
 
@@ -199,13 +207,27 @@ pub(super) fn card_accept(c: &Card) -> &'static str {
 
 pub(super) fn card_dismiss(c: &Card) -> &'static str {
     match c.state.as_str() {
+        "queued" | "running" if c.weeks.is_some() => "Stop series",
         "queued" | "running" => "Cancel review",
         _ => "Dismiss",
     }
 }
 
 /// What starting a page review lets happen.
-pub(super) const REVIEW_SCOPE: &str = "Workers AI will read this page once. It can’t change it.";
+pub(super) fn review_scope(c: &Card) -> String {
+    let pages = if c.additional.is_empty() {
+        "this page".into()
+    } else {
+        format!("these {} pages", 1 + c.additional.len())
+    };
+    if let Some(weeks) = c.weeks {
+        format!(
+            "{weeks} weekly reviews. Workers AI reads the latest version of {pages} each time. It can’t make changes."
+        )
+    } else {
+        format!("Workers AI will read {pages} once. It can’t make changes.")
+    }
+}
 
 /// Why a suggestion can't be saved over memory edits still being typed. Saving
 /// those by hand clears every suggestion waiting, so its words would be lost.
@@ -1133,9 +1155,9 @@ fn work_card(s: &State, c: &Card, k: &Kit) -> El {
             prose(result, k)
         });
     }
-    if let Some(page) = &c.source {
+    for page in c.source.iter().chain(&c.additional) {
         card = card.child(row().w_full().child(source(
-            format!("card-source/{id}"),
+            format!("card-source/{id}/{}", page.id),
             &page.id,
             &page.title,
             k,
@@ -1164,7 +1186,7 @@ fn work_card(s: &State, c: &Card, k: &Kit) -> El {
                     .flat_map(|d| &d.turns)
                     .any(|r| r.turn.status == "running");
             if !memory {
-                card = card.child(detail(REVIEW_SCOPE, k));
+                card = card.child(detail(review_scope(c), k));
             } else if answering {
                 card = card.child(detail(STILL_ANSWERING, k));
             }
@@ -1716,16 +1738,22 @@ fn sample_cards(d: &mut Personal) {
     d.memory.push_str("\n\nI pack lunch rather than buying it.");
     d.turns[0]
         .text
-        .push_str(" Remember who will bring the maps and check if we have time for a swim.");
+        .push_str(" Remember who will bring the maps. Check my packing list against the walk plan weekly for three weeks from Monday at 9am.");
     d.turns[1].text.push_str(
         " Remember my lunch preference from the packing list and check it for a hot day.",
     );
     d.cards = vec![
         card("sam-maps", "memory", "proposed", "Sam will bring the maps.", "trip", walk),
-        card("last-ferry", "review", "proposed", "Does the plan leave time for a swim before the ferry back?", "trip", walk),
+        Card {
+            due: Some("2027-01-04 09:00".into()),
+            weeks: Some(3),
+            additional: vec![api::PageRef { id: packing.0.into(), title: packing.1.into() }],
+            ..card("last-ferry", "review", "proposed", "What’s missing from the packing list for the walk?", "trip", walk)
+        },
         card("hot-day", "review", "running", "Is anything missing from the packing list for a hot day?", "pack", packing),
         Card {
             due: Some("2027-01-07 07:00".into()),
+            weeks: Some(2),
             ..card("day-before", "review", "queued", "What’s still open the morning we leave?", "earlier", walk)
         },
         Card {
@@ -1908,7 +1936,7 @@ mod tests {
             [
                 "accept/sam-maps",
                 "accept/last-ferry",
-                "card-source/gaps",
+                "card-source/gaps/pg_3k9x2m7q",
                 "dismiss/gaps",
                 "dismiss/hot-day",
                 "accept/gaps",

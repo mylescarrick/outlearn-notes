@@ -1,7 +1,9 @@
 import type { LifecycleJobs } from "agents/lifecycle"
-import { parseDue } from "./followups"
+import { parseDue, weeklyDates } from "./followups"
+import { randomId } from "./format"
 import type { Operations } from "./ops"
 
+type Source = { id: string; title: string }
 type Card = {
   id: string
   turn: string
@@ -9,14 +11,16 @@ type Card = {
   revision: number
   state: "proposed" | "saved" | "queued" | "running" | "ready" | "changed" | "failed"
   kind: "memory" | "review"
-  source?: { id: string; title: string }
+  source?: Source
+  additional?: Source[]
+  weeks?: number
   due?: string
   result?: string
 }
 type Row = { data: string; stamp: string; at: number }
 
-// The model can propose work but cannot schedule it. A review gets one
-// approved page, not the conversation, other pages, tools or credentials.
+// The model can propose work but cannot schedule it. A review gets only
+// approved pages, not the conversation, tools or credentials.
 export class Cards {
   constructor(
     private sql: SqlStorage,
@@ -48,7 +52,7 @@ export class Cards {
     this.sql.exec("UPDATE cards SET data = NULL, stamp = '' WHERE id = ?", id)
   }
 
-  private update(card: Card, state: Card["state"], result?: string) {
+  private update(card: Card, state: Card["state"], result?: string): undefined {
     const next = { ...card, state, revision: card.revision + 1, result }
     // Dismissal may have won while reading a page or waiting on inference.
     this.sql.exec(
@@ -79,17 +83,30 @@ export class Cards {
     id: string,
     turn: string,
     text: string,
-    input: { kind: "memory"; page?: string } | { kind: "review"; page: string; due?: string },
+    input:
+      | { kind: "memory"; page?: string }
+      | { kind: "review"; page: string; additional?: string[]; due?: string; weeks?: number },
   ) {
     if (this.row(id)) return this.get(id)
     if (!text.trim()) throw new Error("Give the words to remember or a question to review.")
-    const page = input.page === undefined ? null : await this.read(input.page)
-    if (input.page !== undefined && !page) throw new Error("Choose an active personal page by ID.")
+    const ids = input.page === undefined ? [] : [input.page]
+    if (input.kind === "review") ids.push(...(input.additional ?? []))
+    if (ids.length > 4 || new Set(ids).size !== ids.length)
+      throw new Error("Choose up to four distinct personal pages.")
+    const pages = await this.readAll(ids)
+    if (!pages) throw new Error("Choose active personal pages by ID.")
+    const [page, ...more] = pages
     if (input.kind === "memory" && page && !page.markdown.includes(text.trim()))
       throw new Error("Quote the exact words from the page.")
-    if (input.kind === "review" && page && page.markdown.length > 20_000)
-      throw new Error("Choose a page under 20,000 characters.")
+    if (input.kind === "review" && pages.some((p) => p.markdown.length > 20_000))
+      throw new Error("Choose pages of at most 20,000 characters each.")
     const when = input.kind === "review" && input.due ? parseDue(input.due) : null
+    const weeks = input.kind === "review" ? input.weeks : undefined
+    if (weeks !== undefined) {
+      if (!when || !Number.isInteger(weeks) || weeks < 2 || weeks > 4)
+        throw new Error("Give a first date and a total of two to four weekly reviews.")
+      weeklyDates(when.due, weeks)
+    }
     const card: Card = {
       id,
       turn,
@@ -98,16 +115,23 @@ export class Cards {
       state: "proposed",
       kind: input.kind,
       ...(page && { source: page.source }),
+      ...(more.length && { additional: more.map((p) => p.source) }),
+      ...(weeks && { weeks }),
       ...(when && { due: when.due }),
     }
     this.sql.exec(
       "INSERT OR IGNORE INTO cards (id, data, stamp, at) VALUES (?, ?, ?, ?)",
       id,
       JSON.stringify(card),
-      page?.stamp ?? "",
+      pages.map((p) => p.stamp).join(":"),
       when?.at ?? 0,
     )
     return this.get(id)
+  }
+
+  private async readAll(ids: string[]) {
+    const pages = await Promise.all(ids.map((id) => this.read(id)))
+    return pages.every((p) => p !== null) ? pages : null
   }
 
   async checkQuote(card: Card) {
@@ -146,7 +170,10 @@ export class Cards {
     })
   }
 
-  async run(id: string, infer: (question: string, page: string) => Promise<string>) {
+  async run(
+    id: string,
+    infer: (question: string, pages: Array<Source & { markdown: string }>) => Promise<string>,
+  ) {
     const card = this.get(id)
     if (!card?.source) return
     // A lost reply may already have cost money. Do not repeat the charge.
@@ -155,20 +182,73 @@ export class Cards {
       return
     }
     if (card.state !== "queued") return
-    const { stamp } = this.row(id)!
+    const { stamp, at } = this.row(id)!
+    if (at > Date.now()) return { rescheduleAt: at }
     this.update(card, "running")
     const running = this.get(id)!
     try {
-      const page = await this.read(card.source.id)
-      if (this.get(id)?.state !== "running") return
-      if (page?.stamp === stamp) {
-        const answer = await infer(card.text, page.markdown)
-        if ((await this.read(card.source.id))?.stamp === stamp) {
-          this.update(running, "ready", answer)
-          return
-        }
+      const sources = [card.source, ...(card.additional ?? [])]
+      const ids = sources.map((p) => p.id)
+      const pages = await this.readAll(ids)
+      if (this.get(id)?.revision !== running.revision) return
+      // One-off approvals are for a snapshot. Weekly approvals explicitly
+      // cover updated contents, but never a renamed or substituted page.
+      const changed = () =>
+        this.update(
+          running,
+          "changed",
+          "A source changed or is unavailable. Ask for a fresh review.",
+        )
+      if (
+        !pages ||
+        pages.some((p, i) => p.source.title !== sources[i]!.title || p.markdown.length > 20_000) ||
+        (!card.weeks && pages.map((p) => p.stamp).join(":") !== stamp)
+      )
+        return changed()
+      const answer = await infer(
+        card.text,
+        pages.map((p) => ({ ...p.source, markdown: p.markdown })),
+      )
+      const after = await this.readAll(ids)
+      if (this.get(id)?.revision !== running.revision) return
+      if (!after?.every((p, i) => p.stamp === pages[i]!.stamp)) return changed()
+
+      const remaining =
+        card.weeks && card.due
+          ? weeklyDates(card.due, card.weeks)
+              .slice(1)
+              .filter((d) => d.at > Date.now())
+          : []
+      const next = remaining[0]
+      if (!next) return this.update(running, "ready", answer)
+
+      // Keep each answer independently dismissible. Persist both
+      // changes before yielding; replay will see the next date.
+      const result = {
+        ...running,
+        id: randomId(12),
+        state: "ready",
+        result: answer,
+        weeks: undefined,
       }
-      this.update(running, "changed", "The page changed or is unavailable. Ask for a fresh review.")
+      const queued = {
+        ...card,
+        revision: running.revision + 1,
+        weeks: remaining.length,
+        due: next.due,
+      }
+      this.sql.exec(
+        "INSERT INTO cards (id, data, stamp, at) VALUES (?, ?, '', 0)",
+        result.id,
+        JSON.stringify(result),
+      )
+      this.sql.exec(
+        "UPDATE cards SET data = ?, at = ? WHERE id = ?",
+        JSON.stringify(queued),
+        next.at,
+        id,
+      )
+      return { rescheduleAt: next.at }
     } catch {
       this.update(running, "failed", "Guillam couldn’t finish the review. Ask again to retry.")
     }

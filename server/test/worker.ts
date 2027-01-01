@@ -1,7 +1,7 @@
 import { afterAll } from "bun:test"
 import { Glob } from "bun"
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client"
-import { Miniflare } from "miniflare"
+import { Miniflare, Response as MFResponse } from "miniflare"
 import { statSync } from "node:fs"
 import { join } from "node:path"
 import type { CommitPolicy } from "../src/env"
@@ -49,7 +49,7 @@ export class FakeAI extends WorkerEntrypoint {
   async run(model, input) {
     const at = input.messages.findLastIndex((m) => m.role === "user")
     const script = JSON.parse(text(input.messages[at].content))
-    if (script.question && typeof script.page === "string") {
+    if (script.question && Array.isArray(script.pages)) {
       script.answer = JSON.stringify({ messages: input.messages, tools: input.tools?.length ?? 0 })
     }
     if (script.fail) return Response.json({ errors: [{ message: "refused" }] }, { status: 400 })
@@ -70,7 +70,60 @@ export class FakeAI extends WorkerEntrypoint {
   }
 }`
 
-export async function startWorker(options: { policy?: Partial<CommitPolicy> } = {}) {
+// Only in alarm tests. Give the Assistant a translated wall clock, leaving
+// OAuth and the Space on real time. Move an already armed workerd alarm by
+// the same offset; never invoke a job or create a wake if none was armed.
+const CLOCK = `
+import { AsyncLocalStorage } from "node:async_hooks"
+import { Assistant as Base } from "./${built.manifest.mainModule}"
+export { default, Space } from "./${built.manifest.mainModule}"
+const offset = new AsyncLocalStorage()
+const RealDate = Date
+globalThis.Date = class extends RealDate {
+  static now() { return RealDate.now() + (offset.getStore() ?? 0) }
+  constructor(...args) { super(...(args.length ? args : [Date.now()])) }
+}
+export class Assistant extends Base {
+  shift = 0
+  constructor(ctx, env) {
+    super(ctx, env)
+    const s = ctx.storage
+    const set = s.setAlarm.bind(s), get = s.getAlarm.bind(s)
+    s.setAlarm = at => set(Number(at) - this.shift)
+    s.getAlarm = async () => {
+      const at = await get()
+      return at === null ? null : at + this.shift
+    }
+    const alarm = this.alarm // installed by Lifecycle
+    Object.defineProperty(this, "alarm", { value: () => offset.run(this.shift, async () => {
+      const at = Date.now()
+      await alarm()
+      await env.FIRED.fetch("https://alarm.test", {
+        method: "POST", body: JSON.stringify({ at, next: await s.getAlarm() })
+      })
+    }) })
+  }
+  ask(...args) { return offset.run(this.shift, () => super.ask(...args)) }
+  personal(...args) { return offset.run(this.shift, () => super.personal(...args)) }
+  async clock(now) {
+    const s = this.ctx.storage
+    const at = await s.getAlarm()
+    if (now !== undefined) {
+      this.shift = now - RealDate.now()
+      if (at !== null) await s.setAlarm(at)
+    }
+    return at
+  }
+}`
+
+export type AlarmWake = { at: number; next: number | null }
+
+export async function startWorker(
+  options: {
+    policy?: Partial<CommitPolicy>
+    onAlarm?: (event: AlarmWake) => void
+  } = {},
+) {
   const port = 20000 + Math.floor(Math.random() * 20000)
   const origin = `http://127.0.0.1:${port}`
   const env: Record<string, Binding> = {
@@ -87,6 +140,19 @@ export async function startWorker(options: { policy?: Partial<CommitPolicy> } = 
       value: { ...(built.env.COMMIT_POLICY!.value as CommitPolicy), ...options.policy },
     },
   }
+  const manifest = { mainModule: built.manifest.mainModule, modules: { ...modules } }
+  const { onAlarm } = options
+  if (onAlarm) {
+    manifest.mainModule = "clock.js"
+    manifest.modules["clock.js"] = { type: "esm", contents: CLOCK }
+    env.FIRED = {
+      type: "fetcher",
+      async handler(request: Request) {
+        onAlarm((await request.json()) as AlarmWake)
+        return new MFResponse(null)
+      },
+    } as Binding
+  }
   const mf = new Miniflare({
     host: "127.0.0.1",
     port,
@@ -97,7 +163,7 @@ export async function startWorker(options: { policy?: Partial<CommitPolicy> } = 
           // Only the stand-in for Workers AI is called over RPC with a signal.
           compatibilityFlags: [...built.compatibilityFlags, "enable_abortsignal_rpc"],
           env,
-          manifest: { mainModule: built.manifest.mainModule, modules },
+          manifest,
         },
       } as never,
       {

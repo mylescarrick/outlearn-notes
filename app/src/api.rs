@@ -206,6 +206,9 @@ pub struct Card {
     pub turn: String,
     pub revision: u32,
     pub source: Option<PageRef>,
+    #[serde(default)]
+    pub additional: Vec<PageRef>,
+    pub weeks: Option<u32>,
     pub result: Option<String>,
     pub due: Option<String>,
 }
@@ -736,7 +739,19 @@ impl Api {
     }
 
     pub fn card(&self, card: &Card, action: &str) -> Result<Personal> {
-        let body = serde_json::json!({"action":action, "revision":card.revision, "id":card.id});
+        let mut body = serde_json::json!({"action":action, "revision":card.revision, "id":card.id});
+        if action == "accept" && card.kind == "review" {
+            let pages: Vec<_> = card
+                .source
+                .iter()
+                .chain(&card.additional)
+                .map(|p| &p.id)
+                .collect();
+            body["pages"] = serde_json::json!(pages);
+            if let Some(weeks) = card.weeks {
+                body["weeks"] = weeks.into();
+            }
+        }
         self.call("assistant/review", Some(("POST", body)))
     }
 

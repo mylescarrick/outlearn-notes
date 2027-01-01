@@ -18,9 +18,11 @@ source, then choose **Save to memory**. Editing **Memory** yourself stops Guilla
 answers and clears pending suggestions. Your own history and pages remain.
 
 For example, ask “Review my packing list tomorrow at 8am and tell me what’s missing for a hot day.”
-Check the question, page and date before approving. The result appears in **Needs you**. A review
-can read that one personal page but can’t change it. If the page changes during the review,
-ask again. Cancelling a review already in progress discards the answer.
+Check the question, pages, date and number of reviews before approving. A review can compare up
+to four personal pages but can’t change them. A one-off uses the original content. A series of
+two to four weekly reviews reads the latest version each time. Each answer appears in **Needs you**.
+If a page changes during a review, ask again. **Stop series** discards any answer in progress and
+cancels future reviews. It leaves earlier answers in place.
 
 Turn on the weekly brief for a snapshot now
 and at 9am Sydney time each Monday. The server does this work even when the apps are closed.

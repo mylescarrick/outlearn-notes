@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::guillam::{
-    MEMORY_EDITS, REVIEW_SCOPE, STILL_ANSWERING, card_accept, card_dismiss, card_needs_you,
-    card_remembered, card_status, card_working, gist,
+    MEMORY_EDITS, STILL_ANSWERING, card_accept, card_dismiss, card_needs_you, card_remembered,
+    card_status, card_working, gist, review_scope,
 };
 use api::{Card, FollowUp, Personal, Request};
 use rune_kit::Switch;
@@ -729,11 +729,11 @@ fn card_view(s: &State, id: &str, now: Option<&Card>, k: &Kit) -> El {
             };
             rows.push(col().w_full().px(MARGIN).py(14.0).child(result));
         }
-        if let Some(page) = &c.source {
+        for page in c.source.iter().chain(&c.additional) {
             let (space, id) = (personal_space(s), page.id.clone());
             rows.push(
                 page_row(
-                    format!("card-source/{}", c.id),
+                    format!("card-source/{}/{}", c.id, page.id),
                     &format!("Open page · {}", page.title),
                     0,
                     Some(rune::icon(&glyphs::CHEVRON_RIGHT, 14.0).color(k.c.text_muted)),
@@ -755,7 +755,7 @@ fn card_view(s: &State, id: &str, now: Option<&Card>, k: &Kit) -> El {
         } else if answering {
             body = body.child(note(STILL_ANSWERING, k));
         } else if proposed && !memory {
-            body = body.child(note(REVIEW_SCOPE, k));
+            body = body.child(note(&review_scope(c), k));
         }
         let dismiss = c.clone();
         let mut actions = row()
@@ -1151,7 +1151,12 @@ fn sample_cards() -> Vec<Card> {
         };
     vec![
         card("nursery-calls", "memory", "proposed", "I’d rather ring the nursery than email them.", "c", garden),
-        card("soil", "review", "proposed", "Is there enough soil on order for both beds?", "c", garden),
+        Card {
+            due: Some("2027-01-04 09:00".into()),
+            weeks: Some(3),
+            additional: vec![api::PageRef { id: beds.0.into(), title: beds.1.into() }],
+            ..card("soil", "review", "proposed", "Is there enough soil on order for both beds?", "c", garden)
+        },
         card("gravel", "review", "running", "Does the gravel layer suit tomatoes?", "b", beds),
         Card {
             due: Some("2027-01-09 07:00".into()),
@@ -1217,7 +1222,7 @@ pub(super) fn sample_proposal(s: &mut State) {
     sample_asks(s);
     s.store.asks.pop();
     let latest = s.store.asks.last_mut().unwrap();
-    latest.text = "Remind me to ring the nursery on Thursday at 9am. Remember my contact preference from Garden and review the soil order.".into();
+    latest.text = "Remind me to ring the nursery on Thursday at 9am. Remember my contact preference from Garden. Check the soil order against Raised beds weekly for three weeks from Monday at 9am.".into();
     let turn = latest.turn.as_mut().unwrap();
     turn.answer = Some("Check the date, preference and question before I go ahead.".into());
     turn.changes.clear();
@@ -1401,7 +1406,9 @@ mod tests {
             });
             rt.frame(1.0 / 60.0);
             assert_eq!(rt.state.personal.card.as_deref(), Some("soil"));
-            assert!(rt.find("card-source/soil").is_some() && rt.find("card-dismiss").is_some());
+            assert!(rt.find("card-source/soil/pg_garden").is_some());
+            assert!(rt.find("card-source/soil/pg_beds").is_some());
+            assert!(rt.find("card-dismiss").is_some());
             assert_eq!(rt.find("card-accept").is_some(), accept, "{state}");
         }
     }
