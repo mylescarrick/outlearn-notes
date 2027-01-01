@@ -81,11 +81,29 @@ pub struct PageTodos {
     pub todos: Vec<Todo>,
 }
 
+/// Text with its marks, as a rich page has it (`spec/rich-format.md`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct Text {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Todo {
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<serde_json::Value>,
     pub checked: bool,
+    /// How deep it is in its list, from 0 to 3.
+    #[serde(default)]
+    pub level: u8,
+    /// The to-do it's under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Text>,
     /// What else the server says of it, so a page kept on the phone keeps it.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -100,6 +118,52 @@ pub struct SearchHit {
     pub title: String,
     /// Where the words are, with them wrapped in `**`.
     pub snippet: String,
+}
+
+/// A to-do to add. `id` is made here, so sending it again adds nothing.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTodo<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub marks: &'a [serde_json::Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<&'a Text>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<&'a str>,
+    /// The to-do on the page to put it under, and its text as last read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_expect: Option<&'a str>,
+}
+
+/// What to change of a to-do. `None` leaves it as it is.
+#[derive(Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoChange<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks: Option<&'a [serde_json::Value]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    /// The to-do on the page to put it under, last, and its text as last read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_expect: Option<&'a str>,
+    /// `Some(None)` removes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Option<&'a Text>>,
+    /// The notes as last read. If they've changed since, both are kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_notes: Option<&'a str>,
 }
 
 /// Where a new to-do went.
@@ -633,15 +697,9 @@ impl Api {
         self.get("todos?done=1")
     }
 
-    /// Adds a to-do to a page, given as its Space and ID, or to the personal
-    /// Space's To-dos page. `id` is the to-do's: adding it again does nothing.
-    pub fn add_todo(&self, id: &str, text: &str, page: Option<(&str, &str)>) -> Result<AddedTodo> {
-        let mut body = serde_json::json!({ "id": id, "text": text });
-        if let Some((space, page)) = page {
-            body["space"] = space.into();
-            body["page"] = page.into();
-        }
-        self.call("todos", Some(("POST", body)))
+    /// Adds a to-do to a page, or to the personal Space's To-dos page.
+    pub fn add_todo(&self, new: &NewTodo) -> Result<AddedTodo> {
+        self.call("todos", Some(("POST", serde_json::json!(new))))
     }
 
     pub fn personal(&self) -> Result<Personal> {
@@ -707,31 +765,28 @@ impl Api {
         )
     }
 
-    /// Ticks or unticks a to-do, and rewords it to `text` when given. `expect`
-    /// is its text as last read.
+    /// Changes a to-do. `expect` is its text as last read.
     pub fn set_todo(
         &self,
         space: &str,
         page: &str,
         todo: &str,
-        checked: bool,
         expect: &str,
-        text: Option<&str>,
+        change: &TodoChange,
     ) -> Result<()> {
-        let mut body = serde_json::json!({
-            "space": space, "page": page, "todo": todo, "checked": checked, "expect": expect,
-        });
-        if let Some(text) = text {
-            body["text"] = text.into();
-        }
+        let mut body = serde_json::json!(change);
+        body["space"] = space.into();
+        body["page"] = page.into();
+        body["todo"] = todo.into();
+        body["expect"] = expect.into();
         self.call::<serde_json::Value>("todos", Some(("PATCH", body)))?;
         Ok(())
     }
 
-    /// Deletes a to-do. `expect` is its text as last read.
+    /// Deletes a to-do and what's under it. `expect` is its text as last read.
     pub fn delete_todo(&self, space: &str, page: &str, todo: &str, expect: &str) -> Result<()> {
         let body = serde_json::json!({
-            "space": space, "page": page, "todo": todo, "expect": expect,
+            "space": space, "page": page, "todo": todo, "expect": expect, "under": true,
         });
         self.call::<serde_json::Value>("todos/delete", Some(("POST", body)))?;
         Ok(())

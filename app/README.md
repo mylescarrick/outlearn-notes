@@ -10,7 +10,8 @@ Narrow windows show one side at a time. Opening a source brings its page forward
 Both apps show the same recent requests, sources, changes and Undo. **Needs you** collects
 proposals, changed sources and due follow-ups. Save a date
 in Sydney time, edit the draft, cancel just the follow-up, or finish the original to-do. On iPhone,
-edit a synced personal rich to-do and choose **Bring back** to propose a follow-up without AI.
+open **Details** on a synced personal rich to-do and choose **Bring back** to propose a follow-up
+without AI. Done on a follow-up finishes only that to-do. Ticking it on its page ticks its children too.
 
 Ask Guillam to remember a line from your request or a personal page. Check the exact words and
 source, then choose **Save to memory**. Editing **Memory** yourself stops Guillam looking up older
@@ -95,14 +96,18 @@ The same crate builds the iPhone app (`src/phone.rs`). It opens on **To-dos** wi
 ready; **Add to** files a to-do under a page, and a page's heading in the list opens that page.
 **Chat** sends what you type or dictate to your assistant (`server/src/assistant.ts`) and lists what it
 answered, changed and read, with Undo; a request made offline is kept and sent later.
-**Pages** lists your Spaces and shows a page to read, where its to-dos can be ticked too. To-dos are
+**Pages** opens previously read pages offline. Tap a paragraph to change it or **Add text** to
+start another. If someone changed the same paragraph, the phone keeps both versions. For a to-do,
+use the indent controls to nest it or **Details** to add notes, links and sub-to-dos. To-dos are
 kept in a file on the phone (`Library/Application Support/education.outlearn.notes/phone.json`), so
 they work offline and signed out. Once you sign in, the phone sends what you added and ticked, and
 lists the to-dos on every page. A banner above the list says when they aren't reaching the server,
 because you're signed out, partway through signing in or offline, and offers the next step.
 
 Unsent work stays with its server and account. After signing in, confirm before attaching work
-captured while signed out or on an older version that did not record the account.
+captured while signed out or on an older version that did not record the account. If a Team Space
+refuses your edits, **Review** lets you move the edited paragraphs to “Unsent from …” in Personal,
+where Guillam can read them. **Back** leaves them on the phone.
 
 ```sh
 rustup target add aarch64-apple-ios-sim
@@ -133,7 +138,7 @@ and the Keychain:
 ```sh
 cargo run -p notes-app -- --scene page --snap page.png --scale 2      # also rich, rich-page, slash-menu, page-picker, convert-refused, editing, uploading, conflict, signed-out, signing-in, loading
 cargo run -p notes-app -- --scene guillam --snap assistant.png --scale 2 # also guillam-chat, guillam-page, guillam-empty, guillam-followups, guillam-memory, guillam-unsent
-NOTES_PHONE=1 cargo run -p notes-app -- --scene needs-you --snap phone.png --scale 2  # also ask, ask-proposal, ask-empty, ask-refused, followups, memory
+NOTES_PHONE=1 cargo run -p notes-app -- --scene needs-you --snap phone.png --scale 2  # also ask, ask-proposal, ask-card, ask-result, ask-empty, ask-refused, followups, memory, nested, details, page, recover
 cargo test -p notes-app
 ```
 

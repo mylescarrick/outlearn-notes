@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use rune::{
     App, AppSpec, Color, Cx, El, Haptic, Icon, Image, ImageCache, ImpactStrength,
-    KeyboardDismissMode, PillStyle, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el,
-    row, text,
+    KeyboardDismissMode, Link, PillStyle, RichStyle, ScrollSpec, Span, TextEdit, TextStyle, Tx,
+    Waker, col, el, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, DialogMetrics, Kit, Markdown, MarkdownStyle,
@@ -27,9 +27,9 @@ use rune_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::api::{self, Api, Page, PageSummary, SignIn, Space, Turn};
+use crate::api::{self, Api, Page, PageSummary, SignIn, Space, Text, Turn};
 use crate::pending::{self, Change};
-use crate::{Load, doc};
+use crate::{Load, doc, outline};
 
 mod personal;
 
@@ -69,6 +69,18 @@ struct Todo {
     /// to-do.
     id: String,
     text: String,
+    /// `None` when they aren't known: reworded by a version of the app that
+    /// left them to the server.
+    #[serde(default)]
+    marks: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    notes: Option<Text>,
+    /// The ID of the to-do on its page that it's under.
+    #[serde(default)]
+    under: Option<String>,
+    /// How deep it is in its list on the page, from 0 to 3.
+    #[serde(default)]
+    level: u8,
     /// `None` on the personal Space's To-dos page.
     topic: Option<Topic>,
     done: bool,
@@ -86,6 +98,12 @@ struct Todo {
     /// What it says on the server, once it's been reworded here.
     #[serde(default)]
     said: Option<String>,
+    /// What its notes say on the server, once they've been changed here.
+    #[serde(default)]
+    noted: Option<String>,
+    /// Put under another to-do here, or out from under one.
+    #[serde(default)]
+    moved: bool,
     /// Deleted here, and kept out of sight until the server has heard.
     #[serde(default)]
     deleted: bool,
@@ -105,6 +123,8 @@ impl Todo {
             || self.changed
             || self.done != self.checked
             || self.said.is_some()
+            || self.noted.is_some()
+            || self.moved
             || self.deleted
     }
 
@@ -133,6 +153,67 @@ impl Todo {
     fn says(&self, words: &str) -> bool {
         words == self.base() || words == self.text
     }
+
+    /// Its words with their formatting.
+    fn words(&self) -> Text {
+        Text {
+            text: self.text.clone(),
+            marks: self.marks.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Whether it's the server's `there`, whatever that says now. In a block
+    /// of Markdown only the words can tell.
+    fn surely(&self, there: &Todo) -> bool {
+        self.says(&there.text) || (self.id == there.id && !there.in_markdown())
+    }
+
+    /// Whether it's a task item in a block of Markdown, `<block>.<n>`.
+    fn in_markdown(&self) -> bool {
+        self.id.contains('.')
+    }
+
+    /// Whether they're on the same page.
+    fn beside(&self, other: &Todo) -> bool {
+        let page = |t: &Todo| t.topic.as_ref().map(|t| t.page.clone());
+        match (&self.at, &other.at) {
+            (Some(a), Some(b)) => a == b,
+            _ => page(self) == page(other),
+        }
+    }
+}
+
+/// The to-do that the one at `i` is under.
+fn over(todos: &[Todo], i: usize) -> Option<usize> {
+    let id = todos[i].under.as_ref()?;
+    (0..todos.len()).find(|&j| j != i && todos[j].is(id) && todos[j].beside(&todos[i]))
+}
+
+/// The to-dos that the one at `i` is under, nearest first.
+fn above(todos: &[Todo], i: usize) -> Vec<usize> {
+    std::iter::successors(over(todos, i), |&j| over(todos, j))
+        .take(8)
+        .collect()
+}
+
+/// The to-dos under the one at `i`, at any depth.
+fn under(todos: &[Todo], i: usize) -> Vec<usize> {
+    (0..todos.len())
+        .filter(|&j| above(todos, j).contains(&i))
+        .collect()
+}
+
+/// Whether each is one that `shows`, or has one that does under it.
+fn with_parents(todos: &[Todo], shows: impl Fn(&Todo) -> bool) -> Vec<bool> {
+    let mut shown: Vec<bool> = todos.iter().map(&shows).collect();
+    for i in 0..todos.len() {
+        if shows(&todos[i]) {
+            for j in above(todos, i) {
+                shown[j] = true;
+            }
+        }
+    }
+    shown
 }
 
 /// Which of the to-dos `here` each of the server's is. In a block of Markdown
@@ -143,7 +224,7 @@ fn pair(here: &[Todo], there: &[Todo]) -> Vec<Option<usize>> {
     }
     let mut pairs = vec![None; there.len()];
     let mut taken = vec![false; here.len()];
-    for pass in 0..3 {
+    for pass in 0..4 {
         for (t, pair) in there.iter().zip(&mut pairs) {
             if pair.is_some() {
                 continue;
@@ -155,7 +236,9 @@ fn pair(here: &[Todo], there: &[Todo]) -> Vec<Option<usize>> {
                     && match pass {
                         0 => h.is(&t.id) && h.says(&t.text),
                         1 => block(&h.id) == block(&t.id) && h.says(&t.text),
-                        _ => h.is(&t.id),
+                        2 => h.is(&t.id),
+                        // Its page was converted, which gives it a new ID.
+                        _ => h.in_markdown() != t.in_markdown() && h.says(&t.text),
                     }
             });
             if let Some(i) = *pair {
@@ -164,6 +247,32 @@ fn pair(here: &[Todo], there: &[Todo]) -> Vec<Option<usize>> {
         }
     }
     pairs
+}
+
+/// Whether each is on the list: open or just ticked, or over one that is.
+fn listed(todos: &[Todo]) -> Vec<bool> {
+    with_parents(todos, |t| !t.deleted && (!t.done || t.lingers))
+}
+
+/// The to-dos `shown`, each after the one it's under, with how many of those
+/// are over it.
+fn tree(todos: &[Todo], shown: &[bool]) -> Vec<(usize, usize)> {
+    fn grow(overs: &[Option<usize>], over: Option<usize>, n: usize, out: &mut Vec<(usize, usize)>) {
+        for i in (0..overs.len()).filter(|&i| overs[i] == over && Some(i) != over) {
+            out.push((n, i));
+            grow(overs, Some(i), n + 1, out);
+        }
+    }
+    // One left out is under itself, which no walk from the top reaches.
+    let overs: Vec<Option<usize>> = (0..todos.len())
+        .map(|i| match shown[i] {
+            true => above(todos, i).into_iter().find(|&j| shown[j]),
+            false => Some(i),
+        })
+        .collect();
+    let mut out = Vec::new();
+    grow(&overs, None, 0, &mut out);
+    out
 }
 
 /// A page made here that the server doesn't have yet. Until then its ID is one
@@ -190,6 +299,8 @@ struct Synced {
     list: Option<Vec<Todo>>,
     /// The changes to pages' text as they were sent, now done with.
     texts: Vec<Change>,
+    /// The pages whose text the server won't change.
+    refused: Vec<String>,
     /// The pages that were changed or are being read, as they are after.
     pages: Vec<Page>,
     /// The title of a page whose text had changed there too.
@@ -201,11 +312,12 @@ struct Synced {
 
 /// What a sync has to send.
 struct Outbox {
+    personal: String,
     made: Vec<NewPage>,
     texts: Vec<Change>,
     todos: Vec<Todo>,
-    /// The key of a to-do that can still be brought back, so stays for now.
-    held: Option<String>,
+    /// The keys of to-dos that can still be brought back, so stay for now.
+    held: Vec<String>,
     /// The page being read, and its Space.
     reading: Option<(String, String)>,
 }
@@ -259,7 +371,7 @@ fn send_text(api: &Api, changes: &[Change]) -> Result<(Page, bool), api::Error> 
         tries += 1;
         match api.edit(space, id, &plan.edits, None) {
             // It changed again in between.
-            Err(api::Error::Conflict(_)) if tries < 3 => {}
+            Err(api::Error::Conflict(_) | api::Error::Refused(_)) if tries < 3 => {}
             result => return Ok((result?, plan.clashed)),
         }
     }
@@ -282,11 +394,12 @@ fn send_texts(api: &Api, mut texts: Vec<Change>, out: &mut Synced) -> Result<(),
                 out.texts.extend(here);
                 out.pages.push(page);
             }
-            // The words stay on the phone; the others still go. What was
-            // deleted here is gone there, or out of reach.
+            // The others still go. What was deleted here is gone there, or out
+            // of reach; [`State::rescue`] keeps the words.
             Err(e @ api::Error::Refused(_)) => {
                 let gone = here.into_iter().filter(|c| c.now.is_none());
                 out.texts.extend(gone);
+                out.refused.push(id);
                 out.error = Some(e);
             }
             Err(e) => return Err(e),
@@ -320,8 +433,182 @@ fn merge_texts(texts: &mut Vec<Change>, sent: &[Change], pages: &[Page]) {
     });
 }
 
+/// Adds a to-do where it goes, or as near as the server allows. `parent` is the
+/// one it's under, as the server has it.
+fn add(api: &Api, todo: &Todo, parent: Option<&Todo>, personal: &str) -> Result<Place, api::Error> {
+    let on = todo.topic.as_ref();
+    let to = |page: Option<(&str, &str)>, parent: Option<&Todo>| {
+        let added = api.add_todo(&api::NewTodo {
+            id: &todo.id,
+            text: &todo.text,
+            marks: todo.marks.as_deref().unwrap_or_default(),
+            notes: todo.notes.as_ref(),
+            space: page.map(|(space, _)| space),
+            page: page.map(|(_, page)| page),
+            parent: parent.map(|t| &*t.id),
+            parent_expect: parent.map(|t| &*t.text),
+        })?;
+        Ok(Place {
+            space: added.space,
+            page: added.page.id,
+        })
+    };
+    let page = on.map(|t| (&*t.space, &*t.page));
+    let beside = parent.and_then(|t| t.at.as_ref());
+    let beside = beside.map(|at| (&*at.space, &*at.page));
+    let mut result = to(beside.or(page), parent);
+    // Too deep by now, perhaps.
+    if parent.is_some() && matches!(result, Err(api::Error::Refused(_))) {
+        result = to(page, None);
+    }
+    // A lost personal page can fall back to the inbox. Never send a Team
+    // task or its notes to the assistant's Space when access is refused.
+    if on.is_some_and(|t| t.space == personal) && matches!(result, Err(api::Error::Refused(_))) {
+        result = to(None, None);
+    }
+    result
+}
+
+/// Sends the new to-dos that go under others, those before the ones under
+/// them. `list` is the server's, read again as it's needed.
+fn add_under(
+    api: &Api,
+    todos: &mut [Todo],
+    list: &mut Vec<Todo>,
+    out: &mut Synced,
+    personal: &str,
+) -> Result<(), api::Error> {
+    let mut new: Vec<(usize, usize)> = (0..todos.len())
+        .filter(|&i| todos[i].at.is_none() && !todos[i].deleted)
+        .map(|i| (above(todos, i).len(), i))
+        .filter(|(depth, _)| *depth > 0)
+        .collect();
+    new.sort();
+    let mut stale = false;
+    for (_, i) in new {
+        let parent = over(todos, i).expect("it's under one");
+        // That one couldn't be added, so this waits too.
+        if todos[parent].at.is_none() {
+            continue;
+        }
+        let find = |todos: &[Todo], list: &[Todo]| {
+            pair(todos, list).iter().position(|p| *p == Some(parent))
+        };
+        let mut there = find(todos, list);
+        if stale || there.is_none() {
+            *list = server_todos(api.todos()?);
+            there = find(todos, list);
+        }
+        let there = there.map(|t| &list[t]);
+        // It makes a Markdown page rich, and its to-dos' IDs new.
+        stale = there.is_some_and(Todo::in_markdown);
+        match add(api, &todos[i], there, personal) {
+            Ok(place) => {
+                todos[i].at = Some(place.clone());
+                out.added.push((todos[i].id.clone(), place));
+                out.settled.push(todos[i].clone());
+            }
+            Err(e @ (api::Error::Refused(_) | api::Error::Conflict(_))) => out.error = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    *list = server_todos(api.todos()?);
+    Ok(())
+}
+
+/// Where the server has to put the to-do at `i`, which is its `t`th.
+fn move_of<'a>(
+    todos: &[Todo],
+    list: &'a [Todo],
+    pairs: &[Option<usize>],
+    (i, t): (usize, usize),
+) -> api::TodoChange<'a> {
+    let mut change = api::TodoChange::default();
+    let Some(parent) = over(todos, i) else {
+        if list[t].under.is_some() {
+            change.level = Some(0);
+        }
+        return change;
+    };
+    // Nowhere, if that one has gone.
+    let Some(p) = pairs.iter().position(|p| *p == Some(parent)) else {
+        return change;
+    };
+    let now = above(list, t);
+    if now.first() == Some(&p) {
+        return change;
+    }
+    if now.contains(&p) {
+        // Out from under one it was under, in place.
+        change.level = Some(list[p].level + 1);
+    } else {
+        change.parent = Some(&list[p].id);
+        change.parent_expect = Some(&list[p].text);
+    }
+    change
+}
+
+/// Sends the moves and notes changed here, which can give the to-dos on a page
+/// new IDs, so `list` is read again after each. Returns the keys of those to
+/// send again later.
+fn send_places_and_notes(
+    api: &Api,
+    todos: &[Todo],
+    held: &[String],
+    list: &mut Vec<Todo>,
+    out: &mut Synced,
+) -> Result<Vec<String>, api::Error> {
+    let mut later = Vec::new();
+    let mut pairs = pair(todos, list);
+    let mut order: Vec<usize> = pairs.iter().flatten().copied().collect();
+    order.retain(|&i| {
+        let todo = &todos[i];
+        (todo.moved || todo.noted.is_some()) && !todo.deleted && !held.contains(&todo.key())
+    });
+    for i in order {
+        let todo = &todos[i];
+        for notes in [false, true] {
+            let Some(t) = pairs.iter().position(|p| *p == Some(i)) else {
+                continue;
+            };
+            let there = &list[t];
+            if !todo.surely(there) {
+                continue;
+            }
+            let change = match &todo.noted {
+                Some(noted) if notes && there.notes != todo.notes => api::TodoChange {
+                    notes: Some(todo.notes.as_ref()),
+                    expect_notes: Some(noted),
+                    ..Default::default()
+                },
+                _ if !notes && todo.moved => move_of(todos, list, &pairs, (i, t)),
+                _ => continue,
+            };
+            if change == api::TodoChange::default() {
+                continue;
+            }
+            let at = there.at.as_ref().expect("the server's have a place");
+            match api.set_todo(&at.space, &at.page, &there.id, &there.text, &change) {
+                Ok(_) => {
+                    *list = server_todos(api.todos()?);
+                    pairs = pair(todos, list);
+                }
+                // It changed in between.
+                Err(e @ api::Error::Conflict(_)) => {
+                    later.push(todo.key());
+                    out.error = Some(e);
+                }
+                Err(e @ api::Error::Refused(_)) => out.error = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(later)
+}
+
 fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
     let Outbox {
+        personal,
         made,
         mut texts,
         mut todos,
@@ -354,32 +641,20 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
         out.made.push((new.page.id.clone(), page));
     }
     send_texts(api, texts, out)?;
-    for todo in todos.iter_mut().filter(|t| t.at.is_none() && !t.deleted) {
+    let nested: Vec<bool> = (0..todos.len())
+        .map(|i| over(&todos, i).is_some())
+        .collect();
+    for (todo, nested) in todos.iter_mut().zip(nested) {
         // Its page couldn't be made, so it waits too.
-        if todo
-            .topic
-            .as_ref()
-            .is_some_and(|t| t.page.starts_with(MADE))
-        {
+        let unmade = |t: &Topic| t.page.starts_with(MADE);
+        if todo.at.is_some() || todo.deleted || nested || todo.topic.as_ref().is_some_and(unmade) {
             continue;
         }
-        let page = todo.topic.as_ref().map(|t| (&*t.space, &*t.page));
-        let added = match api.add_todo(&todo.id, &todo.text, page) {
-            // Its page is gone or closed to this person: the To-dos page
-            // takes it.
-            Err(api::Error::Refused(_)) if page.is_some() => {
-                api.add_todo(&todo.id, &todo.text, None)
-            }
-            result => result,
-        };
-        match added {
-            Ok(added) => {
-                let place = Place {
-                    space: added.space,
-                    page: added.page.id,
-                };
-                out.added.push((todo.id.clone(), place.clone()));
-                todo.at = Some(place);
+        match add(api, todo, None, &personal) {
+            Ok(place) => {
+                todo.at = Some(place.clone());
+                out.added.push((todo.id.clone(), place));
+                out.settled.push(todo.clone());
             }
             // It stays on the phone; the others still go.
             Err(e @ api::Error::Refused(_)) => out.error = Some(e),
@@ -395,11 +670,16 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
                 out.added.push((todo.id.clone(), at.clone()));
                 todo.at = Some(at);
             }
-            None if held.as_ref() != Some(&todo.key()) => out.settled.push(todo.clone()),
+            None if !held.contains(&todo.key()) => out.settled.push(todo.clone()),
             None => {}
         }
     }
-    let waiting = |t: &Todo| t.at.is_some() && t.waiting() && held.as_ref() != Some(&t.key());
+    if (0..todos.len()).any(|i| todos[i].at.is_none() && over(&todos, i).is_some()) {
+        add_under(api, &mut todos, &mut list, out, &personal)?;
+    }
+    // Before any delete, which takes what's still under it there.
+    let later = send_places_and_notes(api, &todos, &held, &mut list, out)?;
+    let waiting = |t: &Todo| t.at.is_some() && t.waiting() && !held.contains(&t.key());
     let pairs = pair(&todos, &list);
     let mut deleted = false;
     // From the end, as deleting one from a block of Markdown renumbers the
@@ -413,12 +693,19 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
             continue;
         }
         let at = there.at.as_ref().expect("the server's have a place");
-        let words = (there.text != todo.text).then_some(&*todo.text);
+        let reworded = there.text != todo.text
+            || (todo.said.is_some() && todo.marks.is_some() && there.marks != todo.marks);
+        let change = api::TodoChange {
+            checked: (there.checked != todo.done).then_some(todo.done),
+            text: reworded.then_some(&*todo.text),
+            marks: todo.marks.as_deref().filter(|_| reworded),
+            ..Default::default()
+        };
         let sent = if todo.deleted {
             api.delete_todo(&at.space, &at.page, &there.id, &there.text)
-        } else if there.checked != todo.done || words.is_some() {
-            let (id, done) = (&there.id, todo.done);
-            api.set_todo(&at.space, &at.page, id, done, &there.text, words)
+        } else if change != api::TodoChange::default() {
+            api.set_todo(&at.space, &at.page, &there.id, &there.text, &change)
+                .map(drop)
         } else {
             Ok(())
         };
@@ -428,6 +715,9 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
                 there.checked = todo.done;
                 there.done = todo.done;
                 there.text = todo.text.clone();
+                if reworded && todo.marks.is_some() {
+                    there.marks = todo.marks.clone();
+                }
             }
             Err(api::Error::Conflict(_)) => {}
             Err(e @ api::Error::Refused(_)) => out.error = Some(e),
@@ -443,7 +733,15 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
         if todo.said.is_some() && !todo.deleted && !kept {
             out.lost = Some(todo.text.clone());
         }
-        out.settled.push(todo.clone());
+        // Its to-do was deleted there.
+        if let (Some(_), Some(notes), None) = (&todo.noted, &todo.notes, there)
+            && !todo.deleted
+        {
+            out.lost = Some(words(&notes.text));
+        }
+        if !later.contains(&todo.key()) {
+            out.settled.push(todo.clone());
+        }
     }
     if deleted {
         list = server_todos(api.todos()?);
@@ -453,6 +751,11 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
         out.pages.extend(api.page(&space, &page));
     }
     Ok(())
+}
+
+/// So many to-dos, in words.
+fn count(n: usize) -> String {
+    format!("{n} to-do{}", if n == 1 { "" } else { "s" })
 }
 
 /// What's typed, as the server keeps it: ticking says what it expects there.
@@ -491,6 +794,10 @@ fn server_todos(spaces: Vec<api::SpaceTodos>) -> Vec<Todo> {
             todos.extend(page.todos.into_iter().map(|t| Todo {
                 id: t.id,
                 text: t.text,
+                marks: Some(t.marks),
+                notes: t.notes,
+                under: t.parent,
+                level: t.level,
                 topic: topic.clone(),
                 done: t.checked,
                 at: Some(Place {
@@ -520,8 +827,11 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
     };
     let sent = |todo: &Todo| synced.settled.iter().find(|s| s.key() == todo.key());
     let settled = |todo: &Todo| {
-        sent(todo)
-            .is_some_and(|s| (s.done, &s.text, s.deleted) == (todo.done, &todo.text, todo.deleted))
+        sent(todo).is_some_and(|s| {
+            (s.done, &s.text, &s.marks, s.deleted)
+                == (todo.done, &todo.text, &todo.marks, todo.deleted)
+                && (&s.notes, &s.under) == (&todo.notes, &todo.under)
+        })
     };
     // One reworded again since says there what it said when it was sent.
     for todo in todos.iter_mut() {
@@ -531,17 +841,52 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
         {
             todo.said = Some(sent.text.clone());
         }
+        if let Some(sent) = sent(todo)
+            && sent.notes != todo.notes
+        {
+            todo.noted = Some(
+                sent.notes
+                    .as_ref()
+                    .map_or_else(String::new, |n| n.text.clone()),
+            );
+        }
     }
     let mut merged: Vec<Todo> = Vec::new();
     let pairs = pair(todos, &list);
+    // The ones they're under, by the IDs those have now.
+    let unders: Vec<Option<String>> = (0..todos.len())
+        .map(|i| {
+            let over = over(todos, i)?;
+            let there = pairs.iter().position(|p| *p == Some(over));
+            Some(there.map_or(&todos[over].id, |t| &list[t].id).clone())
+        })
+        .collect();
+    // How far each moved here is from its level there.
+    let mut shifts: Vec<Option<i16>> = Vec::new();
     for (mut there, here) in list.into_iter().zip(pairs) {
-        if let Some(here) = here.map(|i| &todos[i]) {
-            if here.waiting() && !settled(here) && here.says(&there.text) {
+        let mut shift = None;
+        if let Some((here, over)) = here.map(|i| (&todos[i], &unders[i])) {
+            let unsent = here.waiting() && !settled(here);
+            if unsent && here.says(&there.text) {
                 there.done = here.done;
                 there.deleted = here.deleted;
                 there.changed = true;
-                if there.text != here.text {
+                let restyled = here.marks.is_some() && here.marks != there.marks;
+                if here.said.is_some() && (there.text != here.text || restyled) {
                     there.said = Some(std::mem::replace(&mut there.text, here.text.clone()));
+                    there.marks = here.marks.clone();
+                }
+            }
+            if unsent && here.surely(&there) {
+                if here.noted.is_some() {
+                    there.noted = here.noted.clone();
+                    there.notes = here.notes.clone();
+                }
+                if here.moved {
+                    shift = Some(i16::from(here.level) - i16::from(there.level));
+                    there.moved = true;
+                    there.under = over.clone();
+                    there.level = here.level;
                 }
             }
             there.lingers = here.lingers && there.done;
@@ -551,12 +896,22 @@ fn merge(todos: &mut Vec<Todo>, synced: Synced) {
         while merged.iter().any(|t| t.key() == there.key()) {
             there.name = Some(format!("{}+", there.key()));
         }
-        if !there.done || there.lingers || there.waiting() {
-            merged.push(there);
+        merged.push(there);
+        shifts.push(shift);
+    }
+    // What's under one that moved here went with it.
+    for i in 0..merged.len() {
+        let by = above(&merged, i).into_iter().find_map(|j| shifts[j]);
+        if let (Some(by), None) = (by, shifts[i]) {
+            merged[i].level = (i16::from(merged[i].level) + by).clamp(0, 3) as u8;
         }
     }
     let unsent = |t: &Todo| t.at.is_none() && !(t.deleted && settled(t));
-    merged.extend(todos.iter().filter(|t| unsent(t)).cloned());
+    let new = todos.iter().zip(unders).filter(|(t, _)| unsent(t));
+    merged.extend(new.map(|(t, under)| Todo { under, ..t.clone() }));
+    let kept = with_parents(&merged, |t| !t.done || t.lingers || t.waiting());
+    let mut kept = kept.into_iter();
+    merged.retain(|_| kept.next().unwrap_or(true));
     *todos = merged;
 }
 
@@ -640,7 +995,9 @@ impl Store {
         }
         self.spaces.clear();
         self.folded.clear();
-        self.todos.retain(Todo::waiting);
+        // A pending child needs the server's parent to sync under it again.
+        let mut kept = with_parents(&self.todos, Todo::waiting).into_iter();
+        self.todos.retain(|_| kept.next().unwrap_or(true));
         self.asks.retain(|a| a.waiting() || a.turn.is_none());
         if !(self.todos.is_empty()
             && self.asks.is_empty()
@@ -717,16 +1074,24 @@ enum Screen {
     Todos,
     Topics,
     Pages,
-    Page { space: String, page: String },
+    Page {
+        space: String,
+        page: String,
+    },
+    /// A to-do with its notes and what's under it, by its key.
+    Todo(String),
 }
 
 /// What the open field is for.
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
-    /// A new to-do, on a page or on the To-dos page.
-    Add(Option<Topic>),
+    /// A new to-do, on a page or on the To-dos page, and the key of the one
+    /// it goes under.
+    Add(Option<Topic>, Option<String>),
     /// A to-do's words, by its key.
     Reword(String),
+    /// A to-do's notes, by its key.
+    Notes(String),
     /// The name of a new page in a Space.
     Name(String),
     /// Text on a page.
@@ -751,10 +1116,12 @@ struct Field {
     /// Tells it from the ones before it, whose focus may go after it opens.
     n: u64,
     entry: Entry,
-    /// Opened on a tab's first screen. That one stays drawn under the screens
-    /// over it, so must know the field isn't its own.
-    root: bool,
+    /// How many screens were under the one it opened on. Those stay drawn, so
+    /// must know the field isn't theirs.
+    depth: usize,
     edit: TextEdit,
+    /// What to link to, while that's being asked.
+    link: Option<TextEdit>,
 }
 
 impl Field {
@@ -775,10 +1142,12 @@ struct Notice {
     undo: Option<Undo>,
 }
 
-/// What was deleted, to bring back.
+/// What was just done, to take back.
 enum Undo {
-    /// A to-do, by its key.
-    Todo(String),
+    /// To-dos, by their keys.
+    Deleted(Vec<String>),
+    /// To-dos ticked with the one they're under, that one included.
+    Ticked(Vec<String>),
     /// A page's text, and the change there was to it before.
     Text {
         page: String,
@@ -788,10 +1157,11 @@ enum Undo {
 }
 
 impl Undo {
-    fn todo(&self) -> Option<&String> {
+    /// The to-dos to keep from the server until they can't be brought back.
+    fn deleted(&self) -> &[String] {
         match self {
-            Undo::Todo(key) => Some(key),
-            Undo::Text { .. } => None,
+            Undo::Deleted(keys) => keys,
+            _ => &[],
         }
     }
 }
@@ -838,6 +1208,8 @@ struct State {
     verified: bool,
     identifying: bool,
     attaching: bool,
+    refused: Option<Topic>,
+    recovering: bool,
     personal: personal::Desk,
     server: TextEdit,
     store: Store,
@@ -909,6 +1281,8 @@ fn init() -> State {
         verified: false,
         identifying: false,
         attaching: false,
+        refused: None,
+        recovering: false,
         personal: personal::Desk::default(),
         server: TextEdit::new(server),
         store: Store::default(),
@@ -979,22 +1353,31 @@ impl State {
     /// Adds what's typed at the top of the list, and returns the new to-do's
     /// key. It stays in the field if it couldn't be saved.
     fn add(&mut self) -> Option<String> {
-        let key = self.add_to(&words(&self.draft.text), self.topic.clone())?;
+        let text = Text {
+            text: words(&self.draft.text),
+            marks: Vec::new(),
+        };
+        let key = self.add_to(text, self.topic.clone(), None)?;
         self.draft = TextEdit::default();
         self.draft.focused = true;
         Some(key)
     }
 
-    fn add_to(&mut self, text: &str, topic: Option<Topic>) -> Option<String> {
-        if text.is_empty() {
+    /// Adds a to-do, last under the one with the key `over` or last of all.
+    fn add_to(&mut self, text: Text, topic: Option<Topic>, over: Option<&str>) -> Option<String> {
+        if text.text.is_empty() {
             return None;
         }
+        let over = over.and_then(|key| self.todo(key));
         if let Some(topic) = &topic {
             self.store.folded.remove(&topic.page);
         }
         self.store.todos.push(Todo {
             id: api::todo_id(),
-            text: text.to_owned(),
+            text: text.text,
+            marks: Some(text.marks),
+            level: over.as_ref().map_or(0, |t| t.level + 1),
+            under: over.map(|t| t.id),
             topic,
             ..Todo::default()
         });
@@ -1008,57 +1391,280 @@ impl State {
     }
 
     /// Changes a to-do, unless that can't be saved.
-    fn change(&mut self, key: &str, change: impl FnOnce(&mut Todo)) -> bool {
-        let Some(i) = self.store.todos.iter().position(|t| t.key() == key) else {
-            return false;
-        };
-        let before = self.store.todos[i].clone();
-        change(&mut self.store.todos[i]);
-        let saved = self.save();
+    fn change(&mut self, key: &str, change: impl Fn(&mut Todo)) -> bool {
+        self.change_all(&[key.to_owned()], change)
+    }
+
+    /// Changes to-dos, all or none.
+    fn change_all(&mut self, keys: &[String], change: impl Fn(&mut Todo)) -> bool {
+        let before = self.store.todos.clone();
+        let mut found = false;
+        for todo in &mut self.store.todos {
+            if keys.contains(&todo.key()) {
+                change(todo);
+                found = true;
+            }
+        }
+        let saved = found && self.save();
         if saved {
             self.sync();
         } else {
-            self.store.todos[i] = before;
+            self.store.todos = before;
         }
         saved
     }
 
     /// The list leaves out what's ticked, so a to-do on a page joins it before
-    /// it changes.
+    /// it changes, with what it's under and what's under it.
     fn hold(&mut self, todo: &Todo) {
-        if !self.store.todos.iter().any(|t| t.key() == todo.key()) {
-            self.store.todos.push(todo.clone());
+        let mut hold = vec![todo.clone()];
+        if let Some(at) = &todo.at
+            && let Some(Load::Ready(page)) = self.opened.get(&at.page)
+        {
+            let (own, new) = todos_on(self, &at.space, page);
+            let all: Vec<Todo> = own.into_iter().flatten().chain(new).collect();
+            if let Some(i) = all.iter().position(|t| t.key() == todo.key()) {
+                let family = above(&all, i).into_iter().chain(under(&all, i));
+                hold.extend(family.map(|j| all[j].clone()));
+            }
+        }
+        for todo in hold {
+            if !self.store.todos.iter().any(|t| t.key() == todo.key()) {
+                self.store.todos.push(todo);
+            }
         }
     }
 
-    fn toggle(&mut self, key: &str) {
-        self.change(key, |todo| {
-            todo.done = !todo.done;
-            todo.changed = true;
-            todo.lingers = todo.done;
-        });
+    /// A to-do by its key: one on the list, or on a page that's been opened.
+    fn todo(&self, key: &str) -> Option<Todo> {
+        let is = |t: &&Todo| t.key() == key;
+        if let Some(todo) = self.store.todos.iter().find(is) {
+            return Some(todo.clone());
+        }
+        // Its key there, if it was on the list until just now.
+        let plain = |key: &str| key.strip_suffix(" here").unwrap_or(key).to_owned();
+        let (page, _) = key.split_once('/')?;
+        let has = |e: &&SpacePages| e.pages.iter().any(|p| p.id == page);
+        let space = &self.store.spaces.iter().find(has)?.space.id;
+        let Some(Load::Ready(read)) = self.opened.get(page) else {
+            return None;
+        };
+        let (own, _) = todos_on(self, space, read);
+        own.into_iter()
+            .flatten()
+            .find(|t| plain(&t.key()) == plain(key))
     }
 
-    /// Deletes a to-do. The server hears once it can't be brought back.
+    /// The Space a to-do is in.
+    fn space_of(&self, todo: &Todo) -> String {
+        let at = todo.at.as_ref().map(|at| &at.space);
+        let space = at.or(todo.topic.as_ref().map(|t| &t.space));
+        space.cloned().unwrap_or_else(|| self.personal())
+    }
+
+    fn personal(&self) -> String {
+        let personal = |e: &&SpacePages| e.space.kind == "personal";
+        let entry = self.store.spaces.iter().find(personal);
+        entry.map_or("personal".into(), |e| e.space.id.clone())
+    }
+
+    /// The to-dos that the screen shows, or has room for, out of those that
+    /// are `with` the one in hand, in order.
+    fn around(&self, with: impl Fn(&Todo) -> bool) -> Vec<Todo> {
+        if let Some((space, page)) = self.reading()
+            && let Some(Load::Ready(page)) = self.opened.get(&page)
+        {
+            let (own, new) = todos_on(self, &space, page);
+            return own.into_iter().flatten().chain(new).collect();
+        }
+        let shown = listed(&self.store.todos);
+        let todos = self.store.todos.iter().zip(shown);
+        todos
+            .filter(|(t, shown)| *shown && with(t))
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    /// Where the open field's to-do would go, a level in or out: the key of
+    /// the one it'd be under, and its level.
+    fn place(&self, entry: &Entry, inward: bool) -> Option<(Option<String>, u8)> {
+        // A to-do's own screen has only what's under it.
+        let here = match self.screen() {
+            Some(Screen::Todo(key)) => Some(key.as_str()),
+            _ => None,
+        };
+        let (all, i, over_it) = match entry {
+            Entry::Reword(key) => {
+                let todo = self.todo(key)?;
+                let all = self.around(|t| t.beside(&todo));
+                let i = all.iter().position(|t| t.key() == *key)?;
+                if here == Some(key.as_str()) {
+                    return None;
+                }
+                let over = over(&all, i);
+                (all, Some(i), over)
+            }
+            Entry::Add(topic, parent) => {
+                let page = |t: &Option<Topic>| t.as_ref().map(|t| t.page.clone());
+                let all = self.around(|t| page(&t.topic) == page(topic));
+                let over = parent
+                    .as_ref()
+                    .map(|key| all.iter().position(|t| t.key() == *key));
+                let over = match over {
+                    Some(None) => return None,
+                    over => over.flatten(),
+                };
+                (all, None, over)
+            }
+            _ => return None,
+        };
+        if !inward {
+            let parent = &all[over_it?];
+            if here == Some(parent.key().as_str()) {
+                return None;
+            }
+            let next = over(&all, over_it?).map(|j| all[j].key());
+            return Some((next, parent.level));
+        }
+        let before = (0..i.unwrap_or(all.len())).rev();
+        let parent = before.into_iter().find(|&j| over(&all, j) == over_it)?;
+        let level = all[parent].level + 1;
+        // What's under it goes along.
+        let deep = i.map_or(0, |i| {
+            let deepest = under(&all, i).into_iter().map(|j| all[j].level).max();
+            deepest.unwrap_or(0).saturating_sub(all[i].level)
+        });
+        (level + deep <= 3).then(|| (Some(all[parent].key()), level))
+    }
+
+    /// Moves the open field's to-do a level in or out, with what's under it.
+    fn shift(&mut self, inward: bool, tx: &mut Tx) {
+        let Some(entry) = self.field.as_ref().map(|f| f.entry.clone()) else {
+            return;
+        };
+        let Some((over_it, level)) = self.place(&entry, inward) else {
+            return;
+        };
+        let parent = over_it.as_ref().and_then(|key| self.todo(key));
+        match entry {
+            Entry::Add(topic, _) => {
+                if let Some(field) = &mut self.field {
+                    field.entry = Entry::Add(topic, over_it);
+                    tx.scroll_into_view(field.row());
+                }
+            }
+            Entry::Reword(key) => {
+                if let Some(todo) = self.todo(&key) {
+                    self.put(&todo, parent.as_ref(), level, inward);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts a to-do under `parent`, or under none.
+    fn put(&mut self, todo: &Todo, parent: Option<&Todo>, level: u8, inward: bool) {
+        self.hold(todo);
+        if let Some(parent) = parent {
+            self.hold(parent);
+        }
+        let before = self.store.todos.clone();
+        let todos = &mut self.store.todos;
+        let Some(i) = todos.iter().position(|t| t.key() == todo.key()) else {
+            return;
+        };
+        let below = under(todos, i);
+        // On its page, those after it under the same one are now under it.
+        let after: Vec<usize> = match over(todos, i) {
+            Some(old) if !inward && todos[i].at.is_some() => (i + 1..todos.len())
+                .filter(|&j| over(todos, j) == Some(old))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let by = i16::from(level) - i16::from(todos[i].level);
+        for j in below {
+            todos[j].level = (i16::from(todos[j].level) + by).clamp(0, 3) as u8;
+        }
+        let id = todos[i].id.clone();
+        for j in after {
+            todos[j].under = Some(id.clone());
+        }
+        todos[i].under = parent.map(|t| t.id.clone());
+        todos[i].level = level;
+        todos[i].moved = true;
+        if self.save() {
+            self.sync();
+        } else {
+            self.store.todos = before;
+        }
+    }
+
+    /// The keys of a to-do and those under it that `which`.
+    fn family(&self, key: &str, which: impl Fn(&Todo) -> bool) -> Vec<String> {
+        let todos = &self.store.todos;
+        let Some(i) = todos.iter().position(|t| t.key() == key) else {
+            return Vec::new();
+        };
+        let below = under(todos, i).into_iter().map(|j| &todos[j]);
+        let below = below.filter(|t| !t.deleted && which(t)).map(Todo::key);
+        std::iter::once(key.to_owned()).chain(below).collect()
+    }
+
+    /// Ticks or unticks a to-do. Ticking takes the open ones under it along.
+    fn toggle(&mut self, key: &str) {
+        let Some(todo) = self.store.todos.iter().find(|t| t.key() == key) else {
+            return;
+        };
+        let done = !todo.done;
+        let keys = if done {
+            self.family(key, |t| !t.done)
+        } else {
+            vec![key.to_owned()]
+        };
+        let ticked = self.change_all(&keys, |todo| {
+            todo.done = done;
+            todo.changed = true;
+            todo.lingers = done;
+        });
+        if ticked && keys.len() > 1 {
+            let text = format!("Ticked with {} under it", count(keys.len() - 1));
+            self.notify(text, Some(Undo::Ticked(keys)));
+        }
+    }
+
+    /// Deletes a to-do and those under it. The server hears once they can't
+    /// be brought back.
     fn delete(&mut self, key: &str) -> bool {
         let Some(todo) = self.store.todos.iter().find(|t| t.key() == key) else {
             return false;
         };
-        let text = format!("Deleted “{}”", todo.text);
+        let keys = self.family(key, |_| true);
+        let text = match keys.len() {
+            1 => format!("Deleted “{}”", todo.text),
+            n => format!("Deleted with {} under it", count(n - 1)),
+        };
         // Before the change, whose sync would send it.
         let before = self.notice.take();
-        self.notify(text, Some(Undo::Todo(key.to_owned())));
-        let saved = self.change(key, |todo| todo.deleted = true);
+        self.notify(text, Some(Undo::Deleted(keys.clone())));
+        let saved = self.change_all(&keys, |todo| todo.deleted = true);
         if !saved {
             self.notice = before;
         }
         saved
     }
 
-    fn undelete(&mut self) {
+    /// Takes back what the notice says was done.
+    fn take_back(&mut self) {
         match self.notice.take().and_then(|n| n.undo) {
-            Some(Undo::Todo(key)) => {
-                self.change(&key, |todo| todo.deleted = false);
+            Some(Undo::Deleted(keys)) => {
+                self.change_all(&keys, |todo| todo.deleted = false);
+            }
+            Some(Undo::Ticked(keys)) => {
+                self.change_all(&keys, |todo| {
+                    todo.done = false;
+                    todo.changed = true;
+                    todo.lingers = false;
+                });
             }
             Some(Undo::Text {
                 page,
@@ -1244,9 +1850,12 @@ impl State {
     /// What a field starts with.
     fn edit_for(&self, entry: &Entry) -> Option<TextEdit> {
         let mut edit = match entry {
-            Entry::Reword(key) => {
-                let todo = self.store.todos.iter().find(|t| t.key() == *key)?;
-                TextEdit::new(todo.text.clone())
+            Entry::Add(..) => doc::text_editor(&Text::default()),
+            Entry::Reword(key) => doc::text_editor(&self.todo(key)?.words()),
+            Entry::Notes(key) => {
+                let mut edit = doc::text_editor(&self.todo(key)?.notes.unwrap_or_default());
+                edit.set_return_inserts_newline(true);
+                edit
             }
             Entry::Text(spot) => {
                 let rich = self.shown(&spot.page)?.is_rich();
@@ -1254,6 +1863,8 @@ impl State {
             }
             _ => TextEdit::default(),
         };
+        // Words added after a link aren't part of it.
+        edit.set_link(None);
         edit.focused = true;
         Some(edit)
     }
@@ -1272,8 +1883,9 @@ impl State {
         let field = Field {
             n: self.count,
             entry,
-            root: self.at_root(),
+            depth: self.depth(),
             edit,
+            link: None,
         };
         tx.focus(field.key(), false);
         tx.scroll_into_view(field.row());
@@ -1287,27 +1899,54 @@ impl State {
             return;
         };
         let text = words(&field.edit.text);
+        let typed = || doc::on_one_line(&doc::text_of(&field.edit));
+        // As the editor gives them back, which can leave out marks it has no
+        // way to show.
+        let plain = |was: &Text| doc::text_of(&doc::text_editor(was));
         let next = match &field.entry {
-            Entry::Add(_) if text.is_empty() => None,
-            Entry::Add(topic) => {
-                if self.add_to(&text, topic.clone()).is_none() {
+            Entry::Add(..) if text.is_empty() => None,
+            Entry::Add(topic, over) => {
+                if self
+                    .add_to(typed(), topic.clone(), over.as_deref())
+                    .is_none()
+                {
                     self.field = Some(field);
                     return;
                 }
                 more.then(|| field.entry.clone())
             }
             Entry::Reword(key) => {
+                let typed = typed();
                 let now = self.store.todos.iter().find(|t| t.key() == *key);
-                let same = now.is_none_or(|t| t.text == text);
+                let same = now.is_none_or(|t| doc::on_one_line(&plain(&t.words())) == typed);
                 let saved = same
                     || if text.is_empty() {
                         self.delete(key)
                     } else {
                         self.change(key, |todo| {
-                            let before = std::mem::replace(&mut todo.text, text);
+                            let before = std::mem::replace(&mut todo.text, typed.text.clone());
+                            todo.marks = Some(typed.marks.clone());
                             todo.said.get_or_insert(before);
                         })
                     };
+                if !saved {
+                    self.field = Some(field);
+                    return;
+                }
+                None
+            }
+            Entry::Notes(key) => {
+                let mut typed = doc::text_of(&field.edit);
+                typed.text.truncate(typed.text.trim_end().len());
+                let now = self.store.todos.iter().find(|t| t.key() == *key);
+                let was = now.and_then(|t| t.notes.clone()).unwrap_or_default();
+                let same = now.is_none() || plain(&was) == typed;
+                let notes = (!typed.text.is_empty()).then_some(typed);
+                let saved = same
+                    || self.change(key, |todo| {
+                        todo.notes = notes.clone();
+                        todo.noted.get_or_insert_with(|| was.text.clone());
+                    });
                 if !saved {
                     self.field = Some(field);
                     return;
@@ -1332,6 +1971,7 @@ impl State {
                     self.field = Some(field);
                     return;
                 };
+                self.sync();
                 if self.tab == Tab::Pages {
                     self.open_page(topic.space, topic.page, tx);
                     None
@@ -1340,7 +1980,7 @@ impl State {
                     NavigationStack::pop(&mut self.todos, tx);
                     return;
                 } else {
-                    more.then_some(Entry::Add(Some(topic)))
+                    more.then_some(Entry::Add(Some(topic), None))
                 }
             }
         };
@@ -1351,8 +1991,9 @@ impl State {
                 let field = Field {
                     n: field.n,
                     entry,
-                    root: field.root,
+                    depth: field.depth,
                     edit,
+                    link: None,
                 };
                 tx.focus(field.key(), false);
                 tx.scroll_into_view(field.row());
@@ -1360,6 +2001,105 @@ impl State {
             }
             None if more => tx.blur(),
             None => {}
+        }
+    }
+
+    /// The Space whose pages the open field can link to.
+    fn link_space(&self) -> Option<String> {
+        Some(match &self.field.as_ref()?.entry {
+            Entry::Reword(key) | Entry::Notes(key) => self.space_of(&self.todo(key)?),
+            Entry::Add(Some(topic), _) => topic.space.clone(),
+            Entry::Text(spot) => spot.space.clone(),
+            _ => self.personal(),
+        })
+    }
+
+    /// The pages that what's typed in the link field could name.
+    fn link_pages(&self) -> Vec<&PageSummary> {
+        let link = self.field.as_ref().and_then(|f| f.link.as_ref());
+        let typed = link.map_or("", |e| e.text.trim());
+        if outline::address_of(typed).is_some() {
+            return Vec::new();
+        }
+        let space = self.link_space();
+        let entry = self
+            .store
+            .spaces
+            .iter()
+            .find(|e| Some(&e.space.id) == space.as_ref());
+        let pages = entry.map_or(Vec::new(), |e| crate::slash::pages(&e.pages, typed, ""));
+        // One the server hasn't made has no ID to link to yet.
+        let made = pages.into_iter().filter(|p| !p.id.starts_with(MADE));
+        made.take(4).collect()
+    }
+
+    /// Asks where to link what's selected, or takes its link off.
+    fn ask_link(&mut self, tx: &mut Tx) {
+        let Some(field) = &mut self.field else {
+            return;
+        };
+        if field
+            .edit
+            .active_link()
+            .and_then(outline::own_link)
+            .is_some()
+        {
+            field.edit.set_link(None);
+            outline::link_addresses(&mut field.edit);
+            return;
+        }
+        let mut link = TextEdit::default();
+        link.focused = true;
+        field.link = Some(link);
+        tx.focus("link", false);
+    }
+
+    /// Links to what's typed: an address, or the first page it names.
+    fn type_link(&mut self, tx: &mut Tx) {
+        let link = self.field.as_ref().and_then(|f| f.link.as_ref());
+        let typed = link.map_or("", |e| e.text.trim()).to_owned();
+        if typed.is_empty() {
+            return self.close_link(tx);
+        }
+        let page = self
+            .link_pages()
+            .first()
+            .map(|p| (format!("notes:{}", p.id), p.title.clone()));
+        let address = outline::address_of(&typed).map(|url| (url.clone(), url));
+        if let Some((url, name)) = address.or(page) {
+            self.link_to(&url, &name, tx);
+        }
+    }
+
+    /// Links what's selected, or puts in `name` as the link.
+    fn link_to(&mut self, url: &str, name: &str, tx: &mut Tx) {
+        if let Some(field) = &mut self.field {
+            let edit = &mut field.edit;
+            let (from, to) = edit.range();
+            if from == to {
+                edit.insert(name);
+                // An address links itself.
+                if name != url {
+                    edit.set_selection(from, from + name.len());
+                    edit.set_link(Some(url));
+                }
+                edit.set_caret(from + name.len());
+            } else {
+                edit.set_link(Some(url));
+                edit.set_caret(to);
+            }
+            outline::link_addresses(edit);
+            // What's typed next isn't part of it.
+            edit.set_link(None);
+        }
+        self.close_link(tx);
+    }
+
+    fn close_link(&mut self, tx: &mut Tx) {
+        if let Some(field) = &mut self.field {
+            field.link = None;
+            field.edit.focused = true;
+            tx.focus(field.key(), false);
         }
     }
 
@@ -1394,7 +2134,6 @@ impl State {
             self.forget_page(&made.page);
             return None;
         }
-        self.sync();
         Some(made)
     }
 
@@ -1441,7 +2180,7 @@ impl State {
         }
         let topics = self.store.todos.iter_mut().filter_map(|t| t.topic.as_mut());
         let field = self.field.as_mut().and_then(|f| match &mut f.entry {
-            Entry::Add(topic) => topic.as_mut(),
+            Entry::Add(topic, _) => topic.as_mut(),
             _ => None,
         });
         for topic in topics.chain(&mut self.topic).chain(field) {
@@ -1463,23 +2202,28 @@ impl State {
         self.real.get(page).map_or(page, String::as_str)
     }
 
-    fn at_root(&self) -> bool {
+    /// How many screens are under the one that shows.
+    fn depth(&self) -> usize {
         match self.tab {
-            Tab::Todos => self.todos.depth() == 1,
-            Tab::Pages => self.pages.depth() == 1,
-            Tab::Ask => true,
+            Tab::Todos => self.todos.depth() - 1,
+            Tab::Pages => self.pages.depth() - 1,
+            Tab::Ask => 0,
         }
     }
 
-    /// The page on screen, and its Space.
+    fn screen(&self) -> Option<&Screen> {
+        match self.tab {
+            Tab::Todos => Some(self.todos.top()),
+            Tab::Pages => Some(self.pages.top()),
+            Tab::Ask => None,
+        }
+    }
+
+    /// The page on screen, or the one the to-do there is on, and its Space.
     fn reading(&self) -> Option<(String, String)> {
-        let top = match self.tab {
-            Tab::Todos => self.todos.top(),
-            Tab::Pages => self.pages.top(),
-            Tab::Ask => return None,
-        };
-        match top {
+        match self.screen()? {
             Screen::Page { space, page } => Some((space.clone(), self.real(page).to_owned())),
+            Screen::Todo(key) => self.todo(key)?.at.map(|at| (at.space, at.page)),
             _ => None,
         }
     }
@@ -1506,10 +2250,17 @@ impl State {
 
     /// Clears the ticked to-dos away, now that the list has been left.
     fn tidy(&mut self) {
+        // But for those that can still be unticked.
+        let undo = match self.notice.as_ref().and_then(|n| n.undo.as_ref()) {
+            Some(Undo::Ticked(keys)) => keys.as_slice(),
+            _ => &[],
+        };
         for todo in &mut self.store.todos {
-            todo.lingers = false;
+            todo.lingers = undo.contains(&todo.key());
         }
-        self.store.todos.retain(|t| !t.done || t.waiting());
+        let shows = |t: &Todo| !t.done || t.lingers || t.waiting();
+        let mut kept = with_parents(&self.store.todos, shows).into_iter();
+        self.store.todos.retain(|_| kept.next().unwrap_or(true));
     }
 
     /// Sends the to-dos changed here and reads the server's, off the UI
@@ -1533,10 +2284,11 @@ impl State {
                 if self.real(page) == c.page && *block == c.block)
         };
         let outbox = Outbox {
+            personal: self.personal(),
             made: self.store.made.clone(),
             texts: self.store.texts.iter().filter(free).cloned().collect(),
             todos: self.store.todos.clone(),
-            held: undo.and_then(Undo::todo).cloned(),
+            held: undo.map_or(Vec::new(), |u| u.deleted().to_vec()),
             reading: self.reading(),
         };
         self.spawn(move || {
@@ -1573,6 +2325,29 @@ impl State {
         {
             self.notify(format!("Changed elsewhere, so not saved: “{text}”"), None);
         }
+        // A copy in Personal becomes readable by the assistant. Keep the
+        // edits in the account's outbox until the person chooses to move them.
+        self.recovering = false;
+        self.refused = synced.refused.iter().find_map(|page| {
+            let c = self
+                .store
+                .texts
+                .iter()
+                .find(|c| c.page == *page && c.now.is_some())?;
+            let home = self
+                .store
+                .spaces
+                .iter()
+                .find(|e| e.space.kind == "personal")?;
+            (c.space != home.space.id).then(|| Topic {
+                page: page.clone(),
+                space: c.space.clone(),
+                title: self
+                    .shown(page)
+                    .or_else(|| self.kept_page(page))
+                    .map_or_else(|| page_title(self, &c.space, page), |p| p.title),
+            })
+        });
         merge(&mut self.store.todos, synced);
         self.save();
         // The server can be reached again, so the page lists can too.
@@ -1591,6 +2366,82 @@ impl State {
         } else if retry {
             self.retry();
         }
+    }
+
+    /// Moves the words waiting for a page this person can't change any more, or
+    /// see, to a page of their own.
+    fn rescue(&mut self) {
+        let Some(source) = self.refused.clone() else {
+            return;
+        };
+        if self.api().is_none() || self.syncing {
+            return;
+        }
+        let page = source.page.as_str();
+        let personal = |e: &&SpacePages| e.space.kind == "personal";
+        let home = self.store.spaces.iter().find(personal);
+        let Some(home) = home.map(|e| e.space.id.clone()) else {
+            return;
+        };
+        let here = |c: &&Change| c.page == page;
+        // On a page of their own it isn't for want of access, so moving them
+        // wouldn't help.
+        let Some(space) = self.store.texts.iter().find(here).map(|c| c.space.clone()) else {
+            return;
+        };
+        if space == home {
+            return;
+        }
+        let shown = self.shown(page).or_else(|| self.kept_page(page));
+        let title = source.title;
+        let mut words: Vec<Change> = self.store.texts.iter().filter(here).cloned().collect();
+        words.retain(|c| c.now.is_some());
+        // As they come on the page, not as they were typed.
+        words.sort_by_key(|c| {
+            let blocks = shown.iter().flat_map(|p| &p.blocks);
+            blocks
+                .enumerate()
+                .find(|(_, b)| b.id == c.block || b.id == c.copy)
+                .map_or(usize::MAX, |(i, _)| i)
+        });
+        let mut moved = None;
+        if !words.is_empty() {
+            moved = self.make_page(&home, &format!("Unsent from {title}"));
+            if moved.is_none() {
+                return;
+            }
+        }
+        let before = self.store.texts.clone();
+        self.store.texts.retain(|c| c.page != page);
+        if let Some(to) = &moved {
+            for change in words {
+                let id = api::todo_id();
+                self.store.texts.push(Change {
+                    space: to.space.clone(),
+                    page: to.page.clone(),
+                    block: id.clone(),
+                    // After whatever is there, as no block has this ID.
+                    after: Some(String::new()),
+                    was: None,
+                    now: change.now.map(|b| api::Block { id, ..b }),
+                    copy: api::todo_id(),
+                });
+            }
+        }
+        if !self.save() {
+            self.store.texts = before;
+            return;
+        }
+        self.refused = None;
+        if let Some(to) = moved
+            && self.notice.is_none()
+        {
+            self.notify(format!("Moved to “{}”", to.title), None);
+        }
+        // The page, and what this person may do with it, have changed.
+        self.read_page(space, page.to_owned());
+        self.refresh();
+        self.sync();
     }
 
     /// Tries what hasn't reached the server again in a while.
@@ -1862,6 +2713,8 @@ impl State {
         self.verified = false;
         self.identifying = false;
         self.attaching = false;
+        self.refused = None;
+        self.recovering = false;
         self.leaving = false;
         self.personal = personal::Desk::default();
         self.syncing = false;
@@ -1912,6 +2765,15 @@ impl State {
         }
     }
 
+    fn read_page(&self, space: String, page: String) {
+        if let Some(api) = self.api() {
+            self.spawn(move || {
+                let result = api.page(&space, &page);
+                Msg::Page(api, page, result)
+            });
+        }
+    }
+
     fn open_page(&mut self, space: String, page: String, tx: &mut Tx) {
         // A restored session may be offline before /me can respond. Open its
         // cached pages, but keep every network operation behind verification.
@@ -1925,22 +2787,7 @@ impl State {
             let blank = blank_page(&page, title);
             self.opened.insert(page.clone(), Load::Ready(blank));
         } else {
-            if !matches!(self.opened.get(&page), Some(Load::Ready(_))) {
-                let kept = self.kept_page(&page);
-                let load = match kept {
-                    Some(page) => Load::Ready(page),
-                    None if !self.verified => Load::Failed("Connect to open this page.".into()),
-                    None => Load::Loading,
-                };
-                self.opened.insert(page.clone(), load);
-            }
-            if let Some(api) = self.api() {
-                let (sp, pg) = (space.clone(), page.clone());
-                self.spawn(move || {
-                    let result = api.page(&sp, &pg);
-                    Msg::Page(api, pg, result)
-                });
-            }
+            self.load_page(space.clone(), page.clone());
         }
         let stack = match self.tab {
             Tab::Todos => &mut self.todos,
@@ -1952,6 +2799,52 @@ impl State {
         stack.mark_tx_nav_focus(false);
         if let Some(Load::Ready(page)) = self.opened.get(&id) {
             self.load_images(page);
+        }
+    }
+
+    /// Shows a page as last read, and reads it again.
+    fn load_page(&mut self, space: String, page: String) {
+        if !matches!(self.opened.get(&page), Some(Load::Ready(_))) {
+            let load = match self.kept_page(&page) {
+                Some(page) => Load::Ready(page),
+                None if !self.verified => Load::Failed("Connect to open this page.".into()),
+                None => Load::Loading,
+            };
+            self.opened.insert(page.clone(), load);
+        }
+        self.read_page(space, page);
+    }
+
+    /// Opens a to-do, over the list or its page.
+    fn open_todo(&mut self, key: &str, tx: &mut Tx) {
+        self.commit(false, tx);
+        // It couldn't be saved.
+        if self.field.is_some() {
+            return;
+        }
+        tx.blur();
+        // Its page has the finished ones under it, which the list leaves out.
+        if matches!(self.session, Session::SignedIn(_))
+            && let Some(at) = self.todo(key).and_then(|t| t.at)
+        {
+            self.load_page(at.space, at.page);
+        }
+        let stack = match self.tab {
+            Tab::Todos => &mut self.todos,
+            _ => &mut self.pages,
+        };
+        NavigationStack::push(stack, Screen::Todo(key.to_owned()), tx);
+        stack.mark_tx_nav_focus(false);
+    }
+
+    /// Leaves the screen of a to-do that's just been deleted.
+    fn leave_todo(&mut self, key: &str, tx: &mut Tx) {
+        if matches!(self.screen(), Some(Screen::Todo(on)) if on == key) {
+            let stack = match self.tab {
+                Tab::Todos => &mut self.todos,
+                _ => &mut self.pages,
+            };
+            NavigationStack::pop(stack, tx);
         }
     }
 
@@ -2102,7 +2995,9 @@ impl State {
             Msg::Spaces(_, Err(error)) => self.failed(error),
             Msg::Page(_, _, Ok(page)) => self.put_page(page),
             Msg::Page(_, id, Err(error)) => {
-                let unsent = self.store.texts.iter().any(|c| c.page == id);
+                let typing = matches!(&self.field, Some(Field { entry: Entry::Text(spot), .. })
+                    if spot.page == id);
+                let unsent = typing || self.store.texts.iter().any(|c| c.page == id);
                 let ready = matches!(self.opened.get(&id), Some(Load::Ready(_)));
                 // The page as last read is better than an error in its place,
                 // unless it has gone.
@@ -2117,6 +3012,11 @@ impl State {
                 }
                 if let Some(file) = self.page_file(&id).filter(|_| ready) {
                     std::fs::remove_file(file).ok();
+                }
+                if matches!(error, api::Error::Refused(_)) {
+                    let gone = "This page is gone, or isn't shared with you any more.";
+                    self.opened.insert(id, Load::Failed(gone.into()));
+                    return;
                 }
                 self.opened.insert(id, Load::Failed(error.to_string()));
                 self.failed(error);
@@ -2428,10 +3328,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         NavigationPage::new(
             format!("page/{page}"),
             page_title(s, space, id),
-            page_view(s, space, id, &k),
+            page_view(s, space, id, depth_in(stack, page), &k),
         )
         .back_label(back)
         .bar_fill(k.c.page)
+    };
+    let details = |stack: &NavigationStackState<Screen>, key: &str| {
+        let on = Screen::Todo(key.to_owned());
+        let depth = stack.entries().iter().rposition(|e| *e == on);
+        let back = match (stack.entries(), s.tab == Tab::Todos) {
+            ([_, _], true) => "To-dos",
+            _ => "Back",
+        };
+        let body = details(s, key, depth.unwrap_or(0), &k);
+        // Large text has no room for it beside Back.
+        let title = if k.ty.body.size > 22.0 { "" } else { "Details" };
+        NavigationPage::new(format!("details/{key}"), title, body)
+            .back_label(back)
+            .bar_fill(k.c.page)
     };
     let stack = match s.tab {
         Tab::Todos => NavigationStack::new("todos-nav", &s.todos)
@@ -2439,6 +3353,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_pop(|s: &mut State, _, tx| s.commit(false, tx))
             .page(|screen| match screen {
                 Screen::Page { space, page: id } => page(&s.todos, space, id),
+                Screen::Todo(key) => details(&s.todos, key),
                 Screen::Topics => NavigationPage::new("topics", "Add to", topics(s, &k))
                     .bar_fill(k.c.page)
                     // Choosing one leads back to typing.
@@ -2456,6 +3371,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_pop(|s: &mut State, _, tx| s.commit(false, tx))
             .page(|screen| match screen {
                 Screen::Page { space, page: id } => page(&s.pages, space, id),
+                Screen::Todo(key) => details(&s.pages, key),
                 _ => {
                     let sign_out = matches!(s.session, Session::SignedIn(_)).then(|| {
                         Button::new("Sign out")
@@ -2520,6 +3436,18 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 }
             },
         )
+    } else if s.recovering
+        && let Some(source) = &s.refused
+    {
+        (
+            "Move edits to Personal?",
+            format!(
+                "Guillam can read the edited paragraphs from “{}” once you move them to Personal. Go back to keep them on this iPhone.",
+                source.title
+            ),
+            "Move edits",
+            State::rescue,
+        )
     } else if let Some((title, description, action)) = s.personal.confirmation() {
         (title, description.into(), action, State::confirm_personal)
     } else {
@@ -2528,6 +3456,7 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let close = |s: &mut State| {
         s.leaving = false;
         s.attaching = false;
+        s.recovering = false;
         s.personal.confirming = false;
     };
     Dialog::alert("confirm-dialog", title)
@@ -2644,15 +3573,40 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
         )
 }
 
+/// Lucide's list-indent-increase, list-indent-decrease and link.
+static IN_ICON: Icon = Icon {
+    name: "notes-in",
+    view: 24.0,
+    body: r#"<path d="M21 5H11M21 12H11M21 19H11M3 8l4 4-4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static OUT_ICON: Icon = Icon {
+    name: "notes-out",
+    view: 24.0,
+    body: r#"<path d="M21 5H11M21 12H11M21 19H11M7 8l-4 4 4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+static LINK_ICON: Icon = Icon {
+    name: "notes-link",
+    view: 24.0,
+    body: r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Above the keyboard while a field is open, in place of the tabs.
 fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
+    let outer = col()
+        .key("field-bar")
+        .w_full()
+        .pb(bottom)
+        .child(el().w_full().h(1.0).fill(k.c.border_strong).hairline());
+    if let Some(link) = &field.link {
+        return outer.child(link_bar(s, link, k));
+    }
     let button = |key: &'static str, label: &'static str, weight: f32| {
         row()
             .key(key)
             .role("button")
             .label(label)
             .h(TAB_BAR)
-            .px(MARGIN)
+            .px(12.0)
             .items_center()
             .preserve_focus_on_press(true)
             .press_fill(k.c.pressed)
@@ -2665,7 +3619,24 @@ fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
                     .color(k.c.text_base),
             )
     };
-    let mut bar = row().w_full().h(TAB_BAR).items_center();
+    let icon = |key: &'static str, label: &'static str, icon: &'static Icon, on: bool| {
+        let button = row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .size(44.0, TAB_BAR)
+            .center()
+            .preserve_focus_on_press(true);
+        let ink = if on { k.c.text_base } else { k.c.text_faint };
+        button
+            .child(
+                rune::icon(icon, 20.0)
+                    .color(ink)
+                    .opacity(if on { 1.0 } else { 0.5 }),
+            )
+            .disabled(!on)
+    };
+    let mut bar = Vec::new();
     let deletes = match &field.entry {
         Entry::Reword(_) => true,
         Entry::Text(spot) => spot.was.is_some(),
@@ -2673,7 +3644,7 @@ fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
     };
     if deletes {
         let entry = field.entry.clone();
-        bar = bar.child(button("field/delete", "Delete", 400.0).on_press(
+        bar.push(button("field/delete", "Delete", 400.0).on_press(
             move |s: &mut State, tx: &mut Tx| {
                 let deleted = match &entry {
                     Entry::Reword(key) => s.delete(key),
@@ -2683,26 +3654,134 @@ fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
                 if deleted {
                     s.field = None;
                     tx.blur();
+                    if let Entry::Reword(key) = &entry {
+                        s.leave_todo(key, tx);
+                    }
                 }
             },
         ));
-        if let Entry::Reword(key) = &field.entry
-            && s.can_bring_back(key, &field.edit.text)
-        {
-            bar = bar
-                .child(button("field/bring-back", "Bring back", 500.0).on_press(State::bring_back));
+    }
+    bar.push(el().grow(1.0));
+    let own = |key: &String| matches!(s.screen(), Some(Screen::Todo(on)) if on == key);
+    let moves = match &field.entry {
+        Entry::Add(..) => true,
+        Entry::Reword(key) => !own(key),
+        _ => false,
+    };
+    if moves {
+        for (key, label, glyph, inward) in [
+            ("field/out", "Move out a level", &OUT_ICON, false),
+            ("field/in", "Move in a level", &IN_ICON, true),
+        ] {
+            let can = s.place(&field.entry, inward).is_some();
+            bar.push(
+                icon(key, label, glyph, can)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.shift(inward, tx)),
+            );
         }
+    }
+    if !matches!(field.entry, Entry::Name(_)) {
+        let linked = field
+            .edit
+            .active_link()
+            .and_then(outline::own_link)
+            .is_some();
+        let label = if linked { "Remove link" } else { "Link" };
+        bar.push(
+            icon("field/link", label, &LINK_ICON, true)
+                .on_press(|s: &mut State, tx: &mut Tx| s.ask_link(tx)),
+        );
+    }
+    if let Entry::Reword(key) = &field.entry
+        && !own(key)
+    {
+        let key = key.clone();
+        bar.push(
+            button("field/details", "Details", 400.0)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.open_todo(&key, tx)),
+        );
     }
     let done = button("field/done", "Done", 600.0).on_press(|s: &mut State, tx: &mut Tx| {
         s.commit(false, tx);
         tx.blur();
     });
-    col()
-        .key("field-bar")
-        .w_full()
-        .pb(bottom)
-        .child(el().w_full().h(1.0).fill(k.c.border_strong).hairline())
-        .child(bar.child(el().grow(1.0)).child(done))
+    let line = || row().w_full().px(MARGIN - 12.0).items_center();
+    // Large text takes two lines.
+    if k.ty.body.size > 22.0 && bar.len() > 5 {
+        let last = bar.pop().expect("has more than five");
+        let under = line().child(el().grow(1.0)).child(last).child(done);
+        return outer.child(line().children(bar)).child(under);
+    }
+    outer.child(line().children(bar).child(done))
+}
+
+/// Where to link to, in place of the bar: the pages that what's typed names,
+/// then the field.
+fn link_bar(s: &State, link: &TextEdit, k: &Kit) -> El {
+    let mut bar = col().w_full();
+    for page in s.link_pages() {
+        let (url, name) = (format!("notes:{}", page.id), page.title.clone());
+        bar = bar.child(
+            row()
+                .key(format!("link/{}", page.id))
+                .role("button")
+                .label(format!("Link to {name}"))
+                .w_full()
+                .h(44.0)
+                .px(MARGIN)
+                .items_center()
+                .preserve_focus_on_press(true)
+                .press_fill(k.c.pressed)
+                .child(
+                    text(name.clone())
+                        .font(k.ty.body)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .on_press(move |s: &mut State, tx: &mut Tx| s.link_to(&url, &name, tx)),
+        );
+    }
+    let input = TextInput::new(link)
+        .label("Web address or page name")
+        .placeholder("Web address or page name")
+        .enter_key_hint(rune::EnterKeyHint::Done)
+        .on_edit(|s: &mut State| match &mut s.field {
+            Some(Field {
+                link: Some(link), ..
+            }) => link,
+            _ => &mut s.scratch,
+        })
+        .on_submit(|s: &mut State, tx: &mut Tx| s.type_link(tx))
+        .plain()
+        .build(k)
+        .key("link")
+        .grow(1.0)
+        .min_w(0.0)
+        // Elsewhere was tapped, which closes the field it's for as well.
+        .on_focus_lost(|s: &mut State, tx: &mut Tx| {
+            if s.field.as_ref().is_some_and(|f| f.link.is_some()) {
+                s.commit(false, tx);
+            }
+        });
+    let cancel = row()
+        .key("link/cancel")
+        .role("button")
+        .label("Cancel")
+        .h(TAB_BAR)
+        .px(MARGIN)
+        .items_center()
+        .preserve_focus_on_press(true)
+        .child(text("Cancel").font(k.ty.body).color(k.c.text_base))
+        .on_press(|s: &mut State, tx: &mut Tx| s.close_link(tx));
+    bar.child(
+        row()
+            .w_full()
+            .h(TAB_BAR)
+            .pl(MARGIN - 8.0)
+            .items_center()
+            .child(input)
+            .child(cancel),
+    )
 }
 
 /// What was just deleted, with Undo, `bottom` from the screen's edge.
@@ -2745,7 +3824,7 @@ fn notice_bar(notice: &Notice, bottom: f32, k: &Kit) -> El {
                         })
                         .color(ink),
                 )
-                .on_press(|s: &mut State| s.undelete()),
+                .on_press(|s: &mut State| s.take_back()),
         );
     }
     bar
@@ -2759,7 +3838,7 @@ fn field(s: &State, line: El, label: &str, k: &Kit) -> El {
     };
     let n = field.n;
     let hint = match field.entry {
-        Entry::Add(_) | Entry::Text(Spot { was: None, .. }) => rune::EnterKeyHint::Next,
+        Entry::Add(..) | Entry::Text(Spot { was: None, .. }) => rune::EnterKeyHint::Next,
         _ => rune::EnterKeyHint::Done,
     };
     let (chip, ink) = (k.c.layer_03, k.c.text_base);
@@ -2783,8 +3862,30 @@ fn field(s: &State, line: El, label: &str, k: &Kit) -> El {
             None => &mut s.scratch,
         })
         .on_submit(|s: &mut State, tx: &mut Tx| s.commit(true, tx))
+        .on_input_change(|s: &mut State, _| {
+            if let Some(field) = &mut s.field
+                && !matches!(field.entry, Entry::Name(_))
+            {
+                outline::link_addresses(&mut field.edit);
+            }
+        })
+        .on_input_paste(|s: &mut State, content, _| {
+            let Some(field) = &mut s.field else {
+                return false;
+            };
+            let pasted = !matches!(field.entry, Entry::Name(_))
+                && outline::paste_link(&mut field.edit, content.text());
+            if pasted {
+                outline::link_addresses(&mut field.edit);
+            }
+            pasted
+        })
         .on_focus_lost(move |s: &mut State, tx: &mut Tx| {
-            if s.field.as_ref().is_some_and(|f| f.n == n) {
+            // It's still open while its link is being asked for.
+            if s.field
+                .as_ref()
+                .is_some_and(|f| f.n == n && f.link.is_none())
+            {
                 s.commit(false, tx);
             }
         })
@@ -2806,18 +3907,50 @@ fn field(s: &State, line: El, label: &str, k: &Kit) -> El {
     )
 }
 
-/// Whether the open field is for `entry`, on a tab's first screen (`root`) or
-/// one over it.
-fn entering(s: &State, entry: &Entry, root: bool) -> bool {
+/// Whether the open field is for `entry`, on the screen with `depth` under it.
+fn entering(s: &State, entry: &Entry, depth: usize) -> bool {
     let field = s.field.as_ref();
-    field.is_some_and(|f| f.entry == *entry && f.root == root)
+    field.is_some_and(|f| f.entry == *entry && f.depth == depth)
+}
+
+/// Whether a to-do is being added to a topic on that screen, and the key of
+/// the one it goes under.
+fn adding<'a>(s: &'a State, topic: Option<&Topic>, depth: usize) -> Option<Option<&'a str>> {
+    match s.field.as_ref().filter(|f| f.depth == depth)?.entry {
+        Entry::Add(ref on, ref over) if on.as_ref() == topic => Some(over.as_deref()),
+        _ => None,
+    }
+}
+
+/// A row in a list, and where it is when it's a to-do's.
+#[derive(Default)]
+struct Row {
+    /// `None` for anything but a to-do.
+    key: Option<String>,
+    level: usize,
+    el: Option<El>,
+}
+
+/// Puts a row after those under the to-do with the key `over`, a level in from
+/// that one. Gives it back when that one isn't there.
+fn put_under(rows: &mut Vec<Row>, over: &str, row: impl FnOnce(usize) -> Row) -> bool {
+    let Some(i) = rows.iter().position(|r| r.key.as_deref() == Some(over)) else {
+        return false;
+    };
+    let level = rows[i].level;
+    let under = rows[i + 1..].iter();
+    let n = under
+        .take_while(|r| r.key.is_some() && r.level > level)
+        .count();
+    rows.insert(i + 1 + n, row(level + 1));
+    true
 }
 
 /// A row that opens a field to name a page, or that field.
 fn new_page_row(s: &State, space: &str, label: &str, root: bool, k: &Kit) -> El {
     let entry = Entry::Name(space.to_owned());
     let line = row().w_full().min_h(48.0).items_center();
-    if entering(s, &entry, root) {
+    if root == (s.depth() == 0) && entering(s, &entry, s.depth()) {
         return field(s, line.pl(MARGIN), "Name", k);
     }
     line.px(MARGIN)
@@ -2903,11 +4036,10 @@ fn todos(s: &State, k: &Kit) -> El {
         });
     let add = card(vec![field, into], k).key("add").mt(4.0).mb(12.0);
 
-    let shown: Vec<&Todo> = s
-        .store
-        .todos
-        .iter()
-        .filter(|t| !t.deleted && (!t.done || t.lingers))
+    let all = &s.store.todos;
+    let shown: Vec<(usize, &Todo)> = tree(all, &listed(all))
+        .into_iter()
+        .map(|(level, i)| (level, &all[i]))
         .collect();
     let mut list = col().key("list").w_full().pb(24.0);
     if let Some(needs) = personal::needs_you(s, k) {
@@ -2918,28 +4050,27 @@ fn todos(s: &State, k: &Kit) -> El {
     }
     let loose: Vec<El> = shown
         .iter()
-        .filter(|t| t.topic.is_none())
-        .map(|t| todo_row(s, t, None, true, k))
+        .filter(|(_, t)| t.topic.is_none())
+        .map(|(level, t)| todo_row(s, t, LINE.set_in(*level), k))
         .collect();
     if !loose.is_empty() {
         list = list.child(card(loose, k));
     }
     for topic in listed_topics(s, &shown) {
-        let items: Vec<&&Todo> = shown
+        let items: Vec<(usize, &Todo)> = shown
             .iter()
-            .filter(|t| t.topic.as_ref().is_some_and(|on| on.page == topic.page))
+            .copied()
+            .filter(|(_, t)| t.topic.as_ref().is_some_and(|on| on.page == topic.page))
             .collect();
         list = list.child(topic_group(s, topic, &items, k));
     }
     if let Some(personal) = s.store.spaces.iter().find(|e| e.space.kind == "personal") {
         let row = new_page_row(s, &personal.space.id, "New topic", true, k);
-        list = list.child(
-            if entering(s, &Entry::Name(personal.space.id.clone()), true) {
-                card(vec![row], k).mt(16.0)
-            } else {
-                row.mt(12.0)
-            },
-        );
+        list = list.child(if entering(s, &Entry::Name(personal.space.id.clone()), 0) {
+            card(vec![row], k).mt(16.0)
+        } else {
+            row.mt(12.0)
+        });
     }
     let mut body = col().w_full().h_full().child(add);
     if let Some(error) = &s.error {
@@ -2953,14 +4084,14 @@ fn todos(s: &State, k: &Kit) -> El {
 
 /// The topics on the list, by name with the personal Space's first: every page
 /// at the top of a Space, and any other with something to do.
-fn listed_topics(s: &State, shown: &[&Todo]) -> Vec<Topic> {
+fn listed_topics(s: &State, shown: &[(usize, &Todo)]) -> Vec<Topic> {
     let mut topics: Vec<Topic> = Vec::new();
     for entry in &s.store.spaces {
         for page in &entry.pages {
             let used = || {
                 shown
                     .iter()
-                    .any(|t| t.topic.as_ref().is_some_and(|on| on.page == page.id))
+                    .any(|(_, t)| t.topic.as_ref().is_some_and(|on| on.page == page.id))
             };
             let top = depth(page) == 0 && entry.space.role != "viewer";
             if !is_inbox(&entry.space.kind, &page.path) && (top || used()) {
@@ -2973,7 +4104,7 @@ fn listed_topics(s: &State, shown: &[&Todo]) -> Vec<Topic> {
         }
     }
     // One whose page isn't known here yet.
-    for topic in shown.iter().filter_map(|t| t.topic.as_ref()) {
+    for topic in shown.iter().filter_map(|(_, t)| t.topic.as_ref()) {
         if !topics.iter().any(|t| t.page == topic.page) {
             topics.push(topic.clone());
         }
@@ -2987,7 +4118,7 @@ fn listed_topics(s: &State, shown: &[&Todo]) -> Vec<Topic> {
 
 /// A topic: its name, which opens its page, an arrow that hides its to-dos, a
 /// + to add one, and the to-dos.
-fn topic_group(s: &State, topic: Topic, items: &[&&Todo], k: &Kit) -> El {
+fn topic_group(s: &State, topic: Topic, items: &[(usize, &Todo)], k: &Kit) -> El {
     let c = &k.c;
     let name = match s.team_name(&topic.space) {
         Some(space) => format!("{space} · {}", topic.title),
@@ -3060,7 +4191,7 @@ fn topic_group(s: &State, topic: Topic, items: &[&&Todo], k: &Kit) -> El {
                 move |s: &mut State, tx: &mut Tx| s.show_page(space.clone(), page.clone(), tx)
             }),
     );
-    let left = items.iter().filter(|t| !t.done).count();
+    let left = items.iter().filter(|(_, t)| !t.done).count();
     if folded && left > 0 {
         head = head.child(
             text(left.to_string())
@@ -3070,8 +4201,7 @@ fn topic_group(s: &State, topic: Topic, items: &[&&Todo], k: &Kit) -> El {
         );
     }
     head = head.child(el().grow(1.0));
-    let entry = Entry::Add(Some(topic.clone()));
-    let adding = entering(s, &entry, true);
+    let entry = Entry::Add(Some(topic.clone()), None);
     if s.can_edit(&topic.space) {
         head = head.child(
             icon_button(
@@ -3090,13 +4220,18 @@ fn topic_group(s: &State, topic: Topic, items: &[&&Todo], k: &Kit) -> El {
             }),
         );
     }
-    let mut rows: Vec<El> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     if !folded {
-        rows.extend(items.iter().map(|t| todo_row(s, t, None, true, k)));
+        rows.extend(items.iter().map(|(level, t)| Row {
+            key: Some(t.key()),
+            level: *level,
+            el: Some(todo_row(s, t, LINE.set_in(*level), k)),
+        }));
     }
-    if adding {
-        rows.push(new_todo_row(s, k));
+    if let Some(over) = adding(s, Some(&topic), 0) {
+        put_new(s, &mut rows, over, k);
     }
+    let rows: Vec<El> = rows.into_iter().filter_map(|r| r.el).collect();
     let group = col().w_full().child(head);
     if rows.is_empty() {
         group
@@ -3140,6 +4275,19 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
                 .then(|| action("Open Safari", "banner/browser", State::reopen_browser)),
         ),
         Session::Finishing => ("Signing in…".into(), None),
+        Session::SignedIn(_)
+            if s.verified
+                && !s.syncing
+                && let Some(source) = &s.refused =>
+        {
+            (
+                format!(
+                    "Couldn’t save edits to “{}”. They’re on this iPhone.",
+                    source.title
+                ),
+                Some(action("Review", "banner/review", |s| s.recovering = true)),
+            )
+        }
         Session::SignedIn(_) => {
             let error = s.sync_error.as_ref()?;
             let message = match s.waiting() {
@@ -3179,6 +4327,12 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
     })
 }
 
+/// How many screens are under a page's.
+fn depth_in(stack: &NavigationStackState<Screen>, page: &str) -> usize {
+    let is = |e: &Screen| matches!(e, Screen::Page { page: on, .. } if on == page);
+    stack.entries().iter().rposition(is).unwrap_or(0)
+}
+
 fn circle(done: bool, k: &Kit) -> El {
     let c = &k.c;
     let check = el()
@@ -3212,38 +4366,171 @@ fn circle_box(k: &Kit) -> El {
         .items_center()
 }
 
-/// The circle ticks a to-do, and its words open to be changed. `label` shows
-/// them another way, such as with their formatting.
-fn todo_row(s: &State, todo: &Todo, label: Option<El>, root: bool, k: &Kit) -> El {
+/// What a to-do's row shows, and where.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// How many screens are under the one it's on.
+    depth: usize,
+    /// Goes before its keys: the list may have it too, under this screen.
+    on: &'static str,
+    level: usize,
+    notes: Notes,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Notes {
+    Hidden,
+    /// Their first line.
+    Line,
+    Full,
+}
+
+/// A row on the list.
+const LINE: Shape = Shape {
+    depth: 0,
+    on: "",
+    level: 0,
+    notes: Notes::Line,
+};
+
+/// How far a to-do is set in for each one it's under.
+const SET_IN: f32 = 28.0;
+
+impl Shape {
+    fn set_in(self, level: usize) -> Shape {
+        Shape { level, ..self }
+    }
+}
+
+/// Text with its formatting. Its links open, and so do the addresses in it.
+fn worded(space: &str, words: &Text, style: TextStyle, color: Color, done: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let content = &words.text;
+    let at = |n: u64| {
+        let mut chars = content.char_indices();
+        chars.nth(n as usize).map_or(content.len(), |(i, _)| i)
+    };
+    let mut marks: Vec<(std::ops::Range<usize>, &str, String)> = Vec::new();
+    for mark in &words.marks {
+        let (Some(from), Some(to)) = (mark["from"].as_u64(), mark["to"].as_u64()) else {
+            continue;
+        };
+        let range = at(from)..at(to);
+        let field = |key: &str| mark[key].as_str().unwrap_or_default().to_owned();
+        let (kind, value) = match field("type").as_str() {
+            "bold" => ("bold", String::new()),
+            "italic" => ("italic", String::new()),
+            "strike" => ("strike", String::new()),
+            "underline" => ("underline", String::new()),
+            "code" => ("code", String::new()),
+            "color" => ("color", field("color")),
+            "link" => ("link", field("url")),
+            "page" => ("link", format!("notes:{}", field("page"))),
+            _ => continue,
+        };
+        if !range.is_empty() {
+            marks.push((range, kind, value));
+        }
+    }
+    for range in outline::addresses(content) {
+        let taken = marks.iter().any(|(r, kind, _)| {
+            ["link", "code"].contains(kind) && r.start < range.end && range.start < r.end
+        });
+        if !taken {
+            let url = content[range.clone()].to_owned();
+            marks.push((range, "link", url));
+        }
+    }
+    // Each stretch between where marks start and end looks one way.
+    let mut ends: Vec<usize> = marks.iter().flat_map(|(r, ..)| [r.start, r.end]).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let spans: Vec<Span> = ends
+        .windows(2)
+        .map(|ends| {
+            let on = marks
+                .iter()
+                .filter(|(r, ..)| r.start <= ends[0] && ends[1] <= r.end);
+            on.fold(
+                Span::new(ends[0], ends[1]),
+                |span, (_, kind, value)| match *kind {
+                    "bold" => span.bold(),
+                    "italic" => span.italic(),
+                    "code" => span.mono().bg(c.layer_03, 2.0),
+                    "underline" => span.underline(color),
+                    "link" => span.underline(c.text_faint),
+                    "color" if !done => span.color(rune::color::hex(value).unwrap_or(color)),
+                    _ => span,
+                },
+            )
+        })
+        .collect();
+    let mut el = text(content.clone()).font(style).color(color).spans(spans);
+    for (range, kind, value) in marks {
+        el = match kind {
+            "link" => el.link(Link::new(range, value)),
+            "strike" if !done => el.strike(range.start, range.end, None),
+            _ => el,
+        };
+    }
+    if done {
+        el = el.strike(0, content.len(), None);
+    }
+    let space = space.to_owned();
+    el.on_link(move |s: &mut State, url: &str, tx: &mut Tx| open_link(s, &space, url, tx))
+}
+
+/// The circle ticks a to-do, its words open to be changed, and its notes open
+/// all of it.
+fn todo_row(s: &State, todo: &Todo, shape: Shape, k: &Kit) -> El {
     let c = &k.c;
     let key = todo.key();
-    let space = todo.at.as_ref().map(|at| &at.space);
-    let editable = space.is_none_or(|space| s.can_edit(space));
-    // The list may have it too, under the page.
-    let on = if root { "" } else { "page/" };
-    let line = row().w_full().min_h(48.0).items_start();
-    if entering(s, &Entry::Reword(key.clone()), root) {
-        let line = line.child(circle_box(k).child(circle(todo.done, k)));
-        return field(s, line, "To-do", k);
-    }
-    let words = label.unwrap_or_else(|| {
-        let label = text(todo.text.clone())
-            .font(k.ty.body)
-            .color(if todo.done { c.text_faint } else { c.text_base })
-            .wrap();
-        if todo.done {
-            label.strike(0, todo.text.len(), None)
-        } else {
-            label
-        }
+    let Shape { depth, on, .. } = shape;
+    let space = s.space_of(todo);
+    let editable = s.can_edit(&space);
+    let set_in = SET_IN * shape.level as f32;
+    let notes = todo.notes.as_ref().filter(|_| shape.notes != Notes::Hidden);
+    let notes = notes.map(|notes| {
+        let first = Text {
+            text: notes.text.lines().next().unwrap_or_default().to_owned(),
+            marks: notes.marks.clone(),
+        };
+        let words = match shape.notes {
+            Notes::Full => worded(&space, notes, k.ty.ui, c.text_muted, false, k).wrap_anywhere(),
+            _ => worded(&space, &first, k.ty.ui, c.text_muted, false, k).truncate(),
+        };
+        let opened = key.clone();
+        col()
+            .key(format!("{on}notes/{key}"))
+            .role("button")
+            .label(format!("Notes: {}", notes.text))
+            .w_full()
+            .min_w(0.0)
+            .pr(MARGIN)
+            .pb(12.0)
+            .press_fill(c.pressed)
+            .child(words)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open_todo(&opened, tx))
     });
+    let line = row().w_full().min_h(48.0).items_start().pl(set_in);
+    if entering(s, &Entry::Reword(key.clone()), depth) {
+        let line = line.child(circle_box(k).child(circle(todo.done, k)));
+        let line = field(s, line, "To-do", k);
+        return match notes {
+            Some(notes) => col().w_full().child(line).child(notes.pl(set_in + 50.0)),
+            None => line,
+        };
+    }
+    let ink = if todo.done { c.text_faint } else { c.text_base };
+    let words = worded(&space, &todo.words(), k.ty.body, ink, todo.done, k).wrap_anywhere();
     let mut words = col()
         .key(format!("{on}words/{key}"))
-        .grow(1.0)
+        .w_full()
         .min_w(0.0)
-        .min_h(48.0)
+        .min_h(if notes.is_some() { 0.0 } else { 48.0 })
         .justify_center()
-        .py(10.0)
+        .pt(if notes.is_some() { 13.0 } else { 10.0 })
+        .pb(if notes.is_some() { 2.0 } else { 10.0 })
         .pr(MARGIN)
         .child(words);
     let mut tick = circle_box(k)
@@ -3271,17 +4558,154 @@ fn todo_row(s: &State, todo: &Todo, label: Option<El>, root: bool, k: &Kit) -> E
                 s.begin(Entry::Reword(reworded.key()), tx);
             });
     }
+    let words = col().grow(1.0).min_w(0.0).child(words).children(notes);
     line.child(tick).child(words)
 }
 
 /// The row a new to-do is typed in, where it will go.
-fn new_todo_row(s: &State, k: &Kit) -> El {
+fn new_todo_row(s: &State, level: usize, k: &Kit) -> El {
     let line = row()
         .w_full()
         .min_h(48.0)
         .items_start()
+        .pl(SET_IN * level as f32)
         .child(circle_box(k).child(circle(false, k)));
     field(s, line, "Add a to-do", k)
+}
+
+/// Puts that row in a list: under the to-do with the key `over`, or last.
+fn put_new(s: &State, rows: &mut Vec<Row>, over: Option<&str>, k: &Kit) {
+    let row = |level| Row {
+        key: None,
+        level,
+        el: Some(new_todo_row(s, level, k)),
+    };
+    if !over.is_some_and(|over| put_under(rows, over, row)) {
+        rows.push(row(0));
+    }
+}
+
+/// A to-do on a screen of its own: its words, its notes and what's under it.
+fn details(s: &State, key: &str, depth: usize, k: &Kit) -> El {
+    let Some(todo) = s.todo(key).filter(|t| !t.deleted) else {
+        return scroll("details-scroll", note("This to-do isn't here any more.", k));
+    };
+    let c = &k.c;
+    let space = s.space_of(&todo);
+    let editable = s.can_edit(&space);
+    let shape = Shape {
+        depth,
+        on: "details/",
+        level: 0,
+        notes: Notes::Hidden,
+    };
+    let quiet = |key: &'static str, label: &'static str, entry: Entry| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w_full()
+            .min_h(48.0)
+            .px(MARGIN)
+            .gap(10.0)
+            .items_center()
+            .press_fill(c.pressed)
+            .on_press({
+                let todo = todo.clone();
+                move |s: &mut State, tx: &mut Tx| {
+                    s.hold(&todo);
+                    s.begin(entry.clone(), tx);
+                }
+            })
+    };
+    let entry = Entry::Notes(key.to_owned());
+    let notes = if entering(s, &entry, depth) {
+        let line = row().w_full().min_h(96.0).items_start().pl(MARGIN);
+        Some(field(s, line, "Add notes or a link", k))
+    } else if let Some(notes) = &todo.notes {
+        let words = worded(&space, notes, k.ty.body, c.text_base, false, k).wrap_anywhere();
+        let body = if editable {
+            quiet("details/notes", "Edit notes", entry)
+        } else {
+            row().w_full().px(MARGIN)
+        };
+        Some(body.py(13.0).child(words.grow(1.0).min_w(0.0)))
+    } else {
+        editable.then(|| {
+            let hint = text("Add notes or a link")
+                .font(k.ty.body)
+                .color(c.text_muted);
+            quiet("details/notes", "Add notes or a link", entry).child(hint)
+        })
+    };
+
+    let all = s.around(|t| t.beside(&todo));
+    let mut rows: Vec<Row> = Vec::new();
+    if let Some(i) = all.iter().position(|t| t.key() == key) {
+        let below = under(&all, i);
+        let shown = |t: &Todo| !t.deleted;
+        let mine: Vec<bool> = (0..all.len())
+            .map(|j| below.contains(&j) && shown(&all[j]))
+            .collect();
+        rows.extend(tree(&all, &mine).into_iter().map(|(level, j)| Row {
+            key: Some(all[j].key()),
+            level,
+            el: Some(todo_row(
+                s,
+                &all[j],
+                Shape {
+                    notes: Notes::Line,
+                    ..shape.set_in(level)
+                },
+                k,
+            )),
+        }));
+    }
+    let room = editable && todo.level < 3;
+    match adding(s, todo.topic.as_ref(), depth) {
+        Some(over) => put_new(s, &mut rows, over, k),
+        None if room => {
+            let entry = Entry::Add(todo.topic.clone(), Some(key.to_owned()));
+            // In line with the circles and words above it.
+            let plus = rune::icon(&glyphs::PLUS, 18.0).color(c.text_muted);
+            let add = quiet("details/add", "Add a sub-to-do", entry)
+                .gap(12.0)
+                .child(row().w(22.0).center().child(plus))
+                .child(text("Add a sub-to-do").font(k.ty.body).color(c.text_muted));
+            rows.push(Row {
+                el: Some(add),
+                ..Row::default()
+            });
+        }
+        None => {}
+    }
+    let rows: Vec<El> = rows.into_iter().filter_map(|r| r.el).collect();
+    let mut body = col()
+        .w_full()
+        .pt(12.0)
+        .pb(24.0)
+        .child(card(vec![todo_row(s, &todo, shape, k)], k));
+    if let Some(notes) = notes {
+        body = body
+            .child(heading("Notes", MARGIN, k))
+            .child(card(vec![notes], k));
+    }
+    if !rows.is_empty() {
+        body = body
+            .child(heading("Sub-to-dos", MARGIN, k))
+            .child(card(rows, k));
+    }
+    if s.can_bring_back(&todo) {
+        body = body.child(
+            Button::new("Bring back")
+                .on_press(State::bring_back)
+                .build(k)
+                .key("details/bring-back")
+                .mt(16.0)
+                .mx(MARGIN),
+        );
+    }
+    scroll("details-scroll", body)
 }
 
 /// The chat: what needs the person, the conversation with the newest last, and
@@ -3804,6 +5228,10 @@ fn todos_on(s: &State, space: &str, page: &Page) -> (Vec<Option<Todo>>, Vec<Todo
         .map(|t| Todo {
             id: t.id.clone(),
             text: t.text.clone(),
+            marks: Some(t.marks.clone()),
+            notes: t.notes.clone(),
+            under: t.parent.clone(),
+            level: t.level,
             topic: topic.clone(),
             done: t.checked,
             at: Some(at.clone()),
@@ -3837,28 +5265,36 @@ fn todos_on(s: &State, space: &str, page: &Page) -> (Vec<Option<Todo>>, Vec<Todo
     (own, new)
 }
 
-fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
+fn page_view(s: &State, space: &str, id: &str, depth: usize, k: &Kit) -> El {
     let page = match s.opened.get(id) {
         None | Some(Load::Loading) => return scroll("page-scroll", note("Loading…", k)),
         Some(Load::Failed(error)) => return scroll("page-scroll", note(error, k)),
         Some(Load::Ready(page)) => page,
     };
     let editable = s.can_edit(space);
-    let entry = Entry::Add(s.topic_of(space, id));
+    let topic = s.topic_of(space, id);
+    let entry = Entry::Add(topic.clone(), None);
     let (own, new) = todos_on(s, space, page);
     let shown = s.shown(id).unwrap_or_else(|| page.clone());
     let parts = doc::parts(&shown);
     // A server that doesn't say what the page's to-dos are leaves them to read.
-    let tasks: usize = parts.iter().map(|p| doc::tasks(&p.markdown).len()).sum();
+    let is_todo = |p: &doc::Part| p.block.is_some_and(|i| shown.blocks[i].kind() == "todo");
+    let tasks: usize = parts
+        .iter()
+        .map(|p| match is_todo(p) {
+            true => 1,
+            false => doc::tasks(&p.markdown).len(),
+        })
+        .sum();
     let known = own.len() == tasks;
     let set_in = |indent: usize| 8.0 * indent.min(10) as f32;
     // The text being typed on this page.
     let mut typing = match &s.field {
         Some(Field {
             entry: Entry::Text(spot),
-            root: false,
+            depth: on,
             ..
-        }) if spot.page == id => Some(spot),
+        }) if spot.page == id && *on == depth => Some(spot),
         _ => None,
     };
     let text_field = |indent: usize| {
@@ -3866,29 +5302,65 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
         field(s, line, "Text", k)
     };
 
-    let mut more: Vec<El> = new.iter().map(|t| todo_row(s, t, None, false, k)).collect();
-    if entering(s, &entry, false) {
-        more.push(new_todo_row(s, k));
-    }
+    let shape = Shape {
+        depth,
+        on: "page/",
+        level: 0,
+        notes: Notes::Full,
+    };
+    let todo_at = |todo: &Todo, notes: Notes| Row {
+        key: Some(todo.key()),
+        level: usize::from(todo.level),
+        el: Some(todo_row(
+            s,
+            todo,
+            Shape {
+                notes,
+                ..shape.set_in(usize::from(todo.level))
+            },
+            k,
+        )),
+    };
+    let adding = adding(s, topic.as_ref(), depth);
     let mut body = col().w_full().pt(8.0).pb(24.0);
     if let Some(banner) = banner(s, k) {
         body = body.child(banner.mt(8.0));
     } else if let Some(error) = &s.pages_error {
         body = body.child(note(error, k).key("error").color(k.c.text_base));
     }
-    if parts.is_empty() && more.is_empty() && typing.is_none() {
+    if parts.is_empty() && new.is_empty() && adding.is_none() && typing.is_none() {
         body = body.child(note("Nothing on this page yet.", k));
     }
-    // What's on the page, and whether each has to-dos.
-    let mut rows: Vec<(bool, Option<El>)> = Vec::new();
+    let other = |el: El| Row {
+        el: Some(el),
+        ..Row::default()
+    };
+    let mut rows: Vec<Row> = Vec::new();
+    // The last with a to-do in it.
+    let mut last = None;
     let mut n = 0;
     for part in parts {
         if let Some(i) = part.block {
             let block = &shown.blocks[i];
+            if block.kind() == "todo" {
+                if known {
+                    rows.push(
+                        own[n]
+                            .as_ref()
+                            .map_or_else(Row::default, |t| todo_at(t, Notes::Full)),
+                    );
+                } else {
+                    let text = page_text(s, space, part.markdown, n, &own, false, k);
+                    rows.push(other(text.px(MARGIN).py(8.0)));
+                }
+                last = Some(rows.len());
+                n += 1;
+                continue;
+            }
             let open = typing.and_then(|spot| spot.was.as_ref());
             if open.is_some_and(|was| was.id == block.id) {
                 typing = None;
-                rows.push((false, Some(text_field(part.indent))));
+                rows.push(other(text_field(part.indent)));
                 continue;
             }
             let words = page_text(s, space, part.markdown, n, &own, false, k);
@@ -3918,24 +5390,20 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
                         s.begin(Entry::Text(spot.clone()), tx)
                     });
             }
-            rows.push((false, Some(line)));
+            rows.push(other(line));
             continue;
         }
         let tasks = doc::tasks(&part.markdown);
         for piece in doc::pieces(&part.markdown, if known { &tasks } else { &[] }) {
             match piece {
-                doc::Piece::Task {
-                    n: at,
-                    indent,
-                    words,
-                } => {
-                    let row = own[n + at].as_ref().map(|todo| {
-                        // Its formatting shows until it's reworded here.
-                        let label = (words != todo.text && todo.said.is_none())
-                            .then(|| formatted(space, &words, todo.done, k));
-                        todo_row(s, todo, label, false, k).pl(set_in(indent))
+                doc::Piece::Task { n: at, .. } => {
+                    // Notes in Markdown are on the page already, below.
+                    let row = own[n + at].as_ref().map(|todo| match todo.noted {
+                        Some(_) => todo_at(todo, Notes::Full),
+                        None => todo_at(todo, Notes::Hidden),
                     });
-                    rows.push((true, row));
+                    rows.push(row.unwrap_or_default());
+                    last = Some(rows.len());
                 }
                 doc::Piece::Text {
                     first,
@@ -3946,21 +5414,37 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
                     let ticks = known && editable;
                     let text = page_text(s, space, markdown, n + first, &own, ticks, k);
                     let text = text.pl(MARGIN + set_in(indent)).pr(MARGIN).py(8.0);
-                    rows.push((has, Some(text)));
+                    rows.push(other(text));
+                    if has {
+                        last = Some(rows.len());
+                    }
                 }
             }
         }
         n += tasks.len();
     }
-    // New to-dos go after the last one, which is where the server puts them.
-    let last = rows.iter().rposition(|(todo, _)| *todo);
-    for (i, (_, row)) in rows.into_iter().enumerate() {
-        body = body.children(row);
-        if Some(i) == last {
-            body = body.children(std::mem::take(&mut more));
+    // New to-dos go last under theirs, or after the last one on the page, which
+    // is where the server puts them.
+    let mut end = last.unwrap_or(rows.len());
+    for todo in &new {
+        let over = own
+            .iter()
+            .flatten()
+            .chain(&new)
+            .find(|t| todo.under.as_ref().is_some_and(|id| t.is(id)) && t.beside(todo));
+        let row = |_| todo_at(todo, Notes::Full);
+        if !over.is_some_and(|over| put_under(&mut rows, &over.key(), row)) {
+            rows.insert(end, todo_at(todo, Notes::Full));
+        }
+        end += 1;
+    }
+    if let Some(over) = adding {
+        let row = |level| other(new_todo_row(s, level, k));
+        if !over.is_some_and(|over| put_under(&mut rows, over, row)) {
+            rows.insert(end, other(new_todo_row(s, 0, k)));
         }
     }
-    body = body.children(more);
+    body = body.children(rows.into_iter().filter_map(|r| r.el));
     // New text, or a block that went while it was being changed.
     if typing.is_some() {
         body = body.child(text_field(0));
@@ -4021,20 +5505,6 @@ fn open_link(s: &mut State, space: &str, url: &str, tx: &mut Tx) {
         // A link the phone can't open does nothing.
         None => drop(tx.open_url(url)),
     }
-}
-
-/// A to-do's words with their formatting and links.
-fn formatted(space: &str, words: &str, done: bool, k: &Kit) -> El {
-    let mut k = k.clone();
-    let mut source = words.to_owned();
-    if done {
-        k.c.text_base = k.c.text_faint;
-        source = format!("~~{words}~~");
-    }
-    let space = space.to_owned();
-    Markdown::new(source)
-        .on_link_tx(move |s: &mut State, url: &str, tx: &mut Tx| open_link(s, &space, url, tx))
-        .render(&MarkdownStyle::from_kit(&k))
 }
 
 /// Part of a page that isn't a to-do on a line of its own. The to-dos it does
@@ -4173,6 +5643,61 @@ fn sample_session(s: &mut State, api: Arc<Api>) {
     s.received_personal(0, Ok(api::Personal::default()));
 }
 
+/// To-dos under others, with notes and links.
+fn sample_nested(s: &mut State) {
+    sample(s);
+    let garden = s.store.todos[2].topic.clone();
+    let words = |text: &str, link: Option<(&str, serde_json::Value)>| {
+        let marks = link.map(|(on, mut mark)| {
+            let from = text.find(on).unwrap_or(0);
+            mark["from"] = from.into();
+            mark["to"] = (from + on.len()).into();
+            mark
+        });
+        Text {
+            text: text.into(),
+            marks: marks.into_iter().collect(),
+        }
+    };
+    let beds = serde_json::json!({ "type": "page", "page": "pg_beds" });
+    s.store.todos.retain(|t| t.topic.is_none());
+    for (id, text, under, level, done, notes) in [
+        ("p", "Build the second bed", None, 0, true, None),
+        (
+            "q",
+            "Order soil like https://soil.example/mixes/veg",
+            Some("p"),
+            1,
+            false,
+            Some(words(
+                "Same mix as the first bed: see Raised beds.\nThey only deliver on Saturdays, and need two days' notice.",
+                Some(("Raised beds", beds)),
+            )),
+        ),
+        ("r", "Measure the bed", Some("q"), 2, false, None),
+        ("t", "Ask Sam for the trailer", Some("q"), 2, false, None),
+        (
+            "u",
+            "Prune the lemon tree",
+            None,
+            0,
+            false,
+            Some(words("After the last frost", None)),
+        ),
+    ] {
+        s.store.todos.push(Todo {
+            id: id.into(),
+            text: text.into(),
+            notes,
+            under: under.map(String::from),
+            level,
+            topic: garden.clone(),
+            done,
+            ..Todo::default()
+        });
+    }
+}
+
 fn sample_asks(s: &mut State) {
     sample(s);
     s.tab = Tab::Ask;
@@ -4271,6 +5796,7 @@ fn sample_page(s: &mut State) {
                 id: b.id.clone(),
                 text: b.text.clone(),
                 checked: b.rest.get("checked").is_some(),
+                level: b.rest.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u8,
                 ..Default::default()
             })
             .collect(),
@@ -4290,6 +5816,29 @@ pub fn run() {
         poll: Some(poll),
         scenes: &[
             ("todos", sample),
+            ("nested", sample_nested),
+            ("details", |s| {
+                sample_nested(s);
+                sample_session(s, Arc::new(Api::unreachable()));
+                for t in &mut s.store.todos {
+                    if let Some(topic) = &t.topic {
+                        t.name = Some(t.key());
+                        t.at = Some(Place {
+                            space: topic.space.clone(),
+                            page: topic.page.clone(),
+                        });
+                        t.checked = t.done;
+                    }
+                }
+                drop(s.todos.push(Screen::Todo("q".into())));
+                s.todos.settle();
+            }),
+            ("recover", |s| {
+                sample(s);
+                sample_session(s, Arc::new(Api::unreachable()));
+                s.refused = s.topic_of("sp_team", "pg_releases");
+                s.recovering = true;
+            }),
             ("empty", |s| s.session = Session::SignedOut),
             ("topics", |s| {
                 sample(s);
@@ -4488,6 +6037,11 @@ mod tests {
         store.take_queue(&None);
         assert_eq!(store.asks[0].id, "a");
         assert_eq!(store.todos[0].id, "t");
+        store.todos[0].under = Some("p".into());
+        let mut parent = on("pg_todos", "p", "Shopping", false);
+        parent.topic = None;
+        assert!(!parent.waiting());
+        store.todos.push(parent);
         store.switch(None);
         let mut store: Store =
             serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
@@ -4502,6 +6056,7 @@ mod tests {
         store.switch(alice);
         assert_eq!(store.asks[0].id, "a");
         assert_eq!(store.todos[0].id, "t");
+        assert_eq!(over(&store.todos, 0), Some(1));
     }
 
     #[test]
@@ -4511,7 +6066,14 @@ mod tests {
         s.path = Some(path.clone());
         let api = Arc::new(Api::unreachable());
         s.session = Session::SignedIn(api.clone());
-        s.add_to("Milk", None);
+        s.add_to(
+            Text {
+                text: "Milk".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
         s.ask = TextEdit::new("Eggs");
         s.ask();
         assert!(!s.asking && !s.syncing);
@@ -5104,7 +6666,7 @@ mod tests {
         s.verified = false;
         let kept = s.kept_page("pg_garden").expect("kept");
         assert_eq!(kept.blocks, page.blocks);
-        assert_eq!(kept.todos[0].rest["notes"]["text"], "Deep");
+        assert_eq!(kept.todos[0].notes.as_ref().unwrap().text, "Deep");
         let mut rt = runtime(s);
         tap(&mut rt, "page/pg_garden");
         assert_eq!(says(&rt.state), left);
@@ -5210,6 +6772,100 @@ mod tests {
     }
 
     #[test]
+    fn words_for_a_page_out_of_reach_move_to_one_of_your_own() {
+        let path = scratch("rescue");
+        let mut s = init();
+        sample(&mut s);
+        s.path = Some(path.clone());
+        let page = |id: &str, title: &str| -> Page {
+            let para = |id: &str, text: &str| serde_json::json!({ "id": id, "rev": 1, "type": "paragraph", "text": text });
+            serde_json::from_value(serde_json::json!({
+                "id": id, "path": "p", "title": title, "updatedAt": "1", "format": "rich",
+                "blocks": [para("a", "One"), para("b", "Two"), para("c", "Three")],
+            }))
+            .unwrap()
+        };
+        s.put_page(page("pg_releases", "Releases"));
+        s.put_page(page("pg_garden", "Garden"));
+        let write = |s: &mut State, space: &str, page: &str, block: usize, text: &str| {
+            let was = s.shown(page).unwrap().blocks[block].clone();
+            let mut edit = doc::block_editor(Some(&was), true);
+            if text.is_empty() {
+                edit = TextEdit::default();
+            } else {
+                edit.insert(text);
+            }
+            let spot = Spot {
+                space: space.into(),
+                page: page.into(),
+                was: Some(was),
+                after: None,
+            };
+            s.write(&spot, &edit).unwrap();
+        };
+        // The last first, one deleted, and one on a page that still works.
+        write(&mut s, "sp_team", "pg_releases", 2, "!");
+        write(&mut s, "sp_team", "pg_releases", 0, "!");
+        write(&mut s, "sp_team", "pg_releases", 1, "");
+        write(&mut s, "sp_personal", "pg_garden", 0, "!");
+        sample_session(&mut s, Arc::new(Api::unreachable()));
+        s.notice = None;
+        let refuse = |s: &mut State, page: &str| {
+            let refused = Synced {
+                refused: vec![page.into()],
+                error: Some(api::Error::Refused("A viewer.".into())),
+                ..Synced::default()
+            };
+            s.synced(refused);
+        };
+        let waiting = |s: &State, page: &str| -> Vec<String> {
+            let here = s.store.texts.iter().filter(|c| c.page == page);
+            here.map(|c| c.now.as_ref().unwrap().text.clone()).collect()
+        };
+        refuse(&mut s, "pg_releases");
+        assert!(s.store.made.is_empty());
+        let mut rt = runtime(s);
+        tap(&mut rt, "banner/review");
+        tap(&mut rt, "stay");
+        assert!(rt.state.store.made.is_empty());
+        tap(&mut rt, "banner/review");
+        tap(&mut rt, "confirm");
+        let mut s = rt.state;
+        let made = s.store.made[0].clone();
+        assert_eq!(
+            (&*made.space, &*made.page.title),
+            ("sp_personal", "Unsent from Releases")
+        );
+        assert_eq!(waiting(&s, &made.page.id), ["One!", "Three!"]);
+        assert!(waiting(&s, "pg_releases").is_empty());
+        assert_eq!(waiting(&s, "pg_garden"), ["One!"]);
+        assert_eq!(
+            s.notice.as_ref().unwrap().text,
+            "Moved to “Unsent from Releases”"
+        );
+        // Below what's on the new page, in order, and kept over a restart.
+        let kept = Store::load(&path).expect("reads").texts;
+        let mut there = page("pg_new", "Unsent from Releases");
+        let of = kept.iter().filter(|c| c.page == made.page.id);
+        assert!(!pending::plan(&mut there, of).clashed);
+        let texts: Vec<&str> = there.blocks.iter().map(|b| &*b.text).collect();
+        assert_eq!(texts, ["One", "Two", "Three", "One!", "Three!"]);
+
+        // More from the same page joins them.
+        s.synced(Synced::default());
+        write(&mut s, "sp_team", "pg_releases", 1, "?");
+        refuse(&mut s, "pg_releases");
+        assert_eq!(waiting(&s, "pg_releases"), ["Two?"]);
+        s.rescue();
+        assert_eq!(s.store.made.len(), 1);
+        assert_eq!(waiting(&s, &made.page.id), ["One!", "Three!", "Two?"]);
+        // What's refused on their own page has nowhere better to go.
+        refuse(&mut s, "pg_garden");
+        assert_eq!((s.store.made.len(), waiting(&s, "pg_garden").len()), (1, 1));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
     fn a_tick_the_server_turned_down_comes_undone() {
         let mut todo = on("pg_a", "a", "Old words", false);
         todo.done = true;
@@ -5226,5 +6882,324 @@ mod tests {
         );
         assert_eq!(texts(&todos), [("New words", false)]);
         assert!(!todos[0].waiting());
+    }
+
+    /// A to-do on the page `pg`, under another.
+    fn below(id: &str, text: &str, over: &str, level: u8) -> Todo {
+        Todo {
+            under: Some(over.into()),
+            level,
+            ..on("pg", id, text, false)
+        }
+    }
+
+    #[test]
+    fn ticking_or_deleting_one_takes_what_is_under_it_and_undo_brings_that_back() {
+        let path = scratch("family");
+        let mut s = init();
+        s.path = Some(path.clone());
+        s.store.todos = vec![
+            on("pg", "a", "Podcast", false),
+            below("b", "Name", "a", 1),
+            below("c", "Mic", "b", 2),
+            Todo {
+                done: true,
+                checked: true,
+                ..below("d", "Logo", "a", 1)
+            },
+            on("pg", "e", "Other", false),
+            // The same ID on another page isn't under it.
+            on("pg2", "b", "Elsewhere", false),
+        ];
+        let done = |s: &State| -> Vec<bool> { s.store.todos.iter().map(|t| t.done).collect() };
+        s.toggle("pg/a");
+        assert_eq!(done(&s), [true, true, true, true, false, false]);
+        s.take_back();
+        // The one that was finished before stays so.
+        assert_eq!(done(&s), [false, false, false, true, false, false]);
+        s.delete("pg/b");
+        let gone = |s: &State| -> Vec<bool> { s.store.todos.iter().map(|t| t.deleted).collect() };
+        assert_eq!(gone(&s), [false, true, true, false, false, false]);
+        s.take_back();
+        assert!(!gone(&s).contains(&true));
+        // A finished one stays while one under it is open.
+        s.toggle("pg/c");
+        s.change("pg/a", |t| {
+            (t.done, t.checked, t.lingers) = (true, true, false)
+        });
+        s.store.todos[2].checked = true;
+        s.store.todos[2].changed = false;
+        s.notice = None;
+        s.tidy();
+        let left: Vec<&str> = s.store.todos.iter().map(|t| &*t.text).collect();
+        assert_eq!(left, ["Podcast", "Name", "Other", "Elsewhere"]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn notes_and_moves_wait_through_a_sync_that_gives_their_page_new_ids() {
+        let say = |text: &str| {
+            Some(Text {
+                text: text.into(),
+                marks: vec![],
+            })
+        };
+        // Read from a Markdown page, then changed here while it was made rich.
+        let mut todos = vec![
+            on("pg", "x.0", "Podcast", false),
+            on("pg", "x.1", "Name", false),
+            on("pg", "x.2", "Mic", false),
+        ];
+        todos[1].notes = say("Ask Sam");
+        todos[1].noted = Some(String::new());
+        todos[2].under = Some("x.1".into());
+        todos[2].level = 1;
+        todos[2].moved = true;
+        todos.push(Todo {
+            id: "newnewnewnew".into(),
+            text: "Cable".into(),
+            under: Some("x.2".into()),
+            level: 2,
+            ..Todo::default()
+        });
+        todos[3].topic = None;
+        let list = vec![
+            on("pg", "x", "Podcast", false),
+            on("pg", "n1", "Name", false),
+            on("pg", "n2", "Mic", false),
+            below("n3", "Stand", "n2", 1),
+        ];
+        let change = move_of(&todos, &list, &pair(&todos, &list), (2, 2));
+        assert_eq!((change.parent, change.level), (Some("n1"), None));
+        let mut merged = todos.clone();
+        let read = Synced {
+            list: Some(list),
+            ..Synced::default()
+        };
+        merge(&mut merged, read);
+        let places: Vec<(&str, Option<&str>, u8)> = merged
+            .iter()
+            .map(|t| (&*t.text, t.under.as_deref(), t.level))
+            .collect();
+        let expected = [
+            ("Podcast", None, 0),
+            ("Name", None, 0),
+            ("Mic", Some("n1"), 1),
+            ("Stand", Some("n2"), 2),
+            ("Cable", Some("n2"), 2),
+        ];
+        assert_eq!(places, expected);
+        assert_eq!(merged[1].notes, say("Ask Sam"));
+        let waiting: Vec<bool> = merged.iter().map(Todo::waiting).collect();
+        assert_eq!(waiting, [false, true, true, false, true]);
+    }
+
+    #[test]
+    fn notes_typed_while_the_first_were_being_sent_follow_from_those() {
+        let notes = |text: &str| {
+            Some(Text {
+                text: text.into(),
+                marks: vec![],
+            })
+        };
+        let mut sent = on("pg", "a", "Name", false);
+        sent.notes = notes("One");
+        sent.noted = Some("Nought".into());
+        let mut todos = vec![sent.clone()];
+        todos[0].notes = notes("One, two");
+        let mut there = on("pg", "a", "Name, reworded elsewhere", false);
+        there.notes = notes("One");
+        let took = Synced {
+            settled: vec![sent],
+            list: Some(vec![there]),
+            ..Synced::default()
+        };
+        merge(&mut todos, took);
+        assert_eq!(todos[0].text, "Name, reworded elsewhere");
+        assert_eq!(todos[0].notes, notes("One, two"));
+        assert_eq!(todos[0].noted.as_deref(), Some("One"));
+    }
+
+    #[test]
+    fn to_dos_go_under_others_from_the_list_and_from_details() {
+        let path = scratch("nest");
+        let mut s = init();
+        sample_nested(&mut s);
+        s.path = Some(path.clone());
+        let mut rt = runtime(s);
+        let places = |rt: &Runtime<State>| -> Vec<(String, Option<String>, u8)> {
+            let all = rt.state.store.todos.iter().filter(|t| t.topic.is_some());
+            all.map(|t| (t.text.clone(), t.under.clone(), t.level))
+                .filter(|(text, ..)| !text.starts_with("Order"))
+                .collect()
+        };
+        let at = |text: &str, under: Option<&str>, level| {
+            (text.to_owned(), under.map(String::from), level)
+        };
+        let before = places(&rt);
+        // In goes under the one above at the same level, and out undoes it.
+        tap(&mut rt, "words/u");
+        let moved = |rt: &Runtime<State>| {
+            let todo = rt.state.store.todos.iter().find(|t| t.id == "u").unwrap();
+            (todo.under.clone(), todo.level)
+        };
+        tap(&mut rt, "field/out");
+        assert_eq!(moved(&rt), (None, 0), "it's as far out as it goes");
+        tap(&mut rt, "field/in");
+        assert_eq!(moved(&rt), (Some("p".into()), 1));
+        tap(&mut rt, "field/in");
+        assert_eq!(moved(&rt), (Some("q".into()), 2));
+        tap(&mut rt, "field/out");
+        tap(&mut rt, "field/out");
+        assert_eq!(places(&rt), before);
+        // What's typed meanwhile isn't lost.
+        type_in(&mut rt, " hard");
+        tap(&mut rt, "field/in");
+        enter(&mut rt);
+        let last = places(&rt).pop().unwrap();
+        assert_eq!(last, at("Prune the lemon tree hard", Some("p"), 1));
+
+        // A new one can go under another before it's saved.
+        tap(&mut rt, "add/pg_garden");
+        type_in(&mut rt, "Sharpen the saw");
+        tap(&mut rt, "field/in");
+        enter(&mut rt);
+        type_in(&mut rt, "Oil it");
+        enter(&mut rt);
+        enter(&mut rt);
+        let new: Vec<_> = places(&rt).into_iter().rev().take(2).collect();
+        let under = |text| at(text, Some("p"), 1);
+        assert_eq!(new, [under("Oil it"), under("Sharpen the saw")]);
+
+        // From its own screen, and the screen under it doesn't take the field.
+        tap(&mut rt, "words/q");
+        tap(&mut rt, "field/details");
+        tap(&mut rt, "details/add");
+        type_in(&mut rt, "Ring them");
+        enter(&mut rt);
+        enter(&mut rt);
+        let last = places(&rt).pop().unwrap();
+        assert_eq!(last, at("Ring them", Some("q"), 2));
+        // Deleting it there goes back, and takes what's under it.
+        tap(&mut rt, "details/words/q");
+        assert!(rt.find("field/in").is_none());
+        tap(&mut rt, "field/delete");
+        assert!(rt.state.todos.top() == &Screen::Todos);
+        let gone = rt.state.store.todos.iter().filter(|t| t.deleted).count();
+        assert_eq!(gone, 4);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn notes_and_links_are_typed_shown_and_opened() {
+        let path = scratch("notes");
+        let mut s = init();
+        sample_nested(&mut s);
+        s.path = Some(path.clone());
+        sample_session(&mut s, Arc::new(Api::unreachable()));
+        let mut rt = runtime(s);
+        let todo = |rt: &Runtime<State>, id: &str| -> Todo {
+            let found = rt.state.store.todos.iter().find(|t| t.id == id);
+            found.unwrap().clone()
+        };
+        // An address opens from the list, and doesn't open the to-do.
+        let soil = "https://soil.example/mixes/veg";
+        tap(&mut rt, soil);
+        assert_eq!(rt.take_url_requests(), [soil]);
+        assert!(rt.state.field.is_none());
+
+        // The notes' line opens all of it, where Return adds a line.
+        tap(&mut rt, "notes/u");
+        assert!(rt.state.todos.top() == &Screen::Todo("u".into()));
+        tap(&mut rt, "details/notes");
+        enter(&mut rt);
+        type_in(&mut rt, "see pruning.example/lemon or ask");
+        tap(&mut rt, "field/done");
+        let notes = todo(&rt, "u").notes.unwrap();
+        let lines = "After the last frost\nsee pruning.example/lemon or ask";
+        assert_eq!(notes.text, lines);
+        assert!(notes.marks.is_empty(), "an address is only drawn as a link");
+        assert_eq!(
+            todo(&rt, "u").noted.as_deref(),
+            Some("After the last frost")
+        );
+
+        // Link takes an address for what's selected, or a page by its name.
+        let typed = |rt: &mut Runtime<State>, on: &str, to: &str| {
+            tap(rt, "details/notes");
+            let edit = &mut rt.state.field.as_mut().unwrap().edit;
+            let from = edit.text.find(on).unwrap();
+            edit.set_selection(from, from + on.len());
+            tap(rt, "field/link");
+            type_in(rt, to);
+            enter(rt);
+            tap(rt, "field/done");
+        };
+        typed(&mut rt, "last frost", "frost.example");
+        typed(&mut rt, "ask", "gard");
+        let marks = todo(&rt, "u").notes.unwrap().marks;
+        let targets: Vec<_> = (marks.iter())
+            .map(|m| (m["type"].as_str(), m["url"].as_str().or(m["page"].as_str())))
+            .collect();
+        let expected = [
+            (Some("link"), Some("https://frost.example")),
+            (Some("page"), Some("pg_garden")),
+        ];
+        assert_eq!(targets, expected);
+        assert_eq!(todo(&rt, "u").notes.unwrap().text, lines);
+        tap(&mut rt, "notes:pg_garden");
+        let page = Screen::Page {
+            space: "sp_personal".into(),
+            page: "pg_garden".into(),
+        };
+        assert!(rt.state.todos.top() == &page);
+
+        // Cancel leaves the words as they were, and no words removes them.
+        tap(&mut rt, "tab/todos");
+        // What's typed after a link, now or later, isn't part of it.
+        tap(&mut rt, "notes/u");
+        for more in [" or", " else"] {
+            tap(&mut rt, "details/notes");
+            type_in(&mut rt, more);
+            tap(&mut rt, "field/done");
+        }
+        let marks = todo(&rt, "u").notes.unwrap().marks;
+        let end = lines.chars().count();
+        assert_eq!(marks[1]["to"].as_u64(), Some(end as u64));
+        tap(&mut rt, "tab/todos");
+        tap(&mut rt, "https://frost.example");
+        assert_eq!(rt.take_url_requests(), ["https://frost.example"]);
+        tap(&mut rt, "notes/u");
+        tap(&mut rt, "details/notes");
+        tap(&mut rt, "field/link");
+        type_in(&mut rt, "nothing");
+        tap(&mut rt, "link/cancel");
+        assert!(rt.state.field.as_ref().is_some_and(|f| f.link.is_none()));
+        for (to, then) in [("gard", " or "), ("mic.example/sm7", " too")] {
+            tap(&mut rt, "field/link");
+            type_in(&mut rt, to);
+            enter(&mut rt);
+            type_in(&mut rt, then);
+        }
+        let typed = doc::text_of(&rt.state.field.as_ref().unwrap().edit);
+        assert!(
+            typed
+                .text
+                .ends_with("Garden or https://mic.example/sm7 too")
+        );
+        let linked: Vec<_> = (typed.marks.iter().rev().take(1))
+            .map(|m| m["to"].as_u64().unwrap() - m["from"].as_u64().unwrap())
+            .collect();
+        assert_eq!(linked, [6], "only the page's name");
+        let edit = &mut rt.state.field.as_mut().unwrap().edit;
+        edit.set_selection(0, edit.text.len());
+        rt.key(KeyEvent::from(Key::Backspace));
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "field/done");
+        assert_eq!(todo(&rt, "u").notes, None);
+        // It's all there after a restart.
+        let kept = Store::load(&path).expect("reads");
+        assert!(kept.todos.iter().any(|t| t.id == "u" && t.notes.is_none()));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

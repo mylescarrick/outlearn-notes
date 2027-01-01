@@ -389,44 +389,31 @@ impl State {
 
     /// Only rich to-do blocks have stable IDs. Markdown items, including
     /// Markdown embedded on a rich page, have a positional `.n` suffix.
-    pub(super) fn can_bring_back(&self, key: &str, typed: &str) -> bool {
+    pub(super) fn can_bring_back(&self, t: &Todo) -> bool {
         self.api().is_some()
             && self.personal.saving.is_none()
-            // It opens in place of what's being edited.
+            && self.field.is_none()
             && !self.personal.unsaved()
-            && self.store.todos.iter().any(|t| {
-                t.key() == key
-                    && !t.done
-                    && !t.waiting()
-                    && !t.id.contains('.')
-                    && t.text == typed
-                    && t.at.as_ref().is_some_and(|at| {
-                        self.store
-                            .spaces
-                            .iter()
-                            .any(|s| s.space.kind == "personal" && s.space.id == at.space)
-                    })
+            && !t.done
+            && !t.waiting()
+            && !t.id.contains('.')
+            && t.at.as_ref().is_some_and(|at| {
+                self.store
+                    .spaces
+                    .iter()
+                    .any(|s| s.space.kind == "personal" && s.space.id == at.space)
             })
     }
 
     pub(super) fn bring_back(&mut self, tx: &mut Tx) {
-        let Some(Field {
-            entry: Entry::Reword(key),
-            edit,
-            ..
-        }) = &self.field
-        else {
+        let Some(Screen::Todo(key)) = self.screen() else {
             return;
         };
-        if !self.can_bring_back(key, &edit.text) {
-            return;
-        }
-        let Some(t) = self.store.todos.iter().find(|t| t.key() == *key) else {
+        let Some(t) = self.todo(key).filter(|t| self.can_bring_back(t)) else {
             return;
         };
         let Some(at) = &t.at else { return };
         let (page, todo) = (at.page.clone(), t.id.clone());
-        self.field = None;
         tx.blur();
         self.show(Tab::Ask);
         let existing = self
@@ -1340,10 +1327,7 @@ mod tests {
     fn bring_back_requires_a_synced_personal_block() {
         let mut s = init();
         sample_needs(&mut s);
-        let can = |s: &State| {
-            let t = &s.store.todos[0];
-            s.can_bring_back(&t.key(), &t.text)
-        };
+        let can = |s: &State| s.can_bring_back(&s.store.todos[0]);
         assert!(can(&s));
         s.store.todos[0].id = "a.0".into();
         assert!(!can(&s));
