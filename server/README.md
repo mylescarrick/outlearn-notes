@@ -12,6 +12,7 @@ A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 | `src/api.ts` | The macOS and iPhone apps' JSON API under `/mcp/api/`: read `me`, `spaces`, a Space's `pages` and one page; create a page, apply block edits, move it with its subpages or archive and restore it (`PATCH`, `path`, `archived`), and save a version; list, add, change and delete `todos`, with their notes and what's under them; `search` page text. Under `/mcp` so the same OAuth tokens work; as thin as the tools. A block edit with `expect` (the text it was based on) is refused with 409 if the block changed since, and an insert with an `id` the page already has does nothing, so either can be sent again. |
 | `src/assistant.ts` | One `Assistant` Durable Object per user. The Agents SDK's `PiHarness` and Lifecycle jobs share its alarm. Pi uses `ops.ts` in the Personal Space only and records changes for Undo. |
 | `src/followups.ts` | Revision-checked review cards in the Assistant's SQLite. The page owns the task. Only an explicit Done decision ticks it through `ops.ts`. |
+| `src/cards.ts` | Memory suggestions and delegated page reviews. Pi proposes, the user approves, and a Lifecycle job checks the source before and after a review. |
 | `src/codemode.ts` | Read-only Code Mode in a fresh Dynamic Worker with no outbound network or host bindings. Only personal search, page and to-do reads cross the boundary. |
 | `src/ops.ts` | Every operation, with the role check in D1 before it touches a Space. The MCP tools and the JSON API both call these. |
 | `src/space.ts` | The `Space` Durable Object, one per Space: the single writer. Pages live in its SQLite (with FTS5 search), and it commits them to the Space's Artifacts repo in batches. |
@@ -28,16 +29,24 @@ assistant route. Existing grants can still edit notes but must sign in again to 
 MCP grant cannot read requests, edit memory or approve a follow-up. It can still change the underlying
 pages. Roll out the server and clients together and check Dynamic Workers availability on the account.
 
-`GET /mcp/api/assistant` returns the newest 50 requests, open cards, 20 recent closed cards, memory
+`GET /mcp/api/assistant` returns the newest 50 requests, open and 20 recent closed follow-ups, cards, memory
 and the optional Monday brief. POST there with `{id,text}` to start a request; retry with the same
 pair after a lost reply. `POST /mcp/api/assistant/review` accepts `propose`, `save`, `cancel`, `done`,
-`memory` and `weekly`. Stale decisions return 409. Read again before deciding. Only stable rich
-to-do IDs qualify. A change to a draft's source pauses the schedule. Cancellation leaves the task alone.
+`accept`, `dismiss`, `memory` and `weekly`. Stale decisions return 409. Read again before deciding.
+Only stable rich to-do IDs qualify for follow-ups. A change to a draft's source pauses the schedule.
+Cancellation leaves the task alone. Done ticks only that task, even if it now has children.
 
 After 30 minutes idle Pi starts a fresh context. It can recall matching requests across sessions.
-Saving Memory resets that context and limits future recall to newer work. History is retained in the
+Approving a verbatim quote from the request or a personal page adds a line to Memory and starts a
+fresh context. Editing Memory manually also limits future recall to newer requests and retires
+pending suggestions and sources for lines that changed. History is retained in the
 Assistant, separate from the Space's Git history. A weekly brief compares open rich tasks with the
 previous snapshot. Neither the brief nor a scheduled follow-up needs a model call.
+
+Approving a review schedules one Workers AI completion now or at a Sydney date. Only the approved
+question and personal page (up to 20,000 characters) go to it. It has no tools, chat or Memory.
+If the title or Markdown changes before it finishes, Guillam withholds the answer. Cancelling a
+running review discards the result but may not avoid the charge. An interrupted call isn't retried.
 
 Code Mode has a five-second deadline, a 100 ms CPU limit and 12 personal reads per execution.
 The bridge limits aggregate data to 100,000 characters and the answer to 8,000. No writes, approvals,

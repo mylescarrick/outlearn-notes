@@ -12,8 +12,16 @@ proposals, changed sources and due follow-ups. Save a date
 in Sydney time, edit the draft, cancel just the follow-up, or finish the original to-do. On iPhone,
 edit a synced personal rich to-do and choose **Bring back** to propose a follow-up without AI.
 
-**Memory** is private text you control. Saving starts a fresh conversation and stops Guillam looking
-up older answers. Your own history and pages remain. Turn on the weekly brief for a snapshot now
+Ask Guillam to remember a line from your request or a personal page. Check the exact words and
+source, then choose **Save to memory**. Editing **Memory** yourself stops Guillam looking up older
+answers and clears pending suggestions. Your own history and pages remain.
+
+For example, ask “Review my packing list tomorrow at 8am and tell me what’s missing for a hot day.”
+Check the question, page and date before approving. The result appears in **Needs you**. A review
+can read that one personal page but can’t change it. If the page changes during the review,
+ask again. Cancelling a review already in progress discards the answer.
+
+Turn on the weekly brief for a snapshot now
 and at 9am Sydney time each Monday. The server does this work even when the apps are closed.
 
 Pages edit in place in a rich editor (`src/rich.rs`) that offers only what Markdown can say:

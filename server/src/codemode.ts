@@ -59,6 +59,8 @@ function reads(ops: Operations): ResolvedProvider {
                 title: p.title,
                 todo: t.id,
                 text: t.text,
+                parent: t.parent,
+                notes: t.notes?.text,
                 ticked: t.checked,
               })
             }
@@ -84,7 +86,7 @@ export function codeMode(ops: Operations): ToolRegistration[] {
       description: `Compare, filter or count across personal notes in one read-only JavaScript call. No network. Pass an async arrow function, e.g. async () => (await notes.listTodos()).items.map(t => t.page). Return a small JSON value including source page IDs, not console output. Up to ${CALLS} calls total:
 await notes.search(query) → up to 10 {page,title,snippet} matches for all words
 await notes.readPage(page) → {page,title,updated,markdown,truncated} by page ID
-await notes.listTodos(done=false) → {items: [{page,title,todo,text,ticked}],truncated}; true includes completed items`,
+await notes.listTodos(done=false) → {items: [{page,title,todo,text,parent?,notes?,ticked}],truncated}; parent is a to-do ID. true includes completed items`,
       parameters: obj({ code: str({ minLength: 1, maxLength: 6_000 }) }),
       replay: "safe",
       executionMode: "sequential",

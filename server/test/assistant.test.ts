@@ -329,6 +329,8 @@ test("answers link only pages in your own Space, and it can't reach a Team Space
       ["search_notes", { query: "kiama" }],
       ["read_page", { page: secret }],
       ["add_todo", { text: "Leak", page: secret }],
+      ["propose_memory", { page: secret, text: "Kiama" }],
+      ["propose_review", { page: secret, question: "Where is the camp?" }],
     ],
     answer: `See [Shed](notes:${shed}), [Bus](notes:${secret}) and [none](notes:pg_none).`,
   })
@@ -338,6 +340,7 @@ test("answers link only pages in your own Space, and it can't reach a Team Space
     changes: [],
   })
   expect(await todos(team)).toEqual([])
+  expect((await api("GET")).json.cards).toEqual([])
 })
 
 test("requests are private, and one that fails or takes long says so", async () => {
@@ -432,8 +435,21 @@ test("Pi proposes, two devices review once and Done ticks the original", async (
   expect(results.map((r) => r.status).sort()).toEqual([200, 409])
   expect((await api("GET")).json.followups).toEqual([{ ...item, state: "scheduled", revision: 2 }])
   expect(await needsYou()).toEqual([])
-  expect((await decide("done", 2)).json.followups[0].state).toBe("done")
+  // The follow-up doesn't show or authorise completing later sub-tasks.
+  await myles.call("add_todo", {
+    page,
+    parent: todo,
+    parent_expect: "Book the ferry",
+    text: "Check the weather",
+  })
+  // The draft is based on the page we just changed. Reconfirm it first.
+  expect((await decide("done", 2)).status).toBe(409)
+  const [changed] = await needsYou()
+  expect(changed.state).toBe("changed")
+  const [saved] = (await decide("save", changed.revision)).json.followups
+  expect((await decide("done", saved.revision)).json.followups[0].state).toBe("done")
   expect(await todos()).toContainEqual(["Transport", "Book the ferry", true])
+  expect(await todos()).toContainEqual(["Transport", "Check the weather", false])
   expect((await decide("cancel", 2)).status).toBe(409)
 })
 
@@ -458,4 +474,102 @@ test("the weekly snapshot uses only current personal tasks and can be paused", a
     brief: null,
   })
   expect((await weekly(false)).json).toMatchObject({ weekly: false, brief: null })
+})
+
+test("a memory quote needs its owner's approval and a correction retires its source", async () => {
+  const quote = "I travel via Circular Quay."
+  const turn = await ask({ calls: [["propose_memory", { text: quote }]], toolResult: true })
+  const card = JSON.parse(turn.answer)
+  expect(card).toMatchObject({ state: "proposed", kind: "memory", turn: turn.id, text: quote })
+  expect((await ask({ context: true })).answer).not.toContain(quote)
+  const accept = { action: "accept", id: card.id, revision: card.revision }
+  const other = await signIn(origin, "sam@example.com", undefined, true)
+  expect((await api("POST", "/review", accept, other)).status).toBe(409)
+  const saved = (await api("POST", "/review", accept)).json
+  expect(saved.memory).toContain(quote)
+  expect(saved.cards).toContainEqual({ ...card, state: "saved", revision: 2 })
+  expect((await api("POST", "/review", accept)).status).toBe(409)
+  expect((await ask({ context: true })).answer).toContain(quote)
+  const change = { action: "memory", revision: saved.revision, text: "I cycle to work." }
+  expect((await api("POST", "/review", change)).json.cards).toEqual([])
+  expect((await ask({ context: true })).answer).not.toContain(quote)
+})
+
+test("page memory must quote the approved personal source, unchanged", async () => {
+  const text = "My bicycle takes 32 mm tyres."
+  const added = await myles.call("create_page", {
+    space: "personal",
+    title: "Bicycle",
+    path: "bicycle",
+    markdown: text,
+  })
+  const page = added.json.page.id
+  const propose = async (words: string) =>
+    (
+      await ask({
+        calls: [["propose_memory", { page, text: words }]],
+        toolResult: true,
+      })
+    ).answer
+  expect(await propose("My bicycle takes 25 mm tyres.")).toContain("exact words")
+  const first = JSON.parse(await propose(text))
+  const accept = (id: string) => api("POST", "/review", { action: "accept", id, revision: 1 })
+  await myles.call("add_todo", { page, text: "Check the size" })
+  expect((await accept(first.id)).status).toBe(409)
+  expect((await api("GET")).json.memory).not.toContain(text)
+  const second = JSON.parse(await propose(text))
+  const saved = (await accept(second.id)).json
+  expect(saved.memory).toContain(text)
+  expect(saved.cards[0]).toMatchObject({ state: "saved", source: { id: page, title: "Bicycle" } })
+  await api("POST", "/review", {
+    action: "memory",
+    revision: saved.revision,
+    text: "I cycle to work.",
+  })
+})
+
+test("approved reviews run off chat with just the chosen personal page and no tools", async () => {
+  const added = await myles.call("add_todo", { text: "Bring two paddles", topic: "Paddle" })
+  const page = added.json.page.id
+  const question = "What do I need to pack?"
+  const propose = async (due?: string) =>
+    JSON.parse(
+      (
+        await ask({
+          calls: [["propose_review", { page, question, due }]],
+          toolResult: true,
+        })
+      ).answer,
+    )
+  const decide = (card: any, action: string) =>
+    api("POST", "/review", { action, id: card.id, revision: card.revision })
+  const finished = async (id: string) => {
+    for (let i = 0; i < 60; i++) {
+      await Bun.sleep(150)
+      const card = (await api("GET")).json.cards.find((c: any) => c.id === id)
+      if (!["queued", "running"].includes(card.state)) return card
+    }
+    throw new Error("The background review did not finish")
+  }
+  const later = await propose("tomorrow at 10am")
+  expect(later).toMatchObject({ state: "proposed", source: { id: page, title: "Paddle" } })
+  const queued = (await decide(later, "accept")).json.cards[0]
+  expect(queued.state).toBe("queued")
+  expect((await decide(queued, "dismiss")).json.cards).toEqual([])
+  const now = await propose()
+  const results = await Promise.all([decide(now, "accept"), decide(now, "accept")])
+  expect(results.map((r) => r.status).sort()).toEqual([200, 409])
+  const ready = await finished(now.id)
+  expect(ready.state).toBe("ready")
+  const input = JSON.parse(ready.result)
+  expect(input.tools).toBe(0)
+  expect(input.messages.map((m: any) => m.role)).toEqual(["system", "user"])
+  expect(ready.result).toContain("Bring two paddles")
+  expect(ready.result).not.toContain("cycle to work")
+  const old = await propose()
+  await myles.call("add_todo", { page, text: "Bring sunscreen" })
+  expect((await decide(old, "accept")).status).toBe(200)
+  expect((await finished(old.id)).state).toBe("changed")
+  const other = await signIn(origin, "sam@example.com", undefined, true)
+  expect((await api("GET", "", undefined, other)).json.cards).toEqual([])
 })

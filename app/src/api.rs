@@ -125,10 +125,25 @@ pub struct Turn {
 pub struct Personal {
     pub turns: Vec<Request>,
     pub followups: Vec<FollowUp>,
+    #[serde(default)]
+    pub cards: Vec<Card>,
     pub memory: String,
     pub revision: u32,
     pub weekly: bool,
     pub brief: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Card {
+    pub id: String,
+    pub kind: String,
+    pub state: String,
+    pub text: String,
+    pub turn: String,
+    pub revision: u32,
+    pub source: Option<PageRef>,
+    pub result: Option<String>,
+    pub due: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -659,6 +674,11 @@ impl Api {
 
     pub fn memory(&self, revision: u32, text: &str) -> Result<Personal> {
         let body = serde_json::json!({"action":"memory", "revision":revision, "text":text});
+        self.call("assistant/review", Some(("POST", body)))
+    }
+
+    pub fn card(&self, card: &Card, action: &str) -> Result<Personal> {
+        let body = serde_json::json!({"action":action, "revision":card.revision, "id":card.id});
         self.call("assistant/review", Some(("POST", body)))
     }
 

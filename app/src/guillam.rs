@@ -6,7 +6,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, Switch, TextArea, TextInput, glyphs,
 };
 
-use crate::api::{self, Api, FollowUp, Personal, Request, Turn};
+use crate::api::{self, Api, Card, FollowUp, Personal, Request, Turn};
 use crate::{Load, Msg, State};
 
 /// Older requests stay out of the tree until asked for: each keystroke in the
@@ -55,6 +55,7 @@ struct Review {
 
 enum Confirm {
     Cancel(Box<FollowUp>),
+    Dismiss(Box<Card>),
     Forget(u32),
 }
 
@@ -68,6 +69,7 @@ enum Work {
     Done,
     Memory,
     Weekly,
+    Card,
 }
 
 pub(super) enum Reply {
@@ -100,11 +102,20 @@ impl Panel {
         !matches!(self.work, None | Some(Work::Refresh | Work::Watch))
     }
 
-    /// How many follow-ups need the person.
+    /// How many follow-ups, suggestions and page reviews need the person.
     pub fn count(&self) -> usize {
-        self.data
-            .as_ref()
-            .map_or(0, |d| d.followups.iter().filter(|f| needs_you(f)).count())
+        self.data.as_ref().map_or(0, |d| {
+            d.followups.iter().filter(|f| needs_you(f)).count()
+                + d.cards.iter().filter(|c| card_needs_you(c)).count()
+        })
+    }
+
+    /// The memory editor holds words the server doesn't have.
+    fn memory_unsaved(&self) -> bool {
+        match (&self.memory, &self.data) {
+            (Some((_, edit)), Some(d)) => edit.text != d.memory,
+            _ => false,
+        }
     }
 
     /// Opens a follow-up to edit, or goes back to the edits already open.
@@ -131,6 +142,87 @@ impl Panel {
 
 fn needs_you(f: &FollowUp) -> bool {
     matches!(f.state.as_str(), "proposed" | "due" | "changed")
+}
+
+pub(super) fn card_needs_you(c: &Card) -> bool {
+    matches!(
+        c.state.as_str(),
+        "proposed" | "ready" | "changed" | "failed"
+    )
+}
+
+/// A page review that should have news soon. One set for later doesn't yet.
+pub(super) fn card_working(c: &Card) -> bool {
+    c.state == "running" || (c.state == "queued" && c.due.is_none())
+}
+
+/// A suggestion that was saved and is still in memory as it was. Once it's
+/// corrected or removed there, the old words shouldn't show again.
+pub(super) fn card_remembered(c: &Card, memory: &str) -> bool {
+    let words = c.text.trim();
+    c.kind == "memory"
+        && c.state == "saved"
+        && !words.is_empty()
+        && memory.lines().any(|l| l == words)
+}
+
+pub(super) fn card_status(c: &Card) -> String {
+    let due = c.due.as_deref().map(crate::followup_time);
+    let state = match (c.state.as_str(), due) {
+        ("proposed", Some(due)) => format!("Suggested for {due}"),
+        ("proposed", None) => "Suggested".into(),
+        ("queued", Some(due)) => format!("Scheduled for {due}"),
+        ("queued", None) => "Starting soon".into(),
+        ("running", _) => "Reading the page…".into(),
+        ("ready", _) => "Ready".into(),
+        ("changed", _) => "Source changed".into(),
+        ("failed", _) => "Failed".into(),
+        ("saved", _) => "Saved".into(),
+        _ => "Waiting".into(),
+    };
+    let kind = if c.kind == "memory" {
+        "Memory"
+    } else {
+        "Page review"
+    };
+    format!("{kind} · {state}")
+}
+
+/// What approving a suggestion does.
+pub(super) fn card_accept(c: &Card) -> &'static str {
+    match (c.kind.as_str(), &c.due) {
+        ("memory", _) => "Save to memory",
+        (_, Some(_)) => "Schedule review",
+        _ => "Start review",
+    }
+}
+
+pub(super) fn card_dismiss(c: &Card) -> &'static str {
+    match c.state.as_str() {
+        "queued" | "running" => "Cancel review",
+        _ => "Dismiss",
+    }
+}
+
+/// What starting a page review lets happen.
+pub(super) const REVIEW_SCOPE: &str = "Workers AI will read this page once. It can’t change it.";
+
+/// Why a suggestion can't be saved over memory edits still being typed. Saving
+/// those by hand clears every suggestion waiting, so its words would be lost.
+pub(super) const MEMORY_EDITS: &str = "You have unsaved memory edits. Saving them clears this suggestion, so copy it in first if you want it.";
+/// Memory can't change in the middle of an answer.
+pub(super) const STILL_ANSWERING: &str = "You can save this once Guillam finishes answering.";
+
+/// The start of something long, on one line.
+pub(super) fn gist(words: &str) -> String {
+    let words = words.trim();
+    let line = words.lines().next().unwrap_or_default();
+    let short: String = line.chars().take(80).collect();
+    if short.len() < words.len() {
+        format!("{}…", short.trim_end())
+    } else {
+        short
+    }
 }
 
 impl State {
@@ -166,9 +258,14 @@ impl State {
             .data
             .as_ref()
             .and_then(|d| d.turns.iter().find(|r| r.turn.status == "running"));
-        let next = *p
-            .next
-            .get_or_insert(clock + if running.is_some() { 1.0 } else { 30.0 });
+        let wait = if running.is_some() {
+            1.0
+        } else if p.data.iter().flat_map(|d| &d.cards).any(card_working) {
+            5.0
+        } else {
+            30.0
+        };
+        let next = *p.next.get_or_insert(clock + wait);
         if next > clock {
             tx.wake_at(next);
             return false;
@@ -264,6 +361,13 @@ impl State {
         });
     }
 
+    /// Approves (`accept`) or puts away (`dismiss`) a card as it was shown.
+    fn decide_card(&mut self, card: Card, action: &'static str) {
+        self.personal_call(Work::Card, move |api| {
+            api.card(&card, action).map(Reply::Snapshot)
+        });
+    }
+
     fn save_memory(&mut self, revision: u32, value: String) {
         self.personal_call(Work::Memory, move |api| {
             api.memory(revision, &value).map(Reply::Snapshot)
@@ -297,7 +401,14 @@ impl State {
                     p.sent = None;
                     p.out = false;
                 }
-                if work == Work::Memory {
+                // An editor nobody has typed in closes when a suggestion is
+                // added to memory, rather than going stale.
+                let added = work == Work::Card
+                    && !p.memory_unsaved()
+                    && p.memory
+                        .as_ref()
+                        .is_some_and(|(base, _)| *base != data.revision);
+                if work == Work::Memory || added {
                     p.memory = None;
                 }
                 if matches!(work, Work::Decide | Work::Done)
@@ -480,7 +591,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let status = match p.work {
         Some(Work::Refresh) if p.data.is_none() => "Loading…",
         Some(Work::Undo) => "Undoing…",
-        Some(Work::Decide | Work::Done | Work::Memory | Work::Weekly) => "Saving…",
+        Some(Work::Decide | Work::Done | Work::Memory | Work::Weekly | Work::Card) => "Saving…",
         // A request's progress shows under it.
         _ => "",
     };
@@ -822,6 +933,13 @@ fn turn(s: &State, d: &Personal, request: &Request, k: &Kit) -> El {
     {
         item = item.child(followup(s, f, k));
     }
+    for c in d
+        .cards
+        .iter()
+        .filter(|c| c.turn == *id && c.state != "saved")
+    {
+        item = item.child(work_card(s, c, k));
+    }
     item
 }
 
@@ -841,6 +959,7 @@ fn changes(p: &Panel, request: &Request, k: &Kit) -> El {
             ("kept", _) => "Changed since, not undone",
             (_, "tick") => "Ticked",
             (_, "untick") => "Unticked",
+            (_, "notes") => "Added notes",
             (_, "page") => "Created page",
             _ => "Added",
         };
@@ -878,8 +997,9 @@ fn changes(p: &Panel, request: &Request, k: &Kit) -> El {
     card
 }
 
-/// Every follow-up, whichever request made it: those that need the person,
-/// those to come, and the finished ones on request.
+/// Every follow-up, suggestion and page review, however old the request that
+/// made it: those that need the person, those under way or to come, and the
+/// finished follow-ups on request.
 fn followups(s: &State, d: &Personal, k: &Kit) -> El {
     let p = &s.guillam;
     let n = p.count();
@@ -893,6 +1013,9 @@ fn followups(s: &State, d: &Personal, k: &Kit) -> El {
         for f in d.followups.iter().filter(|f| needs_you(f)) {
             needs = needs.child(followup(s, f, k));
         }
+        for c in d.cards.iter().filter(|c| card_needs_you(c)) {
+            needs = needs.child(work_card(s, c, k));
+        }
         body = body.child(needs);
     }
     let scheduled: Vec<_> = d
@@ -900,7 +1023,12 @@ fn followups(s: &State, d: &Personal, k: &Kit) -> El {
         .iter()
         .filter(|f| f.state == "scheduled")
         .collect();
-    if n == 0 && scheduled.is_empty() {
+    let reviews: Vec<_> = d
+        .cards
+        .iter()
+        .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+        .collect();
+    if n == 0 && scheduled.is_empty() && reviews.is_empty() {
         body = body.child(
             col()
                 .w_full()
@@ -928,6 +1056,13 @@ fn followups(s: &State, d: &Personal, k: &Kit) -> El {
                         .key("plan-follow-up"),
                 ),
         );
+    }
+    if !reviews.is_empty() {
+        let mut list = col().w_full().gap(10.).child(heading("Page reviews", k));
+        for c in reviews {
+            list = list.child(work_card(s, c, k));
+        }
+        body = body.child(list);
     }
     if !scheduled.is_empty() {
         let mut list = col().w_full().gap(10.).child(heading("Scheduled", k));
@@ -962,6 +1097,135 @@ fn followups(s: &State, d: &Personal, k: &Kit) -> El {
         }
     }
     body
+}
+
+/// A memory suggestion, shown word for word, or a page review and its result.
+fn work_card(s: &State, c: &Card, k: &Kit) -> El {
+    let p = &s.guillam;
+    let id = &c.id;
+    let memory = c.kind == "memory";
+    let mut card = col()
+        .key(format!("card/{id}"))
+        .w_full()
+        .gap(6.)
+        .padding(12.)
+        .radius(8.)
+        .fill(k.c.bg_base)
+        .border(1., k.c.border_base)
+        .child(if memory {
+            prose(&c.text, k)
+        } else {
+            heading(c.text.clone(), k).selectable(true)
+        })
+        .child(
+            detail(card_status(c), k)
+                .color(if card_needs_you(c) {
+                    k.c.warning.fg
+                } else {
+                    k.c.text_muted
+                })
+                .live_region(LiveRegion::Polite),
+        );
+    if let Some(result) = c.result.as_ref().filter(|r| !r.is_empty()) {
+        card = card.child(if c.state == "ready" {
+            Markdown::new(result.clone()).selectable(true).build(k)
+        } else {
+            prose(result, k)
+        });
+    }
+    if let Some(page) = &c.source {
+        card = card.child(row().w_full().child(source(
+            format!("card-source/{id}"),
+            &page.id,
+            &page.title,
+            k,
+        )));
+    }
+    let mut actions = row().w_full().center_y().gap(4.).flex_wrap();
+    if c.state == "proposed" {
+        // Adding to memory would leave words being typed there out of date.
+        let editing = memory && p.memory_unsaved();
+        if editing {
+            card = card.child(detail(MEMORY_EDITS, k));
+            actions = actions.child(
+                button("Continue editing")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.guillam.view = View::Memory;
+                        tx.focus("memory", false);
+                    })
+                    .build(k)
+                    .key(format!("card-memory/{id}")),
+            );
+        } else {
+            let answering = memory
+                && p.data
+                    .iter()
+                    .flat_map(|d| &d.turns)
+                    .any(|r| r.turn.status == "running");
+            if !memory {
+                card = card.child(detail(REVIEW_SCOPE, k));
+            } else if answering {
+                card = card.child(detail(STILL_ANSWERING, k));
+            }
+            let accept = c.clone();
+            actions = actions.child(
+                button(card_accept(c))
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(p.writing() || answering || (!memory && c.source.is_none()))
+                    .on_press(move |s: &mut State| s.decide_card(accept.clone(), "accept"))
+                    .build(k)
+                    .key(format!("accept/{id}")),
+            );
+        }
+    }
+    let dismiss = c.clone();
+    card.child(
+        actions.child(el().grow(1.)).child(
+            button(card_dismiss(c))
+                .disabled(p.writing())
+                .on_press(move |s: &mut State| {
+                    if dismiss.state == "ready" {
+                        s.guillam.confirm = Some(Confirm::Dismiss(Box::new(dismiss.clone())));
+                    } else {
+                        s.decide_card(dismiss.clone(), "dismiss");
+                    }
+                })
+                .build(k)
+                .key(format!("dismiss/{id}")),
+        ),
+    )
+}
+
+/// Where what's in memory came from, for what was suggested in the chat.
+fn provenance(d: &Personal, k: &Kit) -> Option<El> {
+    let mut list = col().w_full().gap(10.).child(heading("Saved from chat", k));
+    let mut any = false;
+    for c in d.cards.iter().filter(|c| card_remembered(c, &d.memory)) {
+        any = true;
+        let from = d.turns.iter().find(|r| r.id == c.turn).map_or_else(
+            || "From an earlier chat".to_owned(),
+            |r| format!("From “{}”", gist(&r.text)),
+        );
+        let mut line = row().w_full().gap(8.).center_y().child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(2.)
+                .child(prose(&c.text, k))
+                .child(detail(from, k)),
+        );
+        if let Some(page) = &c.source {
+            line = line.child(row().max_w(180.).child(source(
+                format!("memory-source/{}", c.id),
+                &page.id,
+                &page.title,
+                k,
+            )));
+        }
+        list = list.child(line.key(format!("remembered/{}", c.id)));
+    }
+    any.then_some(list)
 }
 
 fn followup(s: &State, f: &FollowUp, k: &Kit) -> El {
@@ -1251,6 +1515,9 @@ fn settings(p: &Panel, d: &Personal, k: &Kit) -> El {
         }
         body = body.child(actions);
     }
+    if let Some(saved) = provenance(d, k) {
+        body = body.child(rule(k)).child(saved);
+    }
     let weekly = Switch::new(d.weekly)
         .label("Weekly brief")
         .hide_label()
@@ -1277,7 +1544,7 @@ fn settings(p: &Panel, d: &Personal, k: &Kit) -> El {
                 .child(weekly),
         )
         .child(detail(
-            "When enabled and every Monday at 9am Sydney time.",
+            "Get a brief now and every Monday at 9am Sydney time.",
             k,
         ));
     if let Some(brief) = &d.brief {
@@ -1292,6 +1559,11 @@ fn confirmation(action: &Confirm, k: &Kit, layer: &mut Vec<El>) {
             "Cancel follow-up?",
             format!("“{}” stays on your to-do list.", f.title),
             "Cancel follow-up",
+        ),
+        Confirm::Dismiss(_) => (
+            "Dismiss review?",
+            "This removes the result from all your devices. The page stays as it is.".into(),
+            "Dismiss",
         ),
         Confirm::Forget(_) => (
             "Remove private memory?",
@@ -1314,6 +1586,7 @@ fn confirmation(action: &Confirm, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Danger)
                 .on_press(|s: &mut State| match s.guillam.confirm.take() {
                     Some(Confirm::Cancel(item)) => s.decide(*item, "cancel"),
+                    Some(Confirm::Dismiss(card)) => s.decide_card(*card, "dismiss"),
                     Some(Confirm::Forget(revision)) => s.save_memory(revision, String::new()),
                     None => (),
                 })
@@ -1353,8 +1626,9 @@ pub(super) fn sample(s: &mut State, empty: bool) {
             {"id":"0a1b","rev":1,"type":"heading","level":2,"text":"The walk"},
             {"id":"b2e4","rev":1,"type":"paragraph","text":"Follow the coast to Shelly Beach. Stop for lunch under the trees before the walk back."},
             {"id":"b2e5","rev":1,"type":"heading","level":2,"text":"Before Thursday"},
-            {"id":"f6a1","rev":1,"type":"todo","checked":true,"text":"Check the timetable"},
-            {"id":"f6a2","rev":1,"type":"todo","checked":false,"text":task}
+            {"id":"f6a0","rev":1,"type":"todo","text":"Plan the crossings"},
+            {"id":"f6a1","rev":1,"type":"todo","level":1,"checked":true,"text":"Check the timetable"},
+            {"id":"f6a2","rev":1,"type":"todo","level":1,"text":task,"notes":{"text":"Meet at Wharf 3, Circular Quay."}}
         ])).unwrap();
     }
     s.segments.clear();
@@ -1413,12 +1687,65 @@ pub(super) fn sample(s: &mut State, empty: bool) {
         });
         d.memory = "I prefer morning walks and travel by ferry when possible.".into();
         d.weekly = true;
-        d.brief = Some(format!("4 Jan · 1 open\n{title}: {task}"));
+        d.brief = Some(format!(
+            "4 Jan · 2 open\n{title}: Plan the crossings\n{title}: {task}"
+        ));
     }
     s.guillam.data = Some(d);
 }
 
-/// The sample with its follow-ups, one of each kind, and no page beside them.
+/// A suggestion or review in each state. Only the first three were made by
+/// requests still in the sample's chat.
+fn sample_cards(d: &mut Personal) {
+    let walk = ("pg_3k9x2m7q", "Harbour walk");
+    let packing = ("pg_a1b2c3d4", "Packing list");
+    let card =
+        |id: &str, kind: &str, state: &str, text: &str, turn: &str, page: (&str, &str)| Card {
+            id: id.into(),
+            kind: kind.into(),
+            state: state.into(),
+            text: text.into(),
+            turn: turn.into(),
+            revision: 1,
+            source: Some(api::PageRef {
+                id: page.0.into(),
+                title: page.1.into(),
+            }),
+            ..Default::default()
+        };
+    d.memory.push_str("\n\nI pack lunch rather than buying it.");
+    d.turns[0]
+        .text
+        .push_str(" Remember who will bring the maps and check if we have time for a swim.");
+    d.turns[1].text.push_str(
+        " Remember my lunch preference from the packing list and check it for a hot day.",
+    );
+    d.cards = vec![
+        card("sam-maps", "memory", "proposed", "Sam will bring the maps.", "trip", walk),
+        card("last-ferry", "review", "proposed", "Does the plan leave time for a swim before the ferry back?", "trip", walk),
+        card("hot-day", "review", "running", "Is anything missing from the packing list for a hot day?", "pack", packing),
+        Card {
+            due: Some("2027-01-07 07:00".into()),
+            ..card("day-before", "review", "queued", "What’s still open the morning we leave?", "earlier", walk)
+        },
+        Card {
+            result: Some("You’ve picked the “10am ferry to Manly”. Two decisions remain:\n\n- Which ferry will you take back?\n- When will you stop for lunch?".into()),
+            ..card("gaps", "review", "ready", "What’s missing from the walk plan?", "earlier", walk)
+        },
+        Card {
+            result: Some("The page changed or is unavailable. Ask for a fresh review.".into()),
+            ..card("water", "review", "changed", "Is there enough water on the list for two?", "earlier", packing)
+        },
+        Card {
+            result: Some("Guillam couldn’t finish the review. Ask again to retry.".into()),
+            ..card("timing", "review", "failed", "How long is the walk to Shelly Beach?", "earlier", walk)
+        },
+        card("lunch", "memory", "saved", "I pack lunch rather than buying it.", "pack", packing),
+    ];
+}
+
+/// The sample with its follow-ups and cards, one of each kind, and no page
+/// beside them.
 pub(super) fn sample_followups(s: &mut State) {
     sample(s, false);
     s.show_chat_alone();
@@ -1438,16 +1765,20 @@ pub(super) fn sample_followups(s: &mut State) {
             ..d.followups[0].clone()
         });
     }
+    sample_cards(d);
 }
 
 pub(super) fn sample_memory(s: &mut State) {
     sample(s, false);
+    sample_cards(s.guillam.data.as_mut().expect("the sample"));
     s.guillam.view = View::Memory;
 }
 
-/// A request that couldn't reach the server, still in the conversation.
+/// A request that couldn't reach the server, still in the conversation, after
+/// answers with cards under them.
 pub(super) fn sample_unsent(s: &mut State) {
     sample(s, false);
+    sample_cards(s.guillam.data.as_mut().expect("the sample"));
     s.guillam.sent = Some(("later".into(), "Is the ferry on time today?".into()));
     s.guillam.out = true;
     s.guillam.error = Some("Couldn't reach Guillam. Check your connection and try again.".into());
@@ -1558,5 +1889,78 @@ mod tests {
             assert_eq!(draft, open.then_some("At the wharf"));
         }
         assert_eq!(s.guillam.view, View::Chat, "back where Edit was pressed");
+    }
+
+    #[test]
+    fn cards_from_any_request_are_listed_and_saved_ones_show_only_in_memory() {
+        let mut s = crate::init();
+        sample_followups(&mut s);
+        // Two follow-ups and five cards: two suggested, ready, changed, failed.
+        assert_eq!(s.guillam.count(), 7);
+        // Tall enough to hold them all.
+        let env = rune::Env::new(false, 2.0);
+        let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 3000.0), env);
+        let mut show = |view: View| {
+            rt.update(|s, _| s.guillam.view = view);
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            [
+                "accept/sam-maps",
+                "accept/last-ferry",
+                "card-source/gaps",
+                "dismiss/gaps",
+                "dismiss/hot-day",
+                "accept/gaps",
+                "dismiss/lunch",
+                "remembered/lunch",
+            ]
+            .map(|key| rt.find(key).is_some())
+        };
+        assert_eq!(
+            show(View::FollowUps),
+            [true, true, true, true, true, false, false, false]
+        );
+        assert_eq!(
+            show(View::Chat),
+            [true, true, false, false, true, false, false, false]
+        );
+        let mut memory = [false; 8];
+        memory[7] = true;
+        assert_eq!(show(View::Memory), memory);
+
+        // Corrected in memory, the old words don't show again.
+        rt.update(|s, _| s.guillam.data.as_mut().unwrap().memory = "I buy lunch.".into());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("remembered/lunch").is_none());
+    }
+
+    #[test]
+    fn saving_a_suggestion_keeps_a_memory_edit_thats_been_typed_in() {
+        for typed in [true, false] {
+            let mut s = crate::init();
+            sample_memory(&mut s);
+            let mut latest = s.guillam.data.clone().unwrap();
+            let words = if typed {
+                "My edit"
+            } else {
+                latest.memory.as_str()
+            };
+            s.guillam.memory = Some((latest.revision, TextEdit::new(words.to_owned())));
+            assert_eq!(s.guillam.memory_unsaved(), typed);
+            latest.revision += 1;
+            latest.memory.push_str("\nSam looks after the maps.");
+            s.guillam.work = Some(Work::Card);
+            s.guillam_reply(0, Ok(Reply::Snapshot(latest)));
+            let edit = s.guillam.memory.as_ref().map(|(_, e)| e.text.as_str());
+            assert_eq!(edit, typed.then_some("My edit"));
+        }
+    }
+
+    #[test]
+    fn a_gist_is_one_short_line() {
+        assert_eq!(gist(" Buy milk "), "Buy milk");
+        assert_eq!(gist("Buy milk\nand eggs"), "Buy milk…");
+        assert_eq!(gist(&"é".repeat(81)), format!("{}…", "é".repeat(80)));
     }
 }

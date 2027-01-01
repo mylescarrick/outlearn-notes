@@ -150,6 +150,11 @@ const reviewBody = z.discriminatedUnion("action", [
   z.object({ action: z.literal("memory"), revision: z.int().nonnegative(), text: draft }),
   z.object({ action: z.literal("weekly"), enabled: z.boolean() }),
   z.object({
+    action: z.enum(["accept", "dismiss"]),
+    id: askBody.shape.id,
+    revision: z.int().positive(),
+  }),
+  z.object({
     action: z.literal("propose"),
     id: askBody.shape.id,
     page: z.string().max(100),

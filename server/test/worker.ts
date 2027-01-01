@@ -49,6 +49,9 @@ export class FakeAI extends WorkerEntrypoint {
   async run(model, input) {
     const at = input.messages.findLastIndex((m) => m.role === "user")
     const script = JSON.parse(text(input.messages[at].content))
+    if (script.question && typeof script.page === "string") {
+      script.answer = JSON.stringify({ messages: input.messages, tools: input.tools?.length ?? 0 })
+    }
     if (script.fail) return Response.json({ errors: [{ message: "refused" }] }, { status: 400 })
     if (script.wait) await new Promise((r) => setTimeout(r, script.wait))
     const done = input.messages.slice(at).filter((m) => m.role === "tool").length

@@ -642,7 +642,11 @@ impl Store {
         self.folded.clear();
         self.todos.retain(Todo::waiting);
         self.asks.retain(|a| a.waiting() || a.turn.is_none());
-        if !(self.todos.is_empty() && self.asks.is_empty() && self.made.is_empty() && self.texts.is_empty()) {
+        if !(self.todos.is_empty()
+            && self.asks.is_empty()
+            && self.made.is_empty()
+            && self.texts.is_empty())
+        {
             self.parked.push(Queue {
                 owner: self.owner.take(),
                 todos: std::mem::take(&mut self.todos),
@@ -2197,12 +2201,13 @@ fn setup(s: &mut State, waker: Waker) {
     });
 }
 
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(msg) = s.receive.try_recv() {
         s.receive(msg);
         changed = true;
     }
+    s.watch_cards(clock, tx);
     if let Some(url) = s.open.take()
         && let Err(e) = tx.open_url(&url)
     {
@@ -2681,7 +2686,9 @@ fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
                 }
             },
         ));
-        if let Entry::Reword(key) = &field.entry && s.can_bring_back(key, &field.edit.text) {
+        if let Entry::Reword(key) = &field.entry
+            && s.can_bring_back(key, &field.edit.text)
+        {
             bar = bar
                 .child(button("field/bring-back", "Bring back", 500.0).on_press(State::bring_back));
         }
@@ -3493,6 +3500,7 @@ fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
             ("undone", _) => "Undone".into(),
             ("kept", _) => "Changed since, so not undone".into(),
             (_, "page") => "New page".into(),
+            (_, "notes") => format!("Notes added on {on}"),
             (_, "tick") => format!("Ticked on {on}"),
             (_, "untick") => format!("Unticked on {on}"),
             _ => format!("Added to {on}"),
@@ -4294,6 +4302,14 @@ pub fn run() {
             }),
             ("ask", sample_asks),
             ("ask-proposal", personal::sample_proposal),
+            ("ask-card", |s| {
+                personal::sample_proposal(s);
+                s.personal.card = Some("soil".into());
+            }),
+            ("ask-result", |s| {
+                personal::sample_proposal(s);
+                s.personal.card = Some("gaps".into());
+            }),
             ("ask-refused", |s| {
                 sample_asks(s);
                 let last = s.store.asks.last_mut().expect("the sample");
@@ -5046,7 +5062,11 @@ mod tests {
         }))
         .unwrap();
         let mut s = start();
-        s.receive(Msg::Page(s.api().unwrap(), "pg_garden".into(), Ok(page.clone())));
+        s.receive(Msg::Page(
+            s.api().unwrap(),
+            "pg_garden".into(),
+            Ok(page.clone()),
+        ));
         // One read before it, which took longer, doesn't replace it.
         let mut late = page.clone();
         late.updated_at = "1".into();
@@ -5110,7 +5130,10 @@ mod tests {
         rt.update(|s, _| s.sign_out());
         assert!(rt.state.kept_page("pg_garden").is_none() && rt.state.store.texts.is_empty());
         let mut store = Store::load(&path).unwrap();
-        store.switch(Some(Account { server: owner.as_ref().unwrap().server.clone(), email: "other@example.com".into() }));
+        store.switch(Some(Account {
+            server: owner.as_ref().unwrap().server.clone(),
+            email: "other@example.com".into(),
+        }));
         assert!(store.texts.is_empty());
         store.switch(owner);
         assert_eq!(store.texts.len(), 1);
