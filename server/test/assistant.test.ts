@@ -6,7 +6,7 @@ import { mcpClient, signIn, startWorker } from "./worker"
 
 setDefaultTimeout(30_000)
 const { origin } = await startWorker({ policy: { pauseMs: 60_000 } })
-const token = await signIn(origin)
+const token = await signIn(origin, undefined, undefined, true)
 const myles = await mcpClient(origin, token)
 const sam = await mcpClient(origin, await signIn(origin, "sam@example.com"))
 
@@ -24,6 +24,8 @@ type Script = {
   fail?: boolean
   wait?: number
   heard?: boolean
+  context?: boolean
+  toolResult?: boolean
 }
 let asked = 0
 const newId = () => `ask${String(++asked).padStart(9, "0")}`
@@ -262,10 +264,108 @@ test("requests are private, and one that fails or takes long says so", async () 
   ])
   expect((await api("GET", `/${slow.id}`)).json).toEqual(slow)
 
-  const sams = await signIn(origin, "sam@example.com")
+  const sams = await signIn(origin, "sam@example.com", undefined, true)
   expect((await api("GET", `/${slow.id}`, undefined, sams)).status).toBe(404)
   expect((await api("POST", `/${slow.id}/undo`, undefined, sams)).status).toBe(404)
   expect((await sam.call("list_todos")).json).toEqual([])
   expect((await api("POST", "", { id: "short", text: "x" })).status).toBe(400)
   expect((await api("POST", "", { id: newId(), text: " " })).status).toBe(400)
+})
+
+test("personal history follows the account, not a notes-only grant or a request ID", async () => {
+  const turn = await ask({ answer: "Private answer" })
+  const ordinary = await signIn(origin)
+  for (const [method, path] of [
+    ["GET", ""],
+    ["GET", `/${turn.id}`],
+    ["POST", ""],
+    ["POST", "/review"],
+    ["POST", `/${turn.id}/undo`],
+  ] as const) {
+    expect((await api(method, path, undefined, ordinary)).status).toBe(403)
+  }
+  const other = await signIn(origin, "sam@example.com", undefined, true)
+  expect((await api("GET", "", undefined, other)).json.turns).toEqual([])
+  const second = await signIn(origin, undefined, undefined, true)
+  expect((await api("GET", "", undefined, second)).json.turns[0]).toEqual(turn)
+  expect((await api("POST", "", { id: turn.id, text: "Different" }, second)).status).toBe(409)
+})
+
+test("only current, confirmed memory goes into a fresh Pi context", async () => {
+  const edit = (revision: number, text: string) =>
+    api("POST", "/review", { action: "memory", revision, text })
+  expect((await edit(0, "I take the Manly ferry.")).json).toMatchObject({
+    revision: 1,
+    memory: "I take the Manly ferry.",
+  })
+  expect((await ask({ context: true })).answer).toContain("Manly ferry")
+  const recall = async () =>
+    JSON.parse(
+      (await ask({ calls: [["recall_requests", { query: "Manly" }]], toolResult: true })).answer,
+    )
+  expect(await recall()).toHaveLength(1)
+  expect((await edit(0, "Stale")).status).toBe(409)
+  const old = await ask({ calls: [["add_todo", { text: "Buy a Manly ticket" }]] })
+  expect((await edit(1, "")).json).toMatchObject({ memory: "", revision: 2 })
+  expect(states(await undo(old))).toEqual([["todo", "Buy a Manly ticket", "undone"]])
+  expect((await ask({ heard: true })).answer).not.toContain("Manly")
+  expect(await recall()).toEqual([])
+  expect((await ask({ context: true })).answer).not.toContain("Manly ferry")
+})
+
+test("Pi proposes, two devices review once and Done ticks the original", async () => {
+  const added = await ask({
+    calls: [["add_todo", { text: "Book the ferry", new_topic: "Transport" }]],
+    toolResult: true,
+  })
+  const { page, todo } = JSON.parse(added.answer)
+  const proposed = await ask({
+    calls: [["propose_followup", { page, todo, due: "tomorrow at 10am", draft: "Check seats" }]],
+    toolResult: true,
+  })
+  const item = JSON.parse(proposed.answer)
+  expect(item).toMatchObject({
+    title: "Book the ferry",
+    state: "proposed",
+    revision: 1,
+    turn: proposed.id,
+  })
+  const decide = (action: string, revision: number) =>
+    api("POST", "/review", { action, revision, id: item.id })
+  const needsYou = async () =>
+    JSON.parse(
+      (await ask({ calls: [["list_followups", { needs_you: true }]], toolResult: true })).answer,
+    )
+  expect(await needsYou()).toEqual([item])
+  expect((await decide("done", 1)).status).toBe(400)
+  const results = await Promise.all([decide("save", 1), decide("save", 1)])
+  expect(results.map((r) => r.status).sort()).toEqual([200, 409])
+  expect((await api("GET")).json.followups).toEqual([{ ...item, state: "scheduled", revision: 2 }])
+  expect(await needsYou()).toEqual([])
+  expect((await decide("done", 2)).json.followups[0].state).toBe("done")
+  expect(await todos()).toContainEqual(["Transport", "Book the ferry", true])
+  expect((await decide("cancel", 2)).status).toBe(409)
+})
+
+test("the weekly snapshot uses only current personal tasks and can be paused", async () => {
+  const weekly = (enabled: boolean) => api("POST", "/review", { action: "weekly", enabled })
+  const other = await signIn(origin, "sam@example.com", undefined, true)
+  await sam.call("add_todo", { text: "Sam's private task" })
+  const added = await myles.call("add_todo", { text: "Ask about launch", topic: "A brief" })
+  const { json } = await weekly(true)
+  expect(json.weekly).toBe(true)
+  expect(json.brief).toContain("A brief: Ask about launch")
+  expect(json.brief).not.toContain("Sam's private task")
+  await myles.call("set_todo", {
+    space: "personal",
+    page: added.json.page.id,
+    todo: added.json.todo,
+    expect: "Ask about launch",
+  })
+  expect((await weekly(true)).json.brief).toContain("1 ticked")
+  expect((await api("GET", "", undefined, other)).json).toMatchObject({
+    weekly: false,
+    brief: null,
+  })
+  expect((await weekly(false)).json).toMatchObject({ weekly: false, brief: null })
 })

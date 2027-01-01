@@ -36,9 +36,9 @@ jobs:
         env:
           NOTES_PUBLIC_URL: ${{ secrets.NOTES_PUBLIC_URL || vars.NOTES_PUBLIC_URL }}
       - run: |
-          gh release create "$GITHUB_REF_NAME" dist/notes-*.zip --generate-notes --notes "$(cat <<'EOF'
-          Notes for macOS (Apple silicon), signed ad hoc and not notarized. After unzipping, clear the
-          quarantine flag before the first launch: `xattr -dr com.apple.quarantine Notes.app`.
+          gh release create "$GITHUB_REF_NAME" dist/guillam-*.zip --generate-notes --notes "$(cat <<'EOF'
+          Guillam Personal for macOS (Apple silicon), signed ad hoc and not notarised. After unzipping,
+          clear the quarantine flag before the first launch: `xattr -dr com.apple.quarantine Guillam.app`.
           EOF
           )"
         env:

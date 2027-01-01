@@ -1,12 +1,15 @@
 //! The window: a sign-in screen, then a sidebar of Spaces and their page
-//! trees beside the page shown: rich editors for its text, with a
-//! formatting bar, and objects (images, tables…) rendered as Markdown.
+//! trees beside the desk, where the chat and the page share the room. The page
+//! has rich editors for its text, with a formatting bar, and objects (images,
+//! tables…) rendered as Markdown.
 
 use rune::{
     Block, Color, Cursor, Cx, Drag, DragPayload, El, Key, Mark, PayloadHoverPhase, PillStyle,
     PointerEvent, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
 };
-use rune_kit::shell::{SidebarHeader, SidebarRow, SplitView, Toolbar};
+use rune_kit::shell::{
+    MinApplies, SidebarHeader, SidebarPeek, SidebarRow, SplitPane, SplitView, Toolbar,
+};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MenuItem,
     TextArea, TextInput, glyphs,
@@ -14,10 +17,65 @@ use rune_kit::{
 
 use crate::slash::Trigger;
 use crate::table::Table;
-use crate::{Editing, Load, Moving, PageDrag, Phase, Run, Segment, State, TableOp};
+use crate::{Editing, Front, Load, Moving, PageDrag, Phase, Run, Segment, State, TableOp, guillam};
+
+/// Registry paper around the page, overcoat ink and tweed secondary text.
+/// Tie blue is for focus and the fold in the mark, amber only for Needs you.
+fn theme(dark: bool) -> Kit {
+    let pair = |light, night| Color::srgb(if dark { night } else { light });
+    let paper = pair(0xf4f1ea, 0x1c2330);
+    let ink = pair(0x1c2330, 0xece8df);
+    let mut k = Kit::from_palette_focus(
+        rune_kit::PaletteSeed {
+            bg: paper,
+            fg: ink,
+            accent: ink,
+        },
+        rune_kit::PaletteFocus::Custom(pair(0x3586cf, 0xa8c3dc)),
+    );
+    k.c.bg_deep = paper;
+    k.c.bg_base = pair(0xffffff, 0x222a38);
+    k.c.bg_button_neutral = k.c.bg_base;
+    k.c.layer_01 = paper;
+    k.c.layer_03 = pair(0xebe6db, 0x2e3748);
+    k.c.border_base = pair(0xe1dccf, 0x343e50);
+    k.c.border_muted = k.c.border_base;
+    k.c.text_muted = pair(0x6b5a47, 0xb8b2a6);
+    k.c.text_faint = k.c.text_muted;
+    k.c.icon_muted = k.c.text_muted;
+    k.c.warning.fg = pair(0xa14f00, 0xe5a052);
+    // A switch that's on has an ink track, and the palette's knob is ink too.
+    k.c.knob_on = k.c.bg_base;
+    k
+}
+
+fn wordmark(k: &Kit) -> El {
+    let shade = Color::srgb(if k.dark { 0x6e93b8 } else { 0xa8c3dc });
+    let fold = rune::Shape::new().triangles(
+        [
+            [4., 20.],
+            [10.5, 4.],
+            [13., 20.],
+            [10.5, 4.],
+            [20., 20.],
+            [13., 20.],
+        ],
+        [k.c.border_focus, shade],
+    );
+    row()
+        .center_y()
+        .gap(5.0)
+        .child(el().size(24.0, 24.0).shape(fold).a11y_hidden())
+        .child(
+            text("GUILLAM")
+                .font(k.ty.text_xsmall_medium.tracking(2.88))
+                .color(k.c.text_base),
+        )
+}
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let k = Kit::neutral(cx.system_dark());
+    let k = theme(cx.system_dark());
+    cx.focus_ring(2.0, 2.0, k.c.border_focus);
     match &s.phase {
         Phase::SignedIn => signed_in(s, cx, &k),
         phase => sign_in(s, phase, &k),
@@ -30,7 +88,7 @@ fn sign_in(s: &State, phase: &Phase, k: &Kit) -> El {
         .w_full()
         .max_w(380.0)
         .gap(14.0)
-        .child(text("Notes").font(k.ty.body_medium).color(c.text_base))
+        .child(wordmark(k))
         .child(
             text("Sign in to your Spaces and pages.")
                 .font(k.ty.ui)
@@ -95,59 +153,120 @@ fn sign_in(s: &State, phase: &Phase, k: &Kit) -> El {
         .h_full()
         .center()
         .padding(24.0)
-        .fill(c.bg_base)
+        .fill(c.bg_deep)
         .child(card)
 }
 
-fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
-    let convert = match &s.page {
-        Some(Load::Ready(page)) if s.can_edit() => {
-            let (label, to) = if page.is_rich() {
-                ("Make simple", "simple")
-            } else {
-                ("Make rich", "rich")
-            };
-            Some(
-                Button::new(label)
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(move |s: &mut State| s.convert(to, false))
-                    .build(k)
-                    .key("convert"),
-            )
-        }
-        _ => None,
+/// The narrowest chat or a page reads well at. With less room than both need,
+/// the window shows one of them at a time.
+const SIDE_MIN: f32 = 360.0;
+/// The space around the panel that holds them.
+const FRAME: f32 = 8.0;
+
+/// What the window gives its room to: chat, the page, or both where they fit.
+/// Chat keeps its count in sight while it's out of view.
+fn desk_control(s: &State, roomy: bool, k: &Kit) -> El {
+    use rune_kit::SegmentedControl;
+    let both = s.desk.both && roomy;
+    let chat_hidden = !both && s.desk.front == Front::Page;
+    let n = s.guillam.count();
+    let (labels, keys, selected): (&[&str], &[&str], usize) = if roomy {
+        let on = match s.desk.front {
+            _ if both => 1,
+            Front::Chat => 0,
+            Front::Page => 2,
+        };
+        (
+            &["Chat", "Both", "Page"],
+            &["view/chat", "view/both", "view/page"],
+            on,
+        )
+    } else {
+        let on = usize::from(s.desk.front == Front::Page);
+        (&["Chat", "Page"], &["view/chat", "view/page"], on)
     };
-    let mut actions = row().gap(4.0);
-    if let Some(convert) = convert {
-        actions = actions.child(convert);
+    let mut control = SegmentedControl::new(labels, Some(selected))
+        .label("Show")
+        .width(Some(66.0 * labels.len() as f32))
+        .on_pick(move |s: &mut State, i: usize, tx: &mut Tx| {
+            match (roomy, i) {
+                (true, 0) => s.show_chat_alone(),
+                (true, 1) => s.desk.both = true,
+                (true, _) => s.show_page_alone(),
+                // Widened again, the window goes back to showing both.
+                (false, 0) => s.desk.front = Front::Chat,
+                (false, _) => s.desk.front = Front::Page,
+            }
+            if i == 0 {
+                tx.focus("ask", false);
+            }
+        });
+    for (i, key) in keys.iter().enumerate() {
+        control = control.segment_key(i, *key);
     }
-    // The title shows once, at the top of the page.
-    let toolbar = Toolbar::new().trailing(
-        actions
-            .child(
-                Button::new("New page")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut State| s.new_page())
-                    .build(k)
-                    .key("new-page")
-                    // Typing while the page is created mustn't press it again.
-                    .focusable(false),
+    if chat_hidden && n > 0 {
+        control = control
+            .trailing(
+                0,
+                text(n.to_string())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.warning.fg),
             )
-            .child(
-                Button::new("Reload")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut State| s.reload())
-                    .build(k)
-                    .key("reload"),
-            )
-            .child(
-                Button::new("Sign out")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut State| s.sign_out(None))
-                    .build(k)
-                    .key("sign-out"),
-            ),
-    );
+            .description(0, format!("Needs you: {n}"));
+    }
+    control.build(k)
+}
+
+/// Changes the page's format. It sits with the page, not the window.
+fn convert_button(page: &crate::api::Page, k: &Kit) -> El {
+    let (label, to) = if page.is_rich() {
+        ("Make simple", "simple")
+    } else {
+        ("Make rich", "rich")
+    };
+    Button::new(label)
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::GhostMuted)
+        .on_press(move |s: &mut State| s.convert(to, false))
+        .build(k)
+        .key("convert")
+}
+
+fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
+    let both_min = 2.0 * SIDE_MIN + 1.0;
+    let roomy = cx.window_width() >= both_min + 2.0 * FRAME;
+    let both = s.desk.both && roomy;
+    let chat = both || s.desk.front == Front::Chat;
+    let page = both || s.desk.front == Front::Page;
+    let toolbar = Toolbar::new()
+        .label("Guillam")
+        .leading(wordmark(k))
+        .trailing(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    Button::new("New page")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| s.new_page())
+                        .build(k)
+                        .key("new-page")
+                        // Typing while the page is created mustn't press it again.
+                        .focusable(false),
+                )
+                .child(
+                    Button::new("Reload")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut State| {
+                            s.reload();
+                            s.refresh_guillam();
+                        })
+                        .build(k)
+                        .key("reload"),
+                )
+                .child(el().w(4.0))
+                .child(desk_control(s, roomy, k)),
+        );
     // The focused run's caret line (its y in the run box and height): its
     // grip sits beside it, and the formatting bar above a selection on it.
     let caret = s.active.filter(|_| s.can_edit()).and_then(|key| {
@@ -163,10 +282,43 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
         Some((key, y, caret[3]))
     });
     let mut layer = Vec::new();
-    let panel = match &s.home {
+    let chat_side = if chat {
+        guillam::view(s, k, &mut layer)
+    } else {
+        el()
+    };
+    let page_side = match &s.home {
+        _ if !page => el(),
         Some(home) => home_view(s, home, k, &mut layer),
         None => main(s, k, caret),
     };
+    // The same split even when one side has it all, so the page keeps its
+    // place and scroll as the chat comes and goes.
+    let share = match (both, chat) {
+        (true, _) => s.desk.share,
+        (_, true) => 1.0,
+        _ => 0.0,
+    };
+    let split = SplitPane::horizontal(share, chat_side, page_side)
+        .key("desk")
+        .label("Resize chat and page");
+    let panel = if both {
+        split
+            .min_sizes(SIDE_MIN, SIDE_MIN)
+            .handle_size(10.0)
+            .divider_color(k.c.border_base)
+            .hover_color(k.c.text_muted)
+            .active_color(k.c.text_base)
+            .tab_stop(true)
+            .on_change(|s: &mut State, share: f32| s.desk.share = share)
+            .on_double_press(|s: &mut State| s.desk.share = crate::Desk::default().share)
+    } else {
+        split
+            .min_applies(MinApplies::Changes)
+            .divider_width(0.0)
+            .disabled(true)
+    }
+    .build(k);
     if let Some(p) = &s.palette {
         crate::palette::view(s, p, k, &mut layer);
     }
@@ -210,10 +362,15 @@ fn signed_in(s: &State, cx: &mut Cx<State>, k: &Kit) -> El {
     }
     let split = SplitView::new(panel)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
+        // A narrow window puts the sidebar over the panel, on its button.
+        .main_min_width(if both { both_min } else { 480.0 })
+        .sidebar_peek(SidebarPeek::new())
+        .region_labels("Spaces", "")
+        .grip_labels("Resize Spaces", "")
+        .grip_tab_stop(true)
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
-        .frame_inset(8.0)
-        .toolbar_in_panel()
+        .frame_inset(FRAME)
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
     rune_kit::root(split, layer)
@@ -225,15 +382,35 @@ fn sidebar(s: &State, k: &Kit) -> El {
         .label("Spaces")
         .inset(0.0)
         .row_gap(2.0);
-    if let Some(me) = &s.me {
-        list = list.footer(
-            SidebarRow::new(me.email.clone())
-                .height(28.0)
-                .select_only()
-                .build(k)
-                .key("me"),
-        );
-    }
+    let email =
+        s.me.as_ref()
+            .map_or_else(String::new, |me| me.email.clone());
+    list = list.footer(
+        row()
+            .w_full()
+            .h(32.0)
+            .pl(10.0)
+            .pr(4.0)
+            .gap(4.0)
+            .center_y()
+            .child(
+                text(email)
+                    .key("me")
+                    .font(k.ty.ui)
+                    .color(c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("Sign out")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.sign_out(None))
+                    .build(k)
+                    .key("sign-out"),
+            ),
+    );
     let spaces = match &s.spaces {
         Load::Ready(spaces) => spaces,
         Load::Loading => return list.child(note("Loading Spaces…", k)).build(k),
@@ -298,7 +475,10 @@ fn sidebar(s: &State, k: &Kit) -> El {
                         .depth(depth)
                         .height(28.0)
                         .selected(selected)
-                        .on_select(move |s: &mut State, _| s.select(sp.clone(), pg.clone()));
+                        .on_select(move |s: &mut State, _| {
+                            s.reveal_page();
+                            s.select(sp.clone(), pg.clone());
+                        });
                     // The page shown can take pages under it (paths go 8 deep).
                     if selected && space.role != "viewer" && depth < 7 {
                         let (sp, path) = (space.id.clone(), page.path.clone());
@@ -894,15 +1074,20 @@ fn main(s: &State, k: &Kit, caret: Option<(usize, f32, f32)>) -> El {
                 meta.push_str(" · saving…");
             }
             let editable = s.can_edit();
-            let mut column = col().w_full().max_w(736.0).gap(4.0).child(
+            let mut head = row().w_full().gap(8.0).center_y().pb(8.0).child(
                 text(meta)
                     .key("meta")
                     .font(k.ty.small)
                     .color(c.text_faint)
                     .wrap()
                     .px(8.0)
-                    .pb(8.0),
+                    .grow(1.0)
+                    .min_w(0.0),
             );
+            if editable {
+                head = head.child(convert_button(page, k));
+            }
+            let mut column = col().w_full().max_w(736.0).gap(4.0).child(head);
             if !titled_by_heading(page) {
                 column = column.child(title_view(s, editable, k));
             }

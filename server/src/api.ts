@@ -24,6 +24,8 @@ import { CONFLICT } from "./space"
 //   POST  /mcp/api/spaces/<space>/versions             commit your pending edits {message?}
 //   POST  /mcp/api/spaces/<space>/attachments          an upload URL {filename, contentType, page?}
 //   GET   /mcp/api/spaces/<space>/attachments/<id>     an attachment and a download URL
+//   GET   /mcp/api/assistant                           private history, follow-ups, memory and brief
+//   POST  /mcp/api/assistant/review                    propose, decide, edit memory or toggle brief
 //   POST  /mcp/api/assistant                           ask your assistant {id, text}
 //   GET   /mcp/api/assistant/<id>                      a request and how it went
 //   POST  /mcp/api/assistant/<id>/undo                 take back a request's changes
@@ -109,6 +111,28 @@ const askBody = z.object({
   id: z.string().regex(/^[a-z0-9]{12}$/),
   text: z.string().trim().min(1).max(4000),
 })
+const when = z.string().max(100)
+const draft = z.string().max(4000)
+const reviewBody = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("memory"), revision: z.int().nonnegative(), text: draft }),
+  z.object({ action: z.literal("weekly"), enabled: z.boolean() }),
+  z.object({
+    action: z.literal("propose"),
+    id: askBody.shape.id,
+    page: z.string().max(100),
+    todo: z.string().max(100),
+    due: when.min(1),
+    draft: draft.default(""),
+  }),
+  z.object({
+    action: z.enum(["save", "cancel", "done"]),
+    id: askBody.shape.id,
+    revision: z.int().positive(),
+    due: when.optional(),
+    draft: draft.optional(),
+  }),
+])
+export type Review = z.infer<typeof reviewBody>
 const versionBody = z.object({ message: z.string().max(500).optional() })
 const uploadBody = z.object({
   filename: z.string().min(1).max(200),
@@ -116,7 +140,11 @@ const uploadBody = z.object({
   page: z.string().optional(),
 })
 
-export async function handleApi(request: Request, ops: Operations): Promise<Response> {
+export async function handleApi(
+  request: Request,
+  ops: Operations,
+  personal: boolean,
+): Promise<Response> {
   const parts = new URL(request.url).pathname
     .slice(API_PREFIX.length)
     .split("/")
@@ -149,10 +177,16 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
   }
   try {
     if (first === "assistant" && parts.length <= 3) {
+      if (!personal)
+        return error(403, "Sign out and sign in again to allow access to Guillam Personal.")
       const ns = env.ASSISTANT as unknown as DurableObjectNamespace<Assistant>
       const assistant = ns.getByName(ops.user.userId)
       const [, id, action] = parts
       const post = request.method === "POST"
+      if (!id && request.method === "GET") return Response.json(await assistant.personal(ops.user))
+      if (post && id === "review" && !action) {
+        return Response.json(await assistant.personal(ops.user, await body(reviewBody)))
+      }
       if (post && !id) {
         const { id, text } = await body(askBody)
         return Response.json(await assistant.ask(ops.user, id, text))
@@ -236,6 +270,7 @@ export async function handleApi(request: Request, ops: Operations): Promise<Resp
     // A Space's Durable Object throws its errors across RPC, which keeps
     // only the message.
     if (message.startsWith(CONFLICT)) return error(409, message)
+    if (message.startsWith("Invalid follow-up:")) return error(400, message)
     if (/^No (page|block|attachment) /.test(message)) return error(404, message)
     if (
       /^(A page already exists|A page can't move inside itself|The page "[^"]*" is archived|Invalid page path|Converting to simple loses|This page is simple|A replace needs|A block needs)/.test(

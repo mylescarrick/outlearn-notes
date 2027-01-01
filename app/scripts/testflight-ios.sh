@@ -15,11 +15,11 @@ id=education.outlearn.notes
 
 mkdir -p "$out"
 app/scripts/bundle-ios.sh device "$out"
-archive="$out/Notes.xcarchive"
+archive="$out/Guillam.xcarchive"
 rm -rf "$archive"
 mkdir -p "$archive/Products/Applications"
-mv "$out/Notes.app" "$archive/Products/Applications/"
-app="$archive/Products/Applications/Notes.app"
+mv "$out/Guillam.app" "$archive/Products/Applications/"
+app="$archive/Products/Applications/Guillam.app"
 
 # Xcode signs again on export, keeping these; the Keychain needs the identifier.
 cat >"$out/entitlements.plist" <<EOF
@@ -39,7 +39,7 @@ cat >"$archive/Info.plist" <<EOF
 <plist version="1.0"><dict>
   <key>ApplicationProperties</key>
   <dict>
-    <key>ApplicationPath</key><string>Applications/Notes.app</string>
+    <key>ApplicationPath</key><string>Applications/Guillam.app</string>
     <key>Architectures</key><array><string>arm64</string></array>
     <key>CFBundleIdentifier</key><string>$id</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
@@ -49,8 +49,8 @@ cat >"$archive/Info.plist" <<EOF
   </dict>
   <key>ArchiveVersion</key><integer>2</integer>
   <key>CreationDate</key><date>$(date -u +%Y-%m-%dT%H:%M:%SZ)</date>
-  <key>Name</key><string>Notes</string>
-  <key>SchemeName</key><string>Notes</string>
+  <key>Name</key><string>Guillam</string>
+  <key>SchemeName</key><string>Guillam</string>
 </dict></plist>
 EOF
 cat >"$out/export.plist" <<EOF

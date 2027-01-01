@@ -1,5 +1,5 @@
-//! Notes for iPhone: a To-dos list that's ready to type into, an assistant to
-//! ask, and your pages to read.
+//! Guillam for iPhone: a To-dos list that's ready to type into, your chat with
+//! Guillam, and your pages to read.
 //!
 //! To-dos live in a file on the phone, so adding one needs no connection and
 //! no sign-in. Once signed in, [`sync`] sends what changed here, from the list
@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::{self, Api, Page, PageSummary, SignIn, Space, Turn};
 use crate::{Load, doc};
 
+mod personal;
+
 /// The scheme is the bundle ID; `bundle-ios.sh` registers it.
 const REDIRECT: &str = "education.outlearn.notes:/callback";
 const MARGIN: f32 = 16.0;
@@ -35,6 +37,9 @@ const MARGIN: f32 = 16.0;
 const TAB_BAR: f32 = 48.0;
 /// The corner of a card.
 const CARD: f32 = 12.0;
+/// Older requests stay out of the chat until asked for: each keystroke in the
+/// composer rebuilds the Markdown of those shown.
+const RECENT: usize = 12;
 /// How long after a sync fails to try again, while the app is open.
 const RETRY: Duration = Duration::from_secs(20);
 /// How long a deleted to-do can be brought back.
@@ -473,6 +478,9 @@ struct Ask {
     /// Made here, so the server can tell a resend from a second request.
     id: String,
     text: String,
+    /// When the server got it; empty until its history says.
+    #[serde(default)]
+    at: String,
     /// `None` until the server has answered.
     turn: Option<Turn>,
     /// Why the server wouldn't take it, or undo it.
@@ -489,18 +497,35 @@ impl Ask {
     }
 }
 
-/// How many answered requests the phone keeps.
-const ASKS_KEPT: usize = 20;
-
 #[derive(Clone, Serialize, Deserialize)]
 struct SpacePages {
     space: Space,
     pages: Vec<PageSummary>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Account {
+    server: String,
+    email: String,
+}
+
+/// Only outstanding work survives sign-out, never the account's history or
+/// pages. None is a separate queue for signed-out captures and old installs.
+#[derive(Serialize, Deserialize)]
+struct Queue {
+    owner: Option<Account>,
+    todos: Vec<Todo>,
+    asks: Vec<Ask>,
+    made: Vec<NewPage>,
+}
+
 /// What the phone keeps.
 #[derive(Default, Serialize, Deserialize)]
 struct Store {
+    #[serde(default)]
+    owner: Option<Account>,
+    #[serde(default)]
+    parked: Vec<Queue>,
     todos: Vec<Todo>,
     spaces: Vec<SpacePages>,
     /// Oldest first.
@@ -516,6 +541,47 @@ struct Store {
 }
 
 impl Store {
+    fn switch(&mut self, owner: Option<Account>) {
+        if self.owner.is_some() && self.owner == owner {
+            return;
+        }
+        self.spaces.clear();
+        self.folded.clear();
+        self.todos.retain(Todo::waiting);
+        self.asks.retain(|a| a.waiting() || a.turn.is_none());
+        if !(self.todos.is_empty() && self.asks.is_empty() && self.made.is_empty()) {
+            self.parked.push(Queue {
+                owner: self.owner.take(),
+                todos: std::mem::take(&mut self.todos),
+                asks: std::mem::take(&mut self.asks),
+                made: std::mem::take(&mut self.made),
+            });
+        }
+        self.take_queue(&owner);
+        self.owner = owner;
+    }
+
+    fn take_queue(&mut self, owner: &Option<Account>) {
+        if let Some(i) = self.parked.iter().position(|q| &q.owner == owner) {
+            let pending = self.parked.remove(i);
+            // The first pull can beat the confirmation dialog. Pending edits
+            // take precedence, but don't resend a request already answered.
+            self.todos
+                .retain(|t| !pending.todos.iter().any(|p| p.key() == t.key()));
+            self.todos.extend(pending.todos);
+            for ask in pending.asks {
+                if !self.asks.iter().any(|a| a.id == ask.id) {
+                    self.asks.push(ask);
+                }
+            }
+            self.made.extend(pending.made);
+        }
+    }
+
+    fn unowned(&self) -> Option<&Queue> {
+        self.parked.iter().find(|q| q.owner.is_none())
+    }
+
     fn path() -> Option<PathBuf> {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         Some(home.join("Library/Application Support/education.outlearn.notes/phone.json"))
@@ -600,6 +666,7 @@ struct Notice {
 enum Session {
     /// Looking for a saved session.
     Starting,
+    SigningOut,
     SignedOut,
     /// Waiting for the browser: `None` until there's a page for it to open.
     SigningIn(Option<Arc<SignIn>>),
@@ -613,24 +680,32 @@ enum Msg {
     Restored(Option<Arc<Api>>, Option<Arc<SignIn>>),
     SignInReady(Result<Arc<SignIn>, String>),
     SignedIn(Result<Arc<Api>, String>),
-    Spaces(Result<Vec<SpacePages>, api::Error>),
+    SignedOut,
+    Identity(Arc<Api>, Result<api::Me, api::Error>),
+    Spaces(Arc<Api>, Result<Vec<SpacePages>, api::Error>),
     /// A finished sync, and the session it was for.
     Synced(Arc<Api>, Synced),
     /// Time to try sending the to-dos again.
     Retry,
-    Page(String, Result<Page, api::Error>),
+    Page(Arc<Api>, String, Result<Page, api::Error>),
     /// A [`Notice`] has shown long enough.
     NoticeOver(u64),
     /// The answer to a request, by its ID, and the session it was for.
     Answered(Arc<Api>, String, Result<Turn, api::Error>),
     /// A request with its changes taken back.
-    Undone(String, Result<Turn, api::Error>),
+    Undone(Arc<Api>, String, Result<Turn, api::Error>),
+    Personal(Arc<Api>, u64, Result<api::Personal, api::Error>),
     /// An image's bytes, by its source as written (`att:<id>`).
-    Image(String, Vec<u8>),
+    Image(Arc<Api>, String, Vec<u8>),
 }
 
 struct State {
     session: Session,
+    /// The Keychain restores credentials, not the email. Never post before /me.
+    verified: bool,
+    identifying: bool,
+    attaching: bool,
+    personal: personal::Desk,
     server: TextEdit,
     store: Store,
     /// Where the store is kept; `None` in headless runs and when the file
@@ -698,6 +773,10 @@ fn init() -> State {
     let (send, receive) = channel();
     State {
         session: Session::Starting,
+        verified: false,
+        identifying: false,
+        attaching: false,
+        personal: personal::Desk::default(),
         server: TextEdit::new(server),
         store: Store::default(),
         path: None,
@@ -1100,7 +1179,7 @@ impl State {
     /// Sends the to-dos changed here and reads the server's, off the UI
     /// thread, one sync at a time.
     fn sync(&mut self) {
-        let Session::SignedIn(api) = &self.session else {
+        let Some(api) = self.api() else {
             return;
         };
         // A to-do goes only once it's safe on the phone with its ID.
@@ -1112,7 +1191,6 @@ impl State {
             return;
         }
         self.syncing = true;
-        let api = api.clone();
         let outbox = Outbox {
             made: self.store.made.clone(),
             todos: self.store.todos.clone(),
@@ -1125,14 +1203,10 @@ impl State {
         });
     }
 
-    fn synced(&mut self, api: &Arc<Api>, mut synced: Synced) {
+    fn synced(&mut self, mut synced: Synced) {
         self.syncing = false;
         let again = std::mem::take(&mut self.sync_again);
-        // Signed out meanwhile, or in as someone else: not their list.
-        if !matches!(&self.session, Session::SignedIn(now) if Arc::ptr_eq(now, api)) {
-            self.sync();
-            return;
-        }
+        let changed = !synced.settled.is_empty() || !synced.added.is_empty();
         self.sync_error = synced.error.as_ref().map(ToString::to_string);
         let signed_out = synced.error == Some(api::Error::SignedOut);
         // What the server refused once it would refuse again.
@@ -1158,8 +1232,12 @@ impl State {
             self.refresh();
         }
         if signed_out {
-            self.failed(api::Error::SignedOut);
-        } else if again {
+            return self.failed(api::Error::SignedOut);
+        }
+        if changed {
+            self.refresh_personal();
+        }
+        if again {
             self.sync();
         } else if retry {
             self.retry();
@@ -1184,41 +1262,60 @@ impl State {
         if text.is_empty() {
             return;
         }
-        let before = self.store.asks.clone();
         self.store.asks.push(Ask {
             id: api::todo_id(),
             text,
+            at: String::new(),
             turn: None,
             error: None,
         });
-        let asks = &mut self.store.asks;
-        while asks.len() > ASKS_KEPT
-            && let Some(old) = asks.iter().position(|a| !a.waiting())
-        {
-            asks.remove(old);
-        }
         if self.save() {
             self.ask = TextEdit::default();
             self.send_ask();
         } else {
-            self.store.asks = before;
+            self.store.asks.pop();
         }
+    }
+
+    /// Takes a request the server wouldn't accept back to the composer, above
+    /// anything typed since.
+    fn recall_ask(&mut self, id: &str, tx: &mut Tx) {
+        let Some(at) = self
+            .store
+            .asks
+            .iter()
+            .position(|a| a.id == id && a.turn.is_none() && a.error.is_some())
+        else {
+            return;
+        };
+        let ask = self.store.asks.remove(at);
+        if !self.save() {
+            self.store.asks.insert(at, ask);
+            return;
+        }
+        let since = self.ask.text.trim();
+        let text = if since.is_empty() {
+            ask.text
+        } else {
+            format!("{}\n\n{since}", ask.text)
+        };
+        self.ask = crate::focused(&text);
+        tx.focus("ask", false);
     }
 
     /// Sends the first request waiting, or asks how it went if the server has
     /// it, one at a time.
     fn send_ask(&mut self) {
-        let Session::SignedIn(api) = &self.session else {
+        let Some(api) = self.api() else {
             return;
         };
-        if self.asking || self.path.is_none() {
+        if self.asking || self.path.is_none() || self.error.is_some() {
             return;
         }
         let Some(ask) = self.store.asks.iter().find(|a| a.waiting()).cloned() else {
             return;
         };
         self.asking = true;
-        let api = api.clone();
         self.spawn(move || {
             let result = match ask.turn {
                 None => api.ask(&ask.id, &ask.text),
@@ -1228,28 +1325,34 @@ impl State {
         });
     }
 
-    fn answered_ask(&mut self, api: &Arc<Api>, id: &str, result: Result<Turn, api::Error>) {
+    fn answered_ask(&mut self, id: &str, result: Result<Turn, api::Error>) {
         self.asking = false;
-        // Signed out meanwhile, or in as someone else: not their answer.
-        if !matches!(&self.session, Session::SignedIn(now) if Arc::ptr_eq(now, api)) {
-            self.send_ask();
-            return;
-        }
         self.ask_error = None;
         let ask = self.store.asks.iter_mut().find(|a| a.id == id);
         match result {
             Ok(turn) => {
-                let changed = turn.status != "running" && !turn.changes.is_empty();
-                if let Some(ask) = ask {
+                let finished = turn.status != "running";
+                let changed = finished && !turn.changes.is_empty();
+                // History may have delivered the answer before this poll.
+                if let Some(ask) = ask.filter(|a| a.waiting()) {
                     ask.turn = Some(turn);
                 }
                 self.save();
+                if finished {
+                    self.refresh_personal();
+                }
                 if changed {
                     self.changed_there();
                 }
             }
+            Err(api::Error::Refused(reason)) if reason.contains("sign in again") => {
+                // An older OAuth grant can still sync to-dos. Keep this
+                // request pending for the same account's new grant.
+                self.ask_error = Some(reason);
+                return;
+            }
             Err(error @ (api::Error::Refused(_) | api::Error::Conflict(_))) => {
-                if let Some(ask) = ask {
+                if let Some(ask) = ask.filter(|a| a.waiting()) {
                     ask.error = Some(error.to_string());
                 }
                 self.save();
@@ -1265,17 +1368,16 @@ impl State {
 
     /// Takes back what a request changed.
     fn undo(&mut self, id: String) {
-        let Session::SignedIn(api) = &self.session else {
+        let Some(api) = self.api() else {
             return;
         };
         if self.undoing.is_some() {
             return;
         }
-        let api = api.clone();
         self.undoing = Some(id.clone());
         self.spawn(move || {
             let result = api.undo(&id);
-            Msg::Undone(id, result)
+            Msg::Undone(api, id, result)
         });
     }
 
@@ -1300,6 +1402,9 @@ impl State {
         if tab == Tab::Pages {
             self.refresh();
         }
+        if tab == Tab::Ask {
+            self.refresh_personal();
+        }
     }
 
     fn sign_in(&mut self) {
@@ -1316,7 +1421,7 @@ impl State {
         self.session = Session::SigningIn(None);
         self.spawn(move || {
             Msg::SignInReady(
-                SignIn::begin(&server, "Outlearn Notes for iPhone", REDIRECT)
+                SignIn::begin(&server, "Guillam for iPhone", REDIRECT)
                     .inspect(SignIn::keep)
                     .map(Arc::new)
                     .map_err(|e| e.to_string()),
@@ -1370,25 +1475,54 @@ impl State {
         }
     }
 
-    /// Forgets the session and what it could read, not the to-dos the server
-    /// hasn't got.
-    fn sign_out(&mut self) {
-        self.spawn(|| {
-            Api::sign_out();
-            Msg::Restored(None, None)
-        });
-        self.session = Session::SignedOut;
-        self.store.spaces.clear();
-        self.store.todos.retain(|t| t.at.is_none() && !t.deleted);
-        // The pages they were for went with the rest.
-        for todo in &mut self.store.todos {
-            todo.topic.take_if(|t| t.page.starts_with(MADE));
+    fn api(&self) -> Option<Arc<Api>> {
+        let Session::SignedIn(api) = &self.session else {
+            return None;
+        };
+        (self.verified && self.store.owner.as_ref()?.server == api.server).then(|| api.clone())
+    }
+
+    fn reconnect(&mut self) {
+        let Session::SignedIn(api) = &self.session else {
+            return;
+        };
+        if !self.verified {
+            if !self.identifying {
+                self.identifying = true;
+                let api = api.clone();
+                self.spawn(move || {
+                    let me = api.me();
+                    Msg::Identity(api, me)
+                });
+            }
+            return;
         }
-        self.store.made.clear();
-        self.store.folded.clear();
-        self.store.asks.retain(|a| a.turn.is_none());
+        self.refresh();
+        self.sync();
+        self.refresh_personal();
+        self.send_ask();
+    }
+
+    /// Clear private views as well as storage, including after session expiry.
+    fn switch(&mut self, owner: Option<Account>) {
+        if self.store.owner.is_some() {
+            self.ask = TextEdit::default();
+            self.draft = TextEdit::default();
+        }
+        self.store.switch(owner);
+        self.verified = false;
+        self.identifying = false;
+        self.attaching = false;
+        self.leaving = false;
+        self.personal = personal::Desk::default();
+        self.syncing = false;
+        self.sync_again = false;
+        self.asking = false;
+        self.undoing = None;
         self.sync_error = None;
         self.ask_error = None;
+        self.pages_error = None;
+        self.real.clear();
         self.opened.clear();
         self.images.clear();
         self.todos = NavigationStackState::new(Screen::Todos);
@@ -1399,12 +1533,20 @@ impl State {
         self.save();
     }
 
+    fn sign_out(&mut self) {
+        self.session = Session::SigningOut;
+        self.switch(None);
+        self.spawn(|| {
+            Api::sign_out();
+            Msg::SignedOut
+        });
+    }
+
     /// Loads the Spaces and their pages again, keeping the last ones shown.
     fn refresh(&self) {
-        if let Session::SignedIn(api) = &self.session {
-            let api = api.clone();
+        if let Some(api) = self.api() {
             self.spawn(move || {
-                Msg::Spaces(api.spaces().and_then(|spaces| {
+                let result = api.spaces().and_then(|spaces| {
                     spaces
                         .into_iter()
                         .map(|space| {
@@ -1412,13 +1554,14 @@ impl State {
                             Ok(SpacePages { space, pages })
                         })
                         .collect()
-                }))
+                });
+                Msg::Spaces(api, result)
             });
         }
     }
 
     fn open_page(&mut self, space: String, page: String, tx: &mut Tx) {
-        let Session::SignedIn(api) = &self.session else {
+        let Some(api) = self.api() else {
             return;
         };
         let page = self.real(&page).to_owned();
@@ -1431,10 +1574,10 @@ impl State {
             if !matches!(self.opened.get(&page), Some(Load::Ready(_))) {
                 self.opened.insert(page.clone(), Load::Loading);
             }
-            let (api, sp, pg) = (api.clone(), space.clone(), page.clone());
+            let (sp, pg) = (space.clone(), page.clone());
             self.spawn(move || {
                 let result = api.page(&sp, &pg);
-                Msg::Page(pg, result)
+                Msg::Page(api, pg, result)
             });
         }
         let stack = match self.tab {
@@ -1462,28 +1605,81 @@ impl State {
 
     fn failed(&mut self, error: api::Error) {
         if error == api::Error::SignedOut {
-            self.session = Session::SignedOut;
+            self.sign_out();
         }
         self.pages_error = Some(error.to_string());
     }
 
     fn receive(&mut self, msg: Msg) {
+        // Ignore the entire result, including errors and in-flight flags, if
+        // this session ended. Even a new login with the same email is distinct.
+        match &msg {
+            Msg::Identity(api, _)
+            | Msg::Synced(api, _)
+            | Msg::Spaces(api, _)
+            | Msg::Page(api, ..)
+            | Msg::Answered(api, ..)
+            | Msg::Undone(api, ..)
+            | Msg::Personal(api, ..)
+            | Msg::Image(api, ..)
+                if !matches!(&self.session, Session::SignedIn(now) if Arc::ptr_eq(now, api)) =>
+            {
+                return;
+            }
+            Msg::Restored(..) if !matches!(self.session, Session::Starting) => return,
+            Msg::SignedIn(_) if !matches!(self.session, Session::Finishing) => return,
+            _ => {}
+        }
         match msg {
             Msg::Restored(Some(api), _) | Msg::SignedIn(Ok(api)) => {
+                if self
+                    .store
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.server != api.server)
+                {
+                    self.switch(None);
+                }
                 self.session = Session::SignedIn(api);
                 self.pages_error = None;
-                self.refresh();
-                self.sync();
-                self.send_ask();
+                self.reconnect();
             }
-            Msg::Synced(api, synced) => self.synced(&api, synced),
+            Msg::SignedOut => {
+                if matches!(self.session, Session::SigningOut) {
+                    self.session = Session::SignedOut;
+                }
+            }
+            Msg::Identity(api, Ok(me)) if !me.email.trim().is_empty() => {
+                let owner = Account {
+                    server: api.server.clone(),
+                    email: me.email,
+                };
+                if self.store.owner.as_ref() != Some(&owner) {
+                    self.switch(Some(owner));
+                    self.attaching = self.store.unowned().is_some();
+                }
+                self.identifying = false;
+                self.verified = true;
+                self.sync_error = None;
+                self.reconnect();
+            }
+            Msg::Identity(_, result) => {
+                self.identifying = false;
+                let error = result.err().unwrap_or(api::Error::SignedOut);
+                if error != api::Error::SignedOut {
+                    self.sync_error = Some(error.to_string());
+                    self.retry();
+                }
+                self.failed(error);
+            }
+            Msg::Synced(_, synced) => self.synced(synced),
             Msg::Retry => {
                 self.retrying = false;
-                self.sync();
-                self.send_ask();
+                self.reconnect();
             }
-            Msg::Answered(api, id, result) => self.answered_ask(&api, &id, result),
-            Msg::Undone(id, result) => {
+            Msg::Personal(_, n, result) => self.received_personal(n, result),
+            Msg::Answered(_, id, result) => self.answered_ask(&id, result),
+            Msg::Undone(_, id, result) => {
                 self.undoing = None;
                 let signed_out = result == Err(api::Error::SignedOut);
                 if let Some(ask) = self.store.asks.iter_mut().find(|a| a.id == id) {
@@ -1494,17 +1690,19 @@ impl State {
                 }
                 self.save();
                 if signed_out {
-                    self.failed(api::Error::SignedOut);
+                    return self.failed(api::Error::SignedOut);
                 }
+                self.refresh_personal();
                 self.changed_there();
             }
             Msg::Restored(None, sign_in) => {
-                if matches!(self.session, Session::Starting) {
-                    self.session = match sign_in {
-                        Some(sign_in) => Session::SigningIn(Some(sign_in)),
-                        None => Session::SignedOut,
-                    };
+                if self.store.owner.is_some() || !self.store.spaces.is_empty() {
+                    self.switch(None);
                 }
+                self.session = match sign_in {
+                    Some(sign_in) => Session::SigningIn(Some(sign_in)),
+                    None => Session::SignedOut,
+                };
                 if let Some(url) = self.answer.take() {
                     self.answered(&url);
                 }
@@ -1529,18 +1727,18 @@ impl State {
                 self.session = Session::SignedOut;
                 self.pages_error = Some(error);
             }
-            Msg::Spaces(Ok(spaces)) => {
+            Msg::Spaces(_, Ok(spaces)) => {
                 self.pages_error = None;
                 self.store.spaces = spaces;
                 self.show_made();
                 self.save();
             }
-            Msg::Spaces(Err(error)) => self.failed(error),
-            Msg::Page(id, Ok(page)) => {
+            Msg::Spaces(_, Err(error)) => self.failed(error),
+            Msg::Page(_, id, Ok(page)) => {
                 self.load_images(&page);
                 self.opened.insert(id, Load::Ready(page));
             }
-            Msg::Page(id, Err(error)) => {
+            Msg::Page(_, id, Err(error)) => {
                 // The page as last read is better than an error in its place.
                 if !matches!(self.opened.get(&id), Some(Load::Ready(_))) {
                     self.opened.insert(id, Load::Failed(error.to_string()));
@@ -1553,7 +1751,7 @@ impl State {
                     self.sync();
                 }
             }
-            Msg::Image(src, bytes) => {
+            Msg::Image(_, src, bytes) => {
                 if let Some(cache) = &self.cache {
                     self.images.insert(src, cache.load(bytes));
                 }
@@ -1580,7 +1778,7 @@ impl State {
             rune::task::spawn("notes-image", move || {
                 let id = src.trim_start_matches("att:");
                 if let Ok(bytes) = api.attachment(&space, id) {
-                    send.send(Msg::Image(src, bytes)).ok();
+                    send.send(Msg::Image(api, src, bytes)).ok();
                     if let Some(wake) = waker {
                         wake();
                     }
@@ -1653,35 +1851,38 @@ fn on_open_url(s: &mut State, url: &str, _: &mut Tx) {
 
 fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
     if visible {
-        s.refresh();
-        s.sync();
-        s.send_ask();
+        s.reconnect();
     } else {
         s.tidy();
     }
 }
 
-/// Outlearn's colours on iOS's own type and shapes. As on outlearn.education,
-/// orange marks a view's one main action and everything else is neutral.
+/// Registry paper, overcoat and tweed. Only the mark and focus use tie blue.
 fn theme(dark: bool, text_scale: f32) -> Kit {
     let hex =
         |light: &str, night: &str| rune::hex(if dark { night } else { light }).expect("a colour");
     // rune-kit's type is sized for a desktop; 1.2 brings body text to 17 pt.
     let mut k = Kit::from_palette_focus(
         PaletteSeed {
-            bg: hex("#f2efe9", "#221f1a"),
-            fg: hex("#221f1a", "#e9e5dc"),
-            accent: hex("#cc461a", "#cc461a"),
+            bg: hex("#f4f1ea", "#1c2330"),
+            fg: hex("#1c2330", "#ece8df"),
+            accent: hex("#1c2330", "#ece8df"),
         },
-        PaletteFocus::Ink,
+        PaletteFocus::Custom(hex("#3586cf", "#a8c3dc")),
     )
     .with_touch_controls(true)
     .with_text_scale(1.2 * text_scale);
     // Cards, fields and buttons lie on the page as white paper.
-    k.c.bg_base = hex("#ffffff", "#2c2924");
+    k.c.bg_base = hex("#ffffff", "#222a38");
     k.c.bg_button_neutral = k.c.bg_base;
-    k.c.layer_01 = hex("#e9e5dc", "#2c2924");
-    k.c.text_muted = hex("#67655f", "#a19c92");
+    k.c.layer_01 = hex("#ebe6db", "#2e3748");
+    k.c.layer_03 = k.c.layer_01;
+    k.c.border_strong = hex("#e1dccf", "#343e50");
+    k.c.text_muted = hex("#6b5a47", "#b8b2a6");
+    k.c.text_faint = hex("#9a9890", "#8c8a83");
+    k.c.warning.fg = hex("#a14f00", "#e5a052");
+    // A switch that's on has an ink track, and the palette's knob is ink too.
+    k.c.knob_on = k.c.bg_base;
     // Links are underlined ink.
     k.c.text_accent = k.c.text_base;
     k.radius = Radius {
@@ -1693,7 +1894,7 @@ fn theme(dark: bool, text_scale: f32) -> Kit {
     };
     let dialog = DialogMetrics {
         radius: 20.0,
-        fill: Some(hex("#ffffff", "#2c2924")),
+        fill: Some(k.c.bg_base),
         ..DialogMetrics::kit(&k)
     };
     k.metrics.dialog = Some(dialog);
@@ -1713,7 +1914,37 @@ fn matte(k: &Kit, fill: Color, label: Color) -> Kit {
 
 /// The kit for a view's one main action.
 fn main_action(k: &Kit) -> Kit {
-    matte(k, k.c.bg_accent, Color::WHITE)
+    matte(k, k.c.bg_accent, k.c.bg_base)
+}
+
+fn wordmark(k: &Kit) -> El {
+    let shade = Color::srgb(if k.dark { 0x6e93b8 } else { 0xa8c3dc });
+    let fold = rune::Shape::new().triangles(
+        [
+            [4., 20.],
+            [10.5, 4.],
+            [13., 20.],
+            [10.5, 4.],
+            [20., 20.],
+            [13., 20.],
+        ],
+        [k.c.border_focus, shade],
+    );
+    row()
+        .items_center()
+        .gap(6.0)
+        .pr(MARGIN - 4.0)
+        .child(el().size(24.0, 24.0).shape(fold).a11y_hidden())
+        .child(
+            text("GUILLAM")
+                .font(TextStyle {
+                    size: 12.0,
+                    weight: 500.0,
+                    tracking: 2.88,
+                    ..k.ty.small
+                })
+                .color(k.c.text_base),
+        )
 }
 
 /// A tab's first screen, under iOS's large title.
@@ -1728,8 +1959,8 @@ fn titled(title: &str, action: Option<El>, content: El, top: f32, k: &Kit) -> El
             text(title.to_owned())
                 .font(
                     TextStyle {
-                        size: 34.0,
-                        weight: 700.0,
+                        size: 30.0,
+                        weight: 500.0,
                         ..k.ty.body
                     }
                     .lh(41.0),
@@ -1767,6 +1998,7 @@ fn card(rows: Vec<El>, k: &Kit) -> El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = theme(cx.system_dark(), cx.system_text_scale());
+    cx.focus_ring(2.0, 2.0, k.c.border_focus);
     // The stack's page shadow shows along the screen's edge even at rest.
     let mut flat = k.clone();
     flat.elevation.floating.clear();
@@ -1784,7 +2016,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(screen),
         );
         let bar = |bottom: f32| match &s.field {
-            Some(field) => field_bar(field, bottom, &k),
+            Some(field) => field_bar(s, field, bottom, &k),
             None => tab_bar(s, bottom, &k),
         };
         let mut layer = Vec::new();
@@ -1801,7 +2033,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             root.child(bar(bottom))
         };
-        sign_out_dialog(s, &k, &mut layer);
+        confirm_dialog(s, &k, &mut layer);
         root.children(layer)
     };
     let page = |stack: &NavigationStackState<Screen>, space: &str, page: &str| {
@@ -1833,11 +2065,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 _ => NavigationPage::new(
                     "todos",
                     "To-dos",
-                    titled("To-dos", None, todos(s, &k), top, &k),
+                    titled("To-dos", Some(wordmark(&k)), todos(s, &k), top, &k),
                 )
                 .hide_bar(true),
             }),
-        Tab::Ask => return root(titled("Ask", None, ask_view(s, &k), top, &k)),
+        Tab::Ask => return root(personal::view(s, top, &k)),
         Tab::Pages => NavigationStack::new("pages-nav", &s.pages)
             .bind(|s: &mut State| &mut s.pages)
             .on_pop(|s: &mut State, _, tx| s.commit(false, tx))
@@ -1854,7 +2086,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     NavigationPage::new(
                         "pages",
                         "Pages",
-                        titled("Pages", sign_out, pages(s, &k), top, &k),
+                        titled(
+                            "Pages",
+                            sign_out.or_else(|| Some(wordmark(&k))),
+                            pages(s, &k),
+                            top,
+                            &k,
+                        ),
                     )
                     .hide_bar(true)
                 }
@@ -1869,26 +2107,54 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     )
 }
 
-fn sign_out_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let unsent = s
-        .store
-        .todos
-        .iter()
-        .filter(|t| t.at.is_some() && t.waiting())
-        .count()
-        + s.store.made.len();
-    let mut lines = vec!["Your notes stay on the server.".to_owned()];
-    if unsent > 0 {
-        let changes = if unsent == 1 { "change" } else { "changes" };
-        lines.push(format!("{unsent} {changes} not sent yet will be lost."));
-    }
-    let close = |s: &mut State| s.leaving = false;
-    Dialog::alert("sign-out-dialog", "Sign out?")
-        .description(lines.join(" "))
+fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let (title, description, action, confirm): (_, String, _, fn(&mut State)) = if s.leaving {
+        (
+            "Sign out?",
+            "Unsent changes will wait on this iPhone until you sign back in to the same account."
+                .into(),
+            "Sign out",
+            State::sign_out,
+        )
+    } else if s.attaching
+        && let (Some(owner), Some(q)) = (&s.store.owner, s.store.unowned())
+    {
+        (
+            "Send local work?",
+            format!(
+                "{} to-do or page changes and {} requests on this iPhone have no account. Send them to {} on {}?",
+                q.todos.len() + q.made.len(),
+                q.asks.len(),
+                owner.email,
+                owner.server
+            ),
+            "Send",
+            |s| {
+                if s.api().is_some() {
+                    s.store.take_queue(&None);
+                    s.show_made();
+                    if s.save() {
+                        s.reconnect();
+                    }
+                }
+            },
+        )
+    } else if let Some((title, description, action)) = s.personal.confirmation() {
+        (title, description.into(), action, State::confirm_personal)
+    } else {
+        return;
+    };
+    let close = |s: &mut State| {
+        s.leaving = false;
+        s.attaching = false;
+        s.personal.confirming = false;
+    };
+    Dialog::alert("confirm-dialog", title)
+        .description(description)
         .width(320.0)
         .fit()
         .close_button(false)
-        .open(s.leaving)
+        .open(true)
         .on_close(close)
         .child(
             row()
@@ -1897,36 +2163,36 @@ fn sign_out_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .gap(8.0)
                 .justify_end()
                 .child(
-                    Button::new("Cancel")
+                    Button::new(if s.attaching { "Not now" } else { "Back" })
                         .variant(ButtonVariant::Ghost)
                         .on_press(close)
                         .build(k)
                         .key("stay"),
                 )
                 .child(
-                    Button::new("Sign out")
+                    Button::new(action)
                         .variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut State| {
-                            s.leaving = false;
-                            s.sign_out();
+                        .on_press(move |s: &mut State| {
+                            close(s);
+                            confirm(s);
                         })
                         .build(k)
-                        .key("leave"),
+                        .key("confirm"),
                 ),
         )
         .build(k, layer);
 }
 
-/// Lucide's list-checks, sparkles and file-text.
+/// Lucide's list-checks, message-circle and file-text.
 static TODOS_ICON: Icon = Icon {
     name: "notes-todos",
     view: 24.0,
     body: r#"<path d="M13 5h8M13 12h8M13 19h8M3 17l2 2 4-4M3 7l2 2 4-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-static ASK_ICON: Icon = Icon {
-    name: "notes-ask",
+static CHAT_ICON: Icon = Icon {
+    name: "notes-chat",
     view: 24.0,
-    body: r#"<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594zM20 2v4M22 4h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 static PAGES_ICON: Icon = Icon {
     name: "notes-pages",
@@ -1938,17 +2204,36 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
     let tab = |tab: Tab, key: &'static str, label: &'static str, icon: &'static Icon| {
         let on = s.tab == tab;
         let color = if on { k.c.text_base } else { k.c.text_muted };
+        let mut mark = row().child(rune::icon(icon, 26.0).color(color));
+        let mut name = label.to_owned();
+        let n = s.personal.count();
+        if tab == Tab::Ask && n > 0 {
+            name = format!("{label}, needs you: {n}");
+            mark = mark.child(
+                text(n.to_string())
+                    .font(
+                        TextStyle {
+                            size: 12.0,
+                            weight: 600.0,
+                            ..k.ty.small
+                        }
+                        .lh(14.0),
+                    )
+                    .color(k.c.warning.fg)
+                    .absolute(28.0, 0.0),
+            );
+        }
         col()
             .key(key)
             .role("tab")
-            .label(label)
+            .label(name)
             .checked(on)
             .grow(1.0)
             .h(TAB_BAR)
             .pt(4.0)
             .gap(4.5)
             .items_center()
-            .child(rune::icon(icon, 26.0).color(color))
+            .child(mark)
             .child(
                 text(label)
                     .font(
@@ -1973,13 +2258,13 @@ fn tab_bar(s: &State, bottom: f32, k: &Kit) -> El {
             row()
                 .w_full()
                 .child(tab(Tab::Todos, "tab/todos", "To-dos", &TODOS_ICON))
-                .child(tab(Tab::Ask, "tab/ask", "Ask", &ASK_ICON))
+                .child(tab(Tab::Ask, "tab/ask", "Chat", &CHAT_ICON))
                 .child(tab(Tab::Pages, "tab/pages", "Pages", &PAGES_ICON)),
         )
 }
 
 /// Above the keyboard while a field is open, in place of the tabs.
-fn field_bar(field: &Field, bottom: f32, k: &Kit) -> El {
+fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
     let button = |key: &'static str, label: &'static str, weight: f32| {
         row()
             .key(key)
@@ -2001,15 +2286,19 @@ fn field_bar(field: &Field, bottom: f32, k: &Kit) -> El {
     };
     let mut bar = row().w_full().h(TAB_BAR).items_center();
     if let Entry::Reword(key) = &field.entry {
-        let key = key.clone();
+        let to_delete = key.clone();
         bar = bar.child(button("field/delete", "Delete", 400.0).on_press(
             move |s: &mut State, tx: &mut Tx| {
-                if s.delete(&key) {
+                if s.delete(&to_delete) {
                     s.field = None;
                     tx.blur();
                 }
             },
         ));
+        if s.can_bring_back(key, &field.edit.text) {
+            bar = bar
+                .child(button("field/bring-back", "Bring back", 500.0).on_press(State::bring_back));
+        }
     }
     let done = button("field/done", "Done", 600.0).on_press(|s: &mut State, tx: &mut Tx| {
         s.commit(false, tx);
@@ -2215,6 +2504,9 @@ fn todos(s: &State, k: &Kit) -> El {
         .filter(|t| !t.deleted && (!t.done || t.lingers))
         .collect();
     let mut list = col().key("list").w_full().pb(24.0);
+    if let Some(needs) = personal::needs_you(s, k) {
+        list = list.child(needs.mb(12.0));
+    }
     if shown.is_empty() {
         list = list.child(note("Nothing to do.", k));
     }
@@ -2419,7 +2711,7 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
             .shrink_by(0.0)
     };
     let (message, button) = match &s.session {
-        Session::Starting => return None,
+        Session::Starting | Session::SigningOut => return None,
         Session::SignedOut => (
             match &s.pages_error {
                 Some(error) => error.clone(),
@@ -2450,7 +2742,10 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
                 1 => format!("1 change waiting to send. {error}"),
                 n => format!("{n} changes waiting to send. {error}"),
             };
-            (message, Some(action("Retry", "banner/retry", State::sync)))
+            (
+                message,
+                Some(action("Retry", "banner/retry", State::reconnect)),
+            )
         }
     };
     let banner = row()
@@ -2584,59 +2879,153 @@ fn new_todo_row(s: &State, k: &Kit) -> El {
     field(s, line, "Add a to-do", k)
 }
 
-/// The assistant: what to ask, then the requests made, newest first.
+/// The chat: what needs the person, the conversation with the newest last, and
+/// the composer, just above the tabs or the keyboard.
 fn ask_view(s: &State, k: &Kit) -> El {
+    let mut body = col().w_full().h_full();
+    // While typing, the keyboard leaves room for the conversation only.
+    if !s.ask.focused
+        && let Some(open) = personal::summary(s, k)
+    {
+        body = body.child(open.mb(8.0));
+    }
+    let asks = &s.store.asks;
+    let mut list = col().key("asks").w_full().pt(8.0).pb(16.0).gap(20.0);
+    if asks.is_empty() {
+        list = list.child(if personal::loading(s) {
+            note("Loading…", k)
+        } else {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(note(
+                    "Ask about your pages, add to-dos or plan a follow-up.",
+                    k,
+                ))
+                .child(starters(s, k))
+        });
+    }
+    let hidden = if s.personal.earlier {
+        0
+    } else {
+        asks.len().saturating_sub(RECENT)
+    };
+    if hidden > 0 {
+        list = list.child(
+            row().w_full().justify_center().child(
+                Button::new("Earlier messages")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut State| s.personal.earlier = true)
+                    .build(k)
+                    .key("ask/earlier"),
+            ),
+        );
+    }
+    let sending = asks.iter().find(|a| a.waiting()).map(|a| &a.id);
+    let year = crate::this_year();
+    let mut day = String::new();
+    for ask in &asks[hidden..] {
+        if !ask.at.is_empty() {
+            let date = crate::sydney_date(&ask.at, year);
+            if date != day {
+                list = list.child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .child(text(date.clone()).font(k.ty.small).color(k.c.text_muted)),
+                );
+                day = date;
+            }
+        }
+        list = list.child(ask_row(s, ask, sending == Some(&ask.id), k));
+    }
+    body = body.child(
+        col()
+            .key("ask-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+            .child(list),
+    );
+    body = body.children(personal::progress(s, k));
+    if let Some(error) = &s.error {
+        body = body.child(note(error, k).key("error").color(k.c.text_base));
+    }
+    if !s.verified
+        && let Some(banner) = banner(s, k)
+    {
+        body = body.child(banner.mb(8.0));
+    }
+    body.child(composer(s, k))
+}
+
+fn composer(s: &State, k: &Kit) -> El {
     let field = TextArea::new(&s.ask)
-        .label("Ask or add anything")
-        .placeholder("Ask or add anything")
+        .label("Ask Guillam")
+        .placeholder("Ask Guillam")
         .auto_grow(1, 6)
         .on_edit(|s: &mut State| &mut s.ask)
         .plain()
         .width(None)
         .build(k)
         .key("ask")
-        .w_full();
-    let send = Button::new("Ask")
+        .grow(1.0)
+        .min_w(0.0);
+    let send = Button::new("Send")
         .variant(ButtonVariant::Contrast)
         .disabled(s.ask.text.trim().is_empty())
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.ask();
             // The keyboard would cover the answer and its Undo.
             tx.blur();
+            tx.scroll_to_bottom("ask-scroll");
         })
         .build(&main_action(k))
-        .key("ask/send");
-    let box_ = col()
-        .w_full()
-        .px(MARGIN - 8.0)
-        .py(8.0)
-        .gap(4.0)
+        .key("ask/send")
+        .shrink_by(0.0);
+    row()
+        .mx(MARGIN)
+        .mb(8.0)
+        .pl(6.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(6.0)
+        .items_end()
+        .radius(20.0)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_strong)
         .child(field)
-        .child(row().w_full().justify_end().child(send));
-    let mut body = col()
-        .w_full()
-        .h_full()
-        .child(card(vec![box_], k).mt(4.0).mb(12.0));
-    if let Some(error) = &s.error {
-        body = body.child(note(error, k).key("error").color(k.c.text_base));
+        .child(send)
+}
+
+/// Words for the composer to start from, where nothing's been asked yet.
+fn starters(s: &State, k: &Kit) -> El {
+    let mut list = row().w_full().px(MARGIN).gap(8.0).flex_wrap();
+    // Not over something being written.
+    if !s.ask.text.trim().is_empty() {
+        return list;
     }
-    if !matches!(s.session, Session::SignedIn(_))
-        && let Some(banner) = banner(s, k)
+    for (i, (label, words)) in [
+        ("What’s still to do?", "What’s still to do?"),
+        ("Add a to-do", "Add a to-do: "),
+        ("Plan a follow-up", "Follow up on "),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        body = body.child(banner);
+        list = list.child(
+            Button::new(label)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.ask = crate::focused(words);
+                    tx.focus("ask", false);
+                })
+                .build(k)
+                .key(format!("starter/{i}")),
+        );
     }
-    let mut list = col().key("asks").w_full().pb(24.0).gap(24.0);
-    if s.store.asks.is_empty() {
-        list = list.child(note(
-            "Add several to-dos in one go, find something in your notes, or start a page. It works in your personal Space, and you can undo what it changes.",
-            k,
-        ));
-    }
-    let sending = s.store.asks.iter().find(|a| a.waiting()).map(|a| &a.id);
-    for ask in s.store.asks.iter().rev() {
-        list = list.child(ask_row(s, ask, sending == Some(&ask.id), k));
-    }
-    body.child(scroll("ask-scroll", list))
+    list
 }
 
 /// One request, its answer, what it changed and where it looked.
@@ -2660,7 +3049,7 @@ fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
         .child(asked);
     if ask.waiting() {
         let status = match (&s.session, &s.ask_error) {
-            (Session::SignedIn(_), None) if sending => "Working on it…".into(),
+            (Session::SignedIn(_), None) if sending && s.asking => "Working on it…".into(),
             (Session::SignedIn(_), Some(error)) if sending => format!("Waiting to send. {error}"),
             _ => "Waiting to send.".into(),
         };
@@ -2668,7 +3057,21 @@ fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
     }
     let Some(turn) = &ask.turn else {
         let error = ask.error.as_deref().unwrap_or_default();
-        return item.child(note(error, k).py(0.0).color(c.text_base));
+        let id = ask.id.clone();
+        return item
+            .child(
+                note(&format!("Not sent. {error}"), k)
+                    .py(0.0)
+                    .color(c.text_base),
+            )
+            .child(
+                row().w_full().px(MARGIN).justify_end().child(
+                    Button::new("Edit")
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.recall_ask(&id, tx))
+                        .build(k)
+                        .key(format!("recall/{}", ask.id)),
+                ),
+            );
     };
     if let Some(answer) = turn.answer.as_ref().filter(|a| !a.is_empty()) {
         item = item.child(
@@ -2685,7 +3088,7 @@ fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
         let (space, page) = (space.clone(), page.id.clone());
         move |s: &mut State, tx: &mut Tx| s.show_page(space.clone(), page.clone(), tx)
     };
-    let mut rows = Vec::new();
+    let mut rows = personal::followups(s, &ask.id, k);
     for (i, change) in turn.changes.iter().enumerate() {
         let on = &change.page.title;
         let what = match (&*change.state, &*change.kind) {
@@ -2731,7 +3134,7 @@ fn ask_row(s: &State, ask: &Ask, sending: bool, k: &Kit) -> El {
         item = item.child(
             row().w_full().px(MARGIN).child(
                 Button::new(if undoing { "Undoing…" } else { "Undo" })
-                    .disabled(s.undoing.is_some())
+                    .disabled(!s.verified || s.undoing.is_some())
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         s.undo(id.clone());
                         // Focus would go back to the field, and the keyboard with it.
@@ -2872,6 +3275,15 @@ fn pages(s: &State, k: &Kit) -> El {
         return sign_in(s, k);
     }
     let mut list = col().w_full().pb(24.0);
+    if s.verified && s.store.unowned().is_some() {
+        list = list.child(
+            Button::new("Send local work…")
+                .on_press(|s: &mut State| s.attaching = true)
+                .build(k)
+                .key("attach")
+                .mx(MARGIN),
+        );
+    }
     if let Some(error) = &s.pages_error {
         list = list.child(note(error, k).key("error"));
     } else if s.store.spaces.is_empty() {
@@ -2924,6 +3336,7 @@ fn sign_in(s: &State, k: &Kit) -> El {
     let mut card = col().w_full().px(MARGIN).pt(8.0).gap(12.0);
     match &s.session {
         Session::Starting => return card.child(line("Opening…")),
+        Session::SigningOut => return card.child(line("Signing out…")),
         Session::Finishing => return card.child(line("Signing in…")),
         Session::SigningIn(sign_in) => {
             card = card.child(line("Finish signing in with Safari."));
@@ -2950,7 +3363,7 @@ fn sign_in(s: &State, k: &Kit) -> El {
         card = card.child(
             TextInput::new(&s.server)
                 .label("Server")
-                .placeholder("https://notes.example.com")
+                .placeholder("https://guillam.example.com")
                 .on_edit(|s: &mut State| &mut s.server)
                 .on_submit(|s: &mut State, _: &mut Tx| s.sign_in())
                 .build(k)
@@ -3223,7 +3636,7 @@ fn sample(s: &mut State) {
             ],
         },
         SpacePages {
-            space: space("sp_team", "team", "Notes team"),
+            space: space("sp_team", "team", "Guillam team"),
             pages: vec![summary("pg_releases", "releases", "Releases")],
         },
     ];
@@ -3254,10 +3667,20 @@ fn sample(s: &mut State) {
     }
 }
 
+fn sample_session(s: &mut State, api: Arc<Api>) {
+    s.store.owner = Some(Account {
+        server: api.server.clone(),
+        email: "sam@example.com".into(),
+    });
+    s.verified = true;
+    s.session = Session::SignedIn(api);
+    s.received_personal(0, Ok(api::Personal::default()));
+}
+
 fn sample_asks(s: &mut State) {
     sample(s);
     s.tab = Tab::Ask;
-    s.session = Session::SignedIn(Arc::new(Api::unreachable()));
+    sample_session(s, Arc::new(Api::unreachable()));
     let page = |id: &str, title: &str| api::PageRef {
         id: id.into(),
         title: title.into(),
@@ -3271,6 +3694,11 @@ fn sample_asks(s: &mut State) {
     let ask = |id: &str, text: &str, answer: &str, sources, changes| Ask {
         id: id.into(),
         text: text.into(),
+        at: if id == "c" {
+            "2027-01-05T23:00:00Z".into()
+        } else {
+            "2027-01-03T22:10:00Z".into()
+        },
         turn: Some(Turn {
             status: "done".into(),
             answer: Some(answer.into()),
@@ -3314,6 +3742,7 @@ fn sample_asks(s: &mut State) {
         Ask {
             id: "d".into(),
             text: "Which seeds did I order last spring?".into(),
+            at: String::new(),
             turn: None,
             error: None,
         },
@@ -3375,6 +3804,15 @@ pub fn run() {
                 s.tab = Tab::Pages;
             }),
             ("ask", sample_asks),
+            ("ask-proposal", personal::sample_proposal),
+            ("ask-refused", |s| {
+                sample_asks(s);
+                let last = s.store.asks.last_mut().expect("the sample");
+                last.error = Some("Keep it to 4000 characters.".into());
+            }),
+            ("needs-you", personal::sample_needs),
+            ("followups", personal::sample_review),
+            ("memory", personal::sample_memory),
             ("ask-empty", |s| {
                 s.session = Session::SignedOut;
                 s.tab = Tab::Ask;
@@ -3383,7 +3821,7 @@ pub fn run() {
         ],
         // San Francisco, which iOS keeps under these names.
         families: ("System Font", ".SF UI Mono"),
-        ..AppSpec::new("Notes", (390.0, 844.0), init, view)
+        ..AppSpec::new("Guillam", (390.0, 844.0), init, view)
     })
     .on_open_url(on_open_url)
     .on_visibility(on_visibility)
@@ -3462,7 +3900,7 @@ mod tests {
         let id = kept[0].id.clone();
 
         // Signed in, but out of reach: it's still to go, under the same ID.
-        rt.state.session = Session::SignedIn(api.clone());
+        sample_session(&mut rt.state, api.clone());
         let answer = |s: &mut State, result| {
             s.asking = true;
             s.receive(Msg::Answered(api.clone(), id.clone(), result));
@@ -3494,7 +3932,13 @@ mod tests {
         assert!(!rt.state.asking);
         tap(&mut rt, &undo);
         assert_eq!(rt.state.undoing.as_deref(), Some(&*id));
-        rt.update(|s, _| s.receive(Msg::Undone(id.clone(), Ok(turn("done", "undone")))));
+        rt.update(|s, _| {
+            s.receive(Msg::Undone(
+                api.clone(),
+                id.clone(),
+                Ok(turn("done", "undone")),
+            ))
+        });
         rt.frame(1.0 / 60.0);
         assert!(rt.find(&undo).is_none());
         let kept = Store::load(&path).expect("reads").asks;
@@ -3515,6 +3959,151 @@ mod tests {
         assert_eq!(waiting, [false, false, true]);
         assert!(rt.state.asking);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn local_work_waits_for_consent_and_returns_only_to_its_owner() {
+        let account = |server: &str, email: &str| {
+            Some(Account {
+                server: server.into(),
+                email: email.into(),
+            })
+        };
+        let alice = account("https://one.example", "alice@example.com");
+        let mut store: Store = serde_json::from_str(
+            r#"{
+            "spaces": [], "todos": [{"id":"t", "text":"Milk", "topic":null, "done":false}],
+            "asks": [{"id":"a", "text":"Eggs", "turn":null, "error":null}]
+        }"#,
+        )
+        .unwrap();
+        store.switch(alice.clone());
+        assert!(store.asks.is_empty() && store.todos.is_empty());
+        assert!(store.unowned().is_some());
+        store.take_queue(&None);
+        assert_eq!(store.asks[0].id, "a");
+        assert_eq!(store.todos[0].id, "t");
+        store.switch(None);
+        let mut store: Store =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        for other in [
+            account("https://one.example", "bob@example.com"),
+            account("https://two.example", "alice@example.com"),
+        ] {
+            store.switch(other);
+            assert!(store.asks.is_empty() && store.todos.is_empty());
+            assert!(store.unowned().is_none());
+        }
+        store.switch(alice);
+        assert_eq!(store.asks[0].id, "a");
+        assert_eq!(store.todos[0].id, "t");
+    }
+
+    #[test]
+    fn no_sends_before_me_and_no_old_results_after_sign_out() {
+        let mut s = init();
+        let path = scratch("session");
+        s.path = Some(path.clone());
+        let api = Arc::new(Api::unreachable());
+        s.session = Session::SignedIn(api.clone());
+        s.add_to("Milk", None);
+        s.ask = TextEdit::new("Eggs");
+        s.ask();
+        assert!(!s.asking && !s.syncing);
+        s.receive(Msg::Identity(
+            api.clone(),
+            Ok(api::Me {
+                email: "sam@example.com".into(),
+                name: "Sam".into(),
+            }),
+        ));
+        assert!(s.attaching && s.store.asks.is_empty() && s.store.todos.is_empty());
+        s.switch(None);
+        s.session = Session::SignedIn(Arc::new(Api::unreachable()));
+        s.undoing = Some("other".into());
+        s.receive(Msg::Undone(
+            api.clone(),
+            "old".into(),
+            Err(api::Error::SignedOut),
+        ));
+        s.receive(Msg::Page(
+            api,
+            "old".into(),
+            Ok(blank_page("old", "Old".into())),
+        ));
+        assert_eq!(s.undoing.as_deref(), Some("other"));
+        assert!(s.opened.is_empty() && matches!(s.session, Session::SignedIn(_)));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn needs_you_opens_the_review_and_memory_is_reachable_from_ask() {
+        let mut s = init();
+        personal::sample_needs(&mut s);
+        let mut rt = runtime(s);
+        assert!(rt.state.draft.focused);
+        tap(&mut rt, "needs-you");
+        assert!(rt.state.tab == Tab::Ask);
+        for key in [
+            "follow-due",
+            "follow-draft",
+            "follow-save",
+            "follow-done",
+            "follow-cancel",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        tap(&mut rt, "back-to-ask");
+        tap(&mut rt, "memory");
+        assert!(rt.find("memory-text").is_some() && rt.find("weekly").is_some());
+        tap(&mut rt, "memory-clear");
+        assert!(rt.find("confirm").is_some());
+    }
+
+    #[test]
+    fn the_chat_runs_down_to_a_docked_composer_and_takes_back_what_was_refused() {
+        let path = scratch("chat");
+        let mut s = init();
+        sample_asks(&mut s);
+        s.path = Some(path.clone());
+        for n in 0..RECENT {
+            let mut old = s.store.asks[1].clone();
+            old.id = format!("old-{n}");
+            s.store.asks.insert(0, old);
+        }
+        s.store.asks.last_mut().unwrap().error = Some("Too long.".into());
+        let mut rt = runtime(s);
+        let y =
+            |rt: &Runtime<State>, key: &str| rt.find(key).unwrap_or_else(|| panic!("no {key}")).1;
+        // The newest is last, just above the composer, which is by the tabs.
+        assert!(y(&rt, "ask/c") < y(&rt, "ask/d"));
+        assert!(y(&rt, "recall/d") < y(&rt, "ask"));
+        assert!(y(&rt, "ask") < y(&rt, "tab/ask"));
+        assert!(y(&rt, "ask") > 844.0 / 2.0);
+        // The sample's four, then the eight newest of those before them.
+        assert!(rt.find("ask/old-11").is_none());
+
+        rt.state.ask = TextEdit::new("And the beans?");
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "recall/d");
+        assert_eq!(
+            rt.state.ask.text,
+            "Which seeds did I order last spring?\n\nAnd the beans?"
+        );
+        assert!(rt.state.store.asks.iter().all(|a| a.id != "d"));
+
+        rt.update(|s, _| s.personal.earlier = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("ask/old-11").is_some());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_switch_thats_on_shows_its_thumb() {
+        for dark in [false, true] {
+            let k = theme(dark, 1.0);
+            assert_ne!(k.c.knob_on, k.c.bg_accent, "dark: {dark}");
+        }
     }
 
     #[test]
@@ -3849,7 +4438,7 @@ mod tests {
         type_in(&mut rt, "Pack");
         let id = rt.state.store.made[0].page.id.clone();
         let api = Arc::new(Api::unreachable());
-        rt.state.session = Session::SignedIn(api.clone());
+        sample_session(&mut rt.state, api.clone());
         let real = PageSummary {
             id: "pg_camp".into(),
             path: "year-9-camp".into(),
@@ -3860,7 +4449,7 @@ mod tests {
             made: vec![(id, real)],
             ..Synced::default()
         };
-        rt.update(|s, _| s.synced(&api, synced));
+        rt.update(|s, _| s.receive(Msg::Synced(api.clone(), synced)));
         rt.frame(1.0 / 60.0);
         // Still typing in it.
         type_in(&mut rt, " tents");
@@ -3897,8 +4486,7 @@ mod tests {
         let mut s = init();
         sample(&mut s);
         s.path = Some(path.clone());
-        let api = Arc::new(Api::unreachable());
-        s.session = Session::SignedIn(api.clone());
+        sample_session(&mut s, Arc::new(Api::unreachable()));
         s.store.spaces[0].pages.push(PageSummary {
             id: "pg".into(),
             path: "shopping".into(),

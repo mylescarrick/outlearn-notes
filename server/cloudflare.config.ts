@@ -30,6 +30,8 @@ export default defineConfig({
       SPACE: bindings.durableObject({ worker: "notes", exportName: "Space" }),
       // One per user, named by user ID (src/assistant.ts).
       ASSISTANT: bindings.durableObject({ worker: "notes", exportName: "Assistant" }),
+      // A fresh, network-isolated Worker for each Code Mode call (src/codemode.ts).
+      LOADER: bindings.workerLoader(),
       // The assistant's models. Workers AI has no local version and `cf dev`
       // won't start with it signed out, so locally it takes NOTES_AI=1 and a
       // login (README, "Developing"). Without it the assistant can't answer.

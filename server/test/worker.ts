@@ -58,6 +58,8 @@ export class FakeAI extends WorkerEntrypoint {
           function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }
       : { role: "assistant", content: script.heard
           ? input.messages.slice(0, at).filter((m) => m.role === "user").map((m) => text(m.content)).join("\\n")
+          : script.toolResult ? text(input.messages.at(-1).content)
+          : script.context ? input.messages.filter((m) => m.role === "system").map((m) => text(m.content)).join("\\n")
           : script.answer ?? "Done." }
     const chunks = [{ delta, index: 0 }, { delta: {}, index: 0, finish_reason: call ? "tool_calls" : "stop" }]
     const body = chunks.map((c) => "data: " + JSON.stringify({ id: "x", model, object: "chat.completion.chunk", choices: [c] }) + "\\n\\n").join("") + "data: [DONE]\\n\\n"
@@ -138,6 +140,7 @@ export async function signIn(
   origin: string,
   email?: string,
   redirect = "http://127.0.0.1:9999/callback",
+  personal = false,
 ) {
   const reg = await fetch(`${origin}/register`, {
     method: "POST",
@@ -162,6 +165,7 @@ export async function signIn(
     code_challenge: challenge,
     code_challenge_method: "S256",
     resource: `${origin}/mcp`,
+    ...(personal ? { scope: "guillam:personal" } : {}),
     ...(email ? { login_hint: email } : {}),
   })
   const authorize = `${origin}/authorize?${query}`
@@ -178,7 +182,7 @@ export async function signIn(
   const approved = await fetch(authorize, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", origin },
-    body: "decision=allow",
+    body: personal ? "decision=personal" : "decision=allow",
     redirect: "manual",
   })
   const location = approved.headers.get("location")

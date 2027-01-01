@@ -1,4 +1,4 @@
-# Notes server
+# Guillam server
 
 A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 
@@ -10,7 +10,9 @@ A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 | `src/auth.ts` | `/authorize`: Cloudflare Access signs the user in (Google or one-time PIN); this page checks Access's JWT, asks the user to approve the client, and completes the grant. |
 | `src/mcp.ts` | The MCP tools and the `notes://<space>/<page>` resources, on the Agents SDK's `createMcpHandler` (MCP SDK v2). Thin: each tool calls one operation. |
 | `src/api.ts` | The macOS and iPhone apps' JSON API under `/mcp/api/`: read `me`, `spaces`, a Space's `pages` and one page; create a page, apply block edits, move it with its subpages or archive and restore it (`PATCH`, `path`, `archived`), and save a version; list, add, tick, reword and delete `todos`; `search` page text. Under `/mcp` so the same OAuth tokens work; as thin as the tools. A block edit with `expect` (the text it was based on) is refused with 409 if the block changed since. |
-| `src/assistant.ts` | The `Assistant` Durable Object, one per user: Pi (the Agents SDK's `PiHarness`, in beta) with six tools over `ops.ts`, in the personal Space only. Its edits are authored "Assistant for <name>", and each request records how to undo its changes. The apps reach it at `/mcp/api/assistant`. |
+| `src/assistant.ts` | One `Assistant` Durable Object per user. The Agents SDK's `PiHarness` and Lifecycle jobs share its alarm. Pi uses `ops.ts` in the Personal Space only and records changes for Undo. |
+| `src/followups.ts` | Revision-checked review cards in the Assistant's SQLite. The page owns the task. Only an explicit Done decision ticks it through `ops.ts`. |
+| `src/codemode.ts` | Read-only Code Mode in a fresh Dynamic Worker with no outbound network or host bindings. Only personal search, page and to-do reads cross the boundary. |
 | `src/ops.ts` | Every operation, with the role check in D1 before it touches a Space. The MCP tools and the JSON API both call these. |
 | `src/space.ts` | The `Space` Durable Object, one per Space: the single writer. Pages live in its SQLite (with FTS5 search), and it commits them to the Space's Artifacts repo in batches. |
 | `src/git.ts`, `src/memory-fs.ts` | isomorphic-git on an in-memory filesystem, because the Artifacts binding can't write files. The clone stays warm in the Durable Object. |
@@ -18,6 +20,28 @@ A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 | D1 (`migrations/`) | Users, Spaces and memberships (`owner`, `editor`, `viewer`). |
 | R2 | Attachments, at `spaces/<spaceId>/att/<attId>/<filename>`. |
 | Artifacts | One repo per Space: `u-<id>` for a personal Space, `t-<id>` for a Team Space. Pages are `pages/<path>.md`; archived pages move to `archive/<path>.md`. |
+
+### Personal access and persistence
+
+Native clients request `guillam:personal`. The Worker checks both consent and token scope on every
+assistant route. Existing grants can still edit notes but must sign in again to use Chat. An ordinary
+MCP grant cannot read requests, edit memory or approve a follow-up. It can still change the underlying
+pages. Roll out the server and clients together and check Dynamic Workers availability on the account.
+
+`GET /mcp/api/assistant` returns the newest 50 requests, open cards, 20 recent closed cards, memory
+and the optional Monday brief. POST there with `{id,text}` to start a request; retry with the same
+pair after a lost reply. `POST /mcp/api/assistant/review` accepts `propose`, `save`, `cancel`, `done`,
+`memory` and `weekly`. Stale decisions return 409. Read again before deciding. Only stable rich
+to-do IDs qualify. A change to a draft's source pauses the schedule. Cancellation leaves the task alone.
+
+After 30 minutes idle Pi starts a fresh context. It can recall matching requests across sessions.
+Saving Memory resets that context and limits future recall to newer work. History is retained in the
+Assistant, separate from the Space's Git history. A weekly brief compares open rich tasks with the
+previous snapshot. Neither the brief nor a scheduled follow-up needs a model call.
+
+Code Mode has a five-second deadline, a 100 ms CPU limit and 12 personal reads per execution.
+The bridge limits aggregate data to 100,000 characters and the answer to 8,000. No writes, approvals,
+memory, conversation history, credentials or external connectors are available through that bridge.
 
 ### Commit batching
 

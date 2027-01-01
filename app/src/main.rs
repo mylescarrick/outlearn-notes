@@ -1,4 +1,4 @@
-//! Notes for macOS: your Spaces and pages, read and edited through the Notes
+//! Guillam for macOS: your Spaces and pages, read and edited through the Notes
 //! server's JSON API.
 //!
 //! A page edits in place in a rich editor that offers only what Markdown can
@@ -22,6 +22,7 @@
 
 mod api;
 mod doc;
+mod guillam;
 mod palette;
 mod phone;
 mod rich;
@@ -78,6 +79,9 @@ enum Msg {
     Spaces(Result<(Me, Vec<Space>), api::Error>),
     Pages(String, Result<Vec<PageSummary>, api::Error>),
     Page(String, String, Result<Page, api::Error>),
+    Guillam(u64, Result<guillam::Reply, api::Error>),
+    /// A page changed by Guillam, only while still showing the same version.
+    ChangedPage(String, String, Result<Page, api::Error>),
     /// A save's result: the run it came from (`None`: an object's source),
     /// the block before that run, and the blocks it wrote.
     Saved {
@@ -276,6 +280,39 @@ pub enum Place {
     Home(String),
 }
 
+/// What the window gives its room to, kept on this Mac. Chat and the page sit
+/// side by side when the window has room; otherwise `front` shows on its own.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Desk {
+    pub both: bool,
+    pub front: Front,
+    /// Chat's share of the width the two have between them.
+    pub share: f32,
+    /// The sidebar's width.
+    pub sidebar: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Front {
+    Chat,
+    Page,
+}
+
+impl Default for Desk {
+    fn default() -> Desk {
+        Desk {
+            both: true,
+            front: Front::Chat,
+            share: 0.5,
+            sidebar: 260.0,
+        }
+    }
+}
+
+/// Seconds after the desk last changed before it's written down.
+const DESK_AFTER: f64 = 0.5;
+
 /// How long an Undo notice shows, as the iPhone app's does.
 const UNDO_FOR: f64 = 6.0;
 
@@ -315,6 +352,27 @@ pub struct Capture {
 
 /// The page a phone or the assistant files a to-do on when it has no topic.
 pub const INBOX: &str = "to-dos";
+
+/// A follow-up already has a Sydney wall time. Midnight UTC keeps its date.
+fn followup_time(due: &str) -> String {
+    let Some((day, time)) = due.split_once(' ') else {
+        return due.to_owned();
+    };
+    let Some((hour, minute)) = time.split_once(':') else {
+        return due.to_owned();
+    };
+    let Ok(hour @ 0..=23) = hour.parse::<u8>() else {
+        return due.to_owned();
+    };
+    let date = sydney_date(&format!("{day}T00:00:00Z"), this_year());
+    let period = if hour < 12 { "am" } else { "pm" };
+    let hour = (hour + 11) % 12 + 1;
+    if minute == "00" {
+        format!("{date}, {hour}{period} Sydney")
+    } else {
+        format!("{date}, {hour}:{minute}{period} Sydney")
+    }
+}
 
 /// "29 Dec" for a UTC timestamp, in Sydney time, with the year when it isn't
 /// `this_year`. Sydney is UTC+11 from the first Sunday in October to the
@@ -466,6 +524,7 @@ pub struct State {
     pub undo: Option<Undo>,
     /// Quick capture, while it's open.
     pub capture: Option<Capture>,
+    guillam: guillam::Panel,
     /// Places shown before this one, oldest first, and those gone back from.
     pub back: Vec<Place>,
     pub ahead: Vec<Place>,
@@ -510,6 +569,12 @@ pub struct State {
     /// What an editor binds to when its target is gone.
     pub(crate) scratch: TextEdit,
     pub sidebar: PaneState,
+    pub desk: Desk,
+    /// Where the desk is kept (not in headless runs), as last seen, and when
+    /// to write it.
+    desk_file: Option<PathBuf>,
+    desk_seen: Desk,
+    desk_due: Option<f64>,
     api: Option<Arc<Api>>,
     send: Sender<Msg>,
     receive: Receiver<Msg>,
@@ -558,6 +623,7 @@ fn init() -> State {
         palette: None,
         undo: None,
         capture: None,
+        guillam: guillam::Panel::new(),
         back: Vec::new(),
         ahead: Vec::new(),
         traveling: false,
@@ -574,7 +640,11 @@ fn init() -> State {
         focus_due: None,
         next_key: 0,
         scratch: TextEdit::default(),
-        sidebar: PaneState::new(260.0).range(180.0, 480.0),
+        sidebar: PaneState::new(Desk::default().sidebar).range(180.0, 480.0),
+        desk: Desk::default(),
+        desk_file: None,
+        desk_seen: Desk::default(),
+        desk_due: None,
         api: None,
         send,
         receive,
@@ -649,7 +719,58 @@ impl State {
             receive,
             waker: self.waker.clone(),
             place_file: self.place_file.clone(),
+            // How the window is laid out is the Mac's, not the account's.
+            sidebar: self.sidebar,
+            desk: self.desk,
+            desk_file: self.desk_file.clone(),
+            desk_seen: self.desk_seen,
+            desk_due: self.desk_due,
             ..init()
+        }
+    }
+
+    /// Brings the page forward after something opens it: beside the chat, or
+    /// in its place when the window is narrow.
+    pub fn reveal_page(&mut self) {
+        if self.desk.front == Front::Chat {
+            self.desk.both = true;
+        }
+        self.desk.front = Front::Page;
+    }
+
+    /// Gives the chat the whole window.
+    pub fn show_chat_alone(&mut self) {
+        self.desk.both = false;
+        self.desk.front = Front::Chat;
+    }
+
+    pub fn show_page_alone(&mut self) {
+        self.desk.both = false;
+        self.desk.front = Front::Page;
+    }
+
+    /// Writes the desk down once it has settled; dragging changes it often.
+    fn keep_desk(&mut self, clock: f64, tx: &mut Tx) {
+        self.desk.sidebar = self.sidebar.width();
+        if self.desk != self.desk_seen {
+            self.desk_seen = self.desk;
+            self.desk_due = Some(clock + DESK_AFTER);
+        }
+        let Some(due) = self.desk_due else {
+            return;
+        };
+        if clock < due {
+            tx.wake_at(due);
+            return;
+        }
+        self.desk_due = None;
+        if let Some(path) = &self.desk_file
+            && let Ok(json) = serde_json::to_vec(&self.desk)
+        {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            std::fs::write(path, json).ok();
         }
     }
 
@@ -663,6 +784,7 @@ impl State {
     }
 
     pub fn select(&mut self, space: String, page: String) {
+        self.open_due = None;
         self.arrive(Place::Page(space.clone(), page.clone()));
         self.finish_edit();
         self.home = None;
@@ -1857,7 +1979,7 @@ impl State {
             for (name, source) in named {
                 let read = match source {
                     Source::File(path) => match image_type(&path) {
-                        None => Err(format!("{name} isn't an image Notes can show.")),
+                        None => Err(format!("{name} isn't an image Guillam can show.")),
                         Some(kind) => std::fs::read(&path)
                             .map(|bytes| (kind, bytes))
                             .map_err(|e| format!("Couldn't read {name}: {e}")),
@@ -1965,6 +2087,10 @@ impl State {
     pub fn start_naming(&mut self, space: &str, parent: Option<String>) {
         if !self.can_edit_in(space) {
             return;
+        }
+        // A topic is named on its Space's home when that's open.
+        if parent.is_none() && self.home.as_ref().is_some_and(|h| h.space == space) {
+            self.reveal_page();
         }
         self.collapsed.remove(space);
         self.naming = Some(Naming {
@@ -2094,15 +2220,20 @@ impl State {
     /// when its home is shown already, folds its pages away or back.
     pub fn press_space(&mut self, space: &str) {
         if self.home.as_ref().is_some_and(|h| h.space == space) {
-            self.toggle_space(space);
+            if self.desk.both || self.desk.front == Front::Page {
+                self.toggle_space(space);
+            }
+            self.reveal_page();
             return;
         }
+        self.reveal_page();
         self.collapsed.remove(space);
         self.open_home(space);
     }
 
     /// Shows a Space's home, and loads what it needs.
     pub fn open_home(&mut self, space: &str) {
+        self.open_due = None;
         self.arrive(Place::Home(space.to_string()));
         self.finish_edit();
         self.notice = None;
@@ -2362,6 +2493,7 @@ impl State {
 
     /// Shows a place, as a click in the sidebar would.
     pub fn go(&mut self, place: Place) {
+        self.reveal_page();
         match place {
             Place::Page(space, page) => self.select(space, page),
             Place::Home(space) => {
@@ -2474,6 +2606,7 @@ impl State {
         self.api = Some(api);
         self.phase = Phase::SignedIn;
         self.reload();
+        self.refresh_guillam();
     }
 
     /// A call failed: a lost session signs out, anything else shows where it happened.
@@ -2493,6 +2626,22 @@ impl State {
 
     fn receive(&mut self, msg: Msg) {
         match msg {
+            Msg::Guillam(serial, result) => self.guillam_reply(serial, result),
+            Msg::ChangedPage(space, before, result) => {
+                if let Ok(page) = result
+                    && self.shown(&space, &page.id)
+                    && matches!(&self.page, Some(Load::Ready(p)) if p.updated_at == before)
+                    && page.updated_at != before
+                    && self.saving == 0
+                    && !self.pending()
+                    && self.editing.is_none()
+                    && self.queued.is_empty()
+                    && self.notice.is_none()
+                {
+                    self.page = Some(Load::Ready(page));
+                    self.rebuild();
+                }
+            }
             Msg::Restored(Some(api)) if matches!(self.phase, Phase::Starting) => {
                 self.signed_in(api)
             }
@@ -2578,6 +2727,12 @@ impl State {
                 }
                 if !self.shown(&space, &page) {
                     return;
+                }
+                // Don't navigate to a linked source over a failed save:
+                // the notice on this page holds the person's unsaved text.
+                if result.is_err() {
+                    self.open_due = None;
+                    self.reveal_page();
                 }
                 let text = sent.join("\n\n");
                 match result {
@@ -2671,6 +2826,7 @@ impl State {
             }
             Msg::Created(space, Ok(page)) => {
                 self.creating = false;
+                self.reveal_page();
                 self.load_pages(space.clone());
                 self.notice = None;
                 self.selected = Some((space, page.id.clone()));
@@ -2693,6 +2849,7 @@ impl State {
             }
             Msg::Created(_, Err(error)) => {
                 self.creating = false;
+                self.reveal_page();
                 if let Some(message) = self.failed(error) {
                     self.notice = Some(format!("Couldn't create a page: {message}"));
                 }
@@ -3029,10 +3186,25 @@ fn setup(s: &mut State, waker: Waker) {
         .as_ref()
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    s.desk_file = s
+        .place_file
+        .as_ref()
+        .map(|path| path.with_file_name("mac-desk.json"));
+    if let Some(desk) = s
+        .desk_file
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Desk>(&bytes).ok())
+    {
+        s.sidebar.set_width(desk.sidebar);
+        s.desk = desk;
+        s.desk_seen = desk;
+    }
     s.spawn(|| Msg::Restored(Api::restore().map(Arc::new)));
 }
 
-/// App-wide shortcuts, before any field sees them: ⌘K, ⌘[, ⌘] and ⌘N.
+/// App-wide shortcuts, before any field sees them: ⌘K, ⌘[, ⌘], ⌘N, and ⌘1,
+/// ⌘2 and ⌘3 for chat, both and the page.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     if !matches!(s.phase, Phase::SignedIn) || ev.mods.shift || ev.mods.alt || ev.mods.ctrl {
         return false;
@@ -3050,13 +3222,19 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
         s.go_forward();
     } else if ev.is_command('n') {
         s.new_page();
+    } else if ev.is_command('1') {
+        s.show_chat_alone();
+    } else if ev.is_command('2') {
+        s.desk.both = true;
+    } else if ev.is_command('3') {
+        s.show_page_alone();
     } else {
         return false;
     }
     true
 }
 
-/// ⌃⌥T from any app: brings Notes forward with quick capture open.
+/// ⌃⌥T from any app: brings Guillam forward with quick capture open.
 fn capture_shortcut(s: &mut State, tx: &mut Tx) {
     if matches!(s.phase, Phase::SignedIn) {
         s.open_capture();
@@ -3088,6 +3266,8 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.receive(msg);
         changed = true;
     }
+    changed |= s.guillam_poll(clock, tx);
+    s.keep_desk(clock, tx);
     // Markdown draws an image only once it has decoded; the cache's waker
     // brings us here then.
     let decoding = s.decoding.len();
@@ -3122,6 +3302,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         && let Some((space, page)) = s.open_due.take()
     {
         s.select(space, page);
+        s.reveal_page();
         changed = true;
     }
     let next = s
@@ -3274,6 +3455,8 @@ fn sample(s: &mut State) {
         ..Default::default()
     };
     s.phase = Phase::SignedIn;
+    // The page's own scenes and tests give it the window.
+    s.show_page_alone();
     s.me = Some(Me {
         email: "myles@example.com".into(),
         name: "Myles".into(),
@@ -3389,6 +3572,19 @@ fn main() {
                 }
             }),
             ("page", sample),
+            ("guillam", |s| guillam::sample(s, false)),
+            ("guillam-empty", |s| guillam::sample(s, true)),
+            ("guillam-chat", |s| {
+                guillam::sample(s, false);
+                s.show_chat_alone();
+            }),
+            ("guillam-page", |s| {
+                guillam::sample(s, false);
+                s.show_page_alone();
+            }),
+            ("guillam-followups", guillam::sample_followups),
+            ("guillam-memory", guillam::sample_memory),
+            ("guillam-unsent", guillam::sample_unsent),
             ("rich-page", |s| {
                 rich_sample(s);
                 if let Some(Segment::Run(run)) = s.segments.first_mut() {
@@ -3529,11 +3725,11 @@ fn main() {
             }),
         ],
         min_size: Some((640.0, 400.0)),
-        ..AppSpec::new("Notes", (1040.0, 680.0), init, view::view)
+        ..AppSpec::new("Guillam", (1280.0, 800.0), init, view::view)
     };
     let chrome = Chrome {
         full_size_content: true,
-        traffic_lights: Some((16.0, 25.0)),
+        traffic_lights: Some((16.0, 17.0)),
         drag_regions: true,
     };
     rune::App::new(spec)
@@ -3542,7 +3738,7 @@ fn main() {
         .global_shortcut_named(
             "ctrl+alt+t",
             "add-todo",
-            "Add a to-do in Notes",
+            "Add a to-do in Guillam",
             capture_shortcut,
         )
         .run();
@@ -4585,6 +4781,75 @@ mod tests {
         assert!(rt.find("table-due").is_none());
         let (_, value, _) = rt.state.due_table(100.0).expect("the typing saves");
         assert_eq!(value["rows"][0][0], serde_json::json!({"text": "Name"}));
+    }
+
+    /// The walk and its chat, in a window `width` points wide.
+    fn desk_runtime(width: f32) -> Runtime<State> {
+        let mut s = init();
+        guillam::sample(&mut s, false);
+        let env = Env {
+            system_dark: false,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(s, view::view, (width, 800.0), env);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    #[test]
+    fn chat_and_the_page_share_the_window_and_keep_unsaved_words() {
+        let mut rt = desk_runtime(1280.0);
+        let first = format!("run/{}", run_keys(&rt.state)[0]);
+        let (ask, page) = (rt.find("ask").unwrap(), rt.find(&first).unwrap());
+        assert!(ask.0 < page.0, "chat is beside the page");
+
+        let share = rt.state.desk.share;
+        let (x, y) = rt.find("desk-handle").expect("the handle");
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        for step in 1..=10 {
+            rt.pointer_move(x + 6.0 * step as f32, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x + 60.0, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.desk.share > share, "{}", rt.state.desk.share);
+        assert!(rt.find("ask").unwrap().0 > ask.0, "chat got wider");
+
+        let key = run_keys(&rt.state)[0];
+        rt.update(|s, _| s.run_edit(key).insert("Unsaved "));
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "view/chat");
+        assert!(rt.find("ask").is_some() && rt.find(&first).is_none());
+        tap(&mut rt, "view/page");
+        assert!(rt.find("ask").is_none() && rt.find(&first).is_some());
+        tap(&mut rt, "view/both");
+        assert!(rt.find("ask").is_some() && rt.find(&first).is_some());
+        assert!(rt.state.run_edit(key).text.contains("Unsaved "));
+    }
+
+    #[test]
+    fn a_narrow_window_shows_one_side_and_opening_a_page_brings_it_forward() {
+        let mut rt = desk_runtime(660.0);
+        assert!(rt.find("view/both").is_none());
+        tap(&mut rt, "view/chat");
+        assert!(rt.find("ask").is_some() && rt.find("meta").is_none());
+        // A source opens in the chat's place.
+        tap(&mut rt, "source/pack/pg_a1b2c3d4");
+        rt.update(|s, tx| {
+            poll(s, 1.0, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("ask").is_none());
+        let shown = rt.state.selected.as_ref().map(|(_, id)| id.as_str());
+        assert_eq!(shown, Some("pg_a1b2c3d4"));
+
+        // With room for both, a page opened from chat alone goes beside it.
+        let mut rt = desk_runtime(1280.0);
+        tap(&mut rt, "view/chat");
+        tap(&mut rt, "page/sp_personal/pg_a1b2c3d4");
+        assert!(rt.state.desk.both && rt.find("ask").is_some());
     }
 
     #[test]

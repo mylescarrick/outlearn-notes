@@ -12,6 +12,7 @@
     "deploy": "bun run ./scripts/deploy.ts"
   },
   "dependencies": {
+    "@cloudflare/codemode": "0.5.12",
     "@cloudflare/config": "1.0.0-rc.5",
     "@cloudflare/workers-oauth-provider": "^1.4.0",
     "@earendil-works/chord": "~1.11.0",

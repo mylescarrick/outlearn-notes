@@ -117,6 +117,43 @@ pub struct Turn {
     pub changes: Vec<Change>,
 }
 
+/// The same private work on every device. The server orders the newest first.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Personal {
+    pub turns: Vec<Request>,
+    pub followups: Vec<FollowUp>,
+    pub memory: String,
+    pub revision: u32,
+    pub weekly: bool,
+    pub brief: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Request {
+    pub id: String,
+    pub text: String,
+    pub at: String,
+    #[serde(flatten)]
+    pub turn: Turn,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FollowUp {
+    pub id: String,
+    pub page: String,
+    pub todo: String,
+    pub title: String,
+    pub draft: String,
+    /// Sydney local time, YYYY-MM-DD HH:mm.
+    pub due: String,
+    pub state: String,
+    pub revision: u32,
+    pub source: Option<String>,
+    pub turn: Option<String>,
+    #[serde(default)]
+    pub late: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageRef {
     pub id: String,
@@ -313,7 +350,9 @@ fn agent() -> ureq::Agent {
 pub fn normalize_server(input: &str) -> std::result::Result<String, String> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("Type your Notes server's address, such as https://notes.example.com.".into());
+        return Err(
+            "Type your Guillam server's address, such as https://notes.example.com.".into(),
+        );
     }
     let url = url::Url::parse(trimmed).map_err(|_| format!("\"{trimmed}\" isn't a URL."))?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
@@ -376,7 +415,7 @@ impl Api {
             "http://127.0.0.1:{}/callback",
             listener.local_addr().map_err(other)?.port()
         );
-        let sign_in = SignIn::begin(server, "Notes for Mac", &redirect)?;
+        let sign_in = SignIn::begin(server, "Guillam for Mac", &redirect)?;
         std::process::Command::new("open")
             .arg(&sign_in.authorize)
             .spawn()
@@ -579,6 +618,44 @@ impl Api {
             body["page"] = page.into();
         }
         self.call("todos", Some(("POST", body)))
+    }
+
+    pub fn personal(&self) -> Result<Personal> {
+        self.get("assistant")
+    }
+
+    pub fn propose(
+        &self,
+        id: &str,
+        page: &str,
+        todo: &str,
+        due: &str,
+        draft: &str,
+    ) -> Result<Personal> {
+        let body = serde_json::json!({"action":"propose", "id":id, "page":page, "todo":todo, "due":due, "draft":draft});
+        self.call("assistant/review", Some(("POST", body)))
+    }
+
+    pub fn decide(
+        &self,
+        id: &str,
+        revision: u32,
+        action: &str,
+        due: &str,
+        draft: &str,
+    ) -> Result<Personal> {
+        let body = serde_json::json!({"id":id, "revision":revision, "action":action, "due":due, "draft":draft});
+        self.call("assistant/review", Some(("POST", body)))
+    }
+
+    pub fn memory(&self, revision: u32, text: &str) -> Result<Personal> {
+        let body = serde_json::json!({"action":"memory", "revision":revision, "text":text});
+        self.call("assistant/review", Some(("POST", body)))
+    }
+
+    pub fn weekly(&self, enabled: bool) -> Result<Personal> {
+        let body = serde_json::json!({"action":"weekly", "enabled":enabled});
+        self.call("assistant/review", Some(("POST", body)))
     }
 
     /// Asks the assistant. `id` is made here: sending the same one again never
@@ -865,6 +942,7 @@ impl SignIn {
                 ("code_challenge", challenge.as_str()),
                 ("code_challenge_method", "S256"),
                 ("resource", format!("{server}/mcp").as_str()),
+                ("scope", "guillam:personal"),
             ],
         )
         .map_err(other)?;
@@ -979,14 +1057,14 @@ fn wait_for_code(listener: &TcpListener, sign_in: &SignIn) -> Result<String> {
         let outcome = sign_in.code(&format!("http://127.0.0.1{target}"));
         let (status, message) = match &outcome {
             None => ("404 Not Found", "Not found."),
-            Some(Ok(_)) => ("200 OK", "You're signed in. Return to Notes."),
+            Some(Ok(_)) => ("200 OK", "You're signed in. Return to Guillam."),
             Some(Err(_)) => (
                 "400 Bad Request",
-                "Signing in didn't finish. Return to Notes and try again.",
+                "Signing in didn't finish. Return to Guillam and try again.",
             ),
         };
         let body = format!(
-            "<!doctype html><meta charset=utf-8><title>Notes</title><body style=\"font:16px system-ui;margin:20vh auto;max-width:28rem\"><p>{message}</p>"
+            "<!doctype html><meta charset=utf-8><title>Guillam</title><body style=\"font:16px system-ui;margin:20vh auto;max-width:28rem\"><p>{message}</p>"
         );
         let _ = write!(
             stream,

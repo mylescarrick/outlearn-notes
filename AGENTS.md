@@ -1,7 +1,7 @@
-# Notes
+# Guillam Personal
 
-A learning project for Cloudflare Artifacts: a notes tool with Personal and Team Spaces. `server/`
-is the remote MCP server (a Worker); a Rune macOS app will join it later as a Cargo workspace.
+Guillam Personal (formerly Notes) keeps the Notes deployment and bundle identifiers. `server/`
+is the Worker and MCP server. `app/` is the Rune client for Mac and iPhone.
 The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudflare-artifacts-research-and-first-sl-4a9dad3e-3fb8-4da7-bdc4-265750f21b16
 
 ## Rules
@@ -36,7 +36,7 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
 - `.github/workflows/ci.yml` runs on every push to `main` and every pull request: the server's
   `bun check` and `bun test`, and the app's clippy and tests on macOS.
 - `.github/workflows/release.yml` runs on a `v*` tag pushed to `github`, which must match
-  `app/Cargo.toml`'s version. It reruns CI, builds an ad-hoc-signed `Notes.app` on macOS
+  `app/Cargo.toml`'s version. It reruns CI, builds an ad-hoc-signed `Guillam.app` on macOS
   (`app/scripts/bundle-mac.sh`) and attaches the zip to a GitHub release. If the tag is the
   newest, it also applies D1 migrations and deploys the server with the scoped token in the
   GitHub `production` environment (`server/README.md`, "Deploying from a tag"). Tagging is
@@ -50,11 +50,13 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
 ## The app (`app/`, macOS and iPhone)
 
 - Build and run it on a Mac satellite: `cargo build -p notes-app`, `cargo test -p notes-app`, and
-  headless checks with `./target/debug/notes --scene page --snap out.png --scale 2`.
+  headless checks with `./target/debug/notes --scene guillam --snap out.png --scale 2`.
+  See `app/README.md` for the chat, page and review scenes on both platforms.
 - On iOS the same binary is the iPhone app (`app/src/phone.rs`): To-dos first, kept in a file on
   the phone and synced with `/mcp/api/todos`, and pages, whose to-dos can be changed there and
   whose text is to read. `NOTES_PHONE=1 ./target/debug/notes` previews it on a Mac, with
-  scenes `todos`, `empty`, `topics`, `ask`, `ask-empty`, `signed-out` and `page`. `app/scripts/bundle-ios.sh sim <dir>`
+  scenes `todos`, `empty`, `topics`, `ask`, `ask-proposal`, `ask-empty`, `ask-refused`,
+  `needs-you`, `followups`, `memory`, `signed-out` and `page`. `app/scripts/bundle-ios.sh sim <dir>`
   builds it for the simulator, `device` for a phone (unsigned). `app/scripts/testflight-ios.sh`
   signs and uploads it, which needs Myles's approval each time.
 - Rune is pinned to one `dev` rev in `app/Cargo.toml`. Don't move it to `c05c58d` or later until

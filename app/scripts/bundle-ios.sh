@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Notes.app for iOS: app/scripts/bundle-ios.sh <sim|device> <out-dir>.
+# Builds Guillam.app for iOS: app/scripts/bundle-ios.sh <sim|device> <out-dir>.
 # The simulator's is signed ad hoc. The device's isn't signed: testflight-ios.sh
 # has Xcode do that. NOTES_PUBLIC_URL fills in the server.
 set -euo pipefail
@@ -35,7 +35,7 @@ EOF
 fi
 cargo rustc --locked -p notes-app --bin notes --target "$target" ${flags[@]+"${flags[@]}"} -- ${link[@]+"${link[@]}"}
 
-app="$out/Notes.app"
+app="$out/Guillam.app"
 rm -rf "$app"
 mkdir -p "$app"
 cp "target/$target/$profile/notes" "$app/notes"
@@ -45,9 +45,8 @@ cat >"$app/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <!-- App Store Connect refuses "Notes": the name is taken. -->
-  <key>CFBundleName</key><string>Outlearn Notes</string>
-  <key>CFBundleDisplayName</key><string>Outlearn Notes</string>
+  <key>CFBundleName</key><string>Guillam</string>
+  <key>CFBundleDisplayName</key><string>Guillam</string>
   <key>CFBundleIdentifier</key><string>education.outlearn.notes</string>
   <key>CFBundleExecutable</key><string>notes</string>
   <key>CFBundlePackageType</key><string>APPL</string>
