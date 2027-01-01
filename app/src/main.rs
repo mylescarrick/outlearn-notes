@@ -2540,7 +2540,13 @@ impl State {
         let topic = capture.topic.clone();
         self.call(move |api| {
             let page = topic.as_ref().map(|(s, p, _)| (s.as_str(), p.as_str()));
-            let result = api.add_todo(&api::todo_id(), &text, page);
+            let result = api.add_todo(&api::NewTodo {
+                id: &api::todo_id(),
+                text: &text,
+                space: page.map(|(space, _)| space),
+                page: page.map(|(_, page)| page),
+                ..Default::default()
+            });
             Msg::TodoAdded(text, result)
         });
     }

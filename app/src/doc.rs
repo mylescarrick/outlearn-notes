@@ -599,7 +599,7 @@ pub fn markdown(page: &api::Page) -> String {
 /// Some of a page, to read or to change on its own.
 #[derive(Debug, PartialEq)]
 pub struct Part {
-    /// The block it is, when its words can be changed as text.
+    /// The block it is, when it's a to-do or its words can be changed as text.
     pub block: Option<usize>,
     /// Whether it's a list item, so sits close to the next.
     pub item: bool,
@@ -644,10 +644,21 @@ pub fn parts(page: &api::Page) -> Vec<Part> {
             "" if !rich => (crate::rich::canonical(&b.text).is_some(), false),
             _ => (false, false),
         };
-        if !words {
-            if b.kind() != "todo" {
-                counts.clear();
+        if b.kind() == "todo" {
+            flush(&mut run, &mut parts);
+            // The server leaves out empty ones.
+            if !b.text.trim().is_empty() {
+                parts.push(Part {
+                    block: Some(i),
+                    item: true,
+                    indent: 0,
+                    markdown: markdown(&with_blocks(page, std::slice::from_ref(b))),
+                });
             }
+            continue;
+        }
+        if !words {
+            counts.clear();
             run.push(b.clone());
             continue;
         }
@@ -728,6 +739,58 @@ pub fn typed(edit: &TextEdit, rich: bool) -> Vec<api::Block> {
             serde_json::from_value(v).ok()
         })
         .collect()
+}
+
+/// An editor for a to-do's words or its notes: text with marks, no blocks.
+pub fn text_editor(text: &api::Text) -> TextEdit {
+    let block = json!({ "type": "paragraph", "text": text.text, "marks": text.marks });
+    let mut edit = editor(&doc_of(&[block])).allow_blocks([]);
+    edit.set_caret(edit.text.len());
+    edit
+}
+
+/// What's in an editor from [`text_editor`].
+pub fn text_of(edit: &TextEdit) -> api::Text {
+    api::Text {
+        text: edit.text.clone(),
+        marks: marks_in(&Doc::of(edit), &(0..edit.text.len())),
+    }
+}
+
+/// Some text with each run of spaces and line breaks as one space, and none at
+/// its ends.
+pub fn on_one_line(text: &api::Text) -> api::Text {
+    let mut words = String::new();
+    // Where each character went.
+    let mut to = Vec::new();
+    let (mut n, mut gap) = (0u64, false);
+    for c in text.text.chars() {
+        if c.is_whitespace() {
+            gap = n > 0;
+            to.push(n);
+            continue;
+        }
+        if std::mem::take(&mut gap) {
+            words.push(' ');
+            n += 1;
+        }
+        to.push(n);
+        words.push(c);
+        n += 1;
+    }
+    to.push(n);
+    let marks = text.marks.iter().filter_map(|mark| {
+        let at = |key: &str| to.get(mark[key].as_u64()? as usize).copied();
+        let (from, until) = (at("from")?, at("to")?);
+        let mut mark = mark.clone();
+        mark["from"] = from.into();
+        mark["to"] = until.into();
+        (from < until).then_some(mark)
+    });
+    api::Text {
+        marks: marks.collect(),
+        text: words,
+    }
 }
 
 /// Where the `[` of each task item is in some Markdown, leaving out empty
@@ -1230,7 +1293,8 @@ mod tests {
                 part(Some(1), 0, "1. Measure"),
                 part(Some(2), 2, "1. Twice"),
                 part(Some(3), 0, "2. Cut"),
-                part(None, 0, "```\nx\n```\n\n- [ ] Sweep"),
+                part(None, 0, "```\nx\n```"),
+                part(Some(5), 0, "- [ ] Sweep"),
                 part(Some(6), 0, "## After"),
             ]
         );
