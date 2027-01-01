@@ -21,7 +21,7 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
 Myles wants work to keep moving on informed choices that he reviews later.
 
 - When a convention settles a question, or a compatible one can be adapted, follow it and carry
-  on. Look in this repo first, then his other projects (Guillam, Portona, Florin, outlearn26) and
+  on. Look in this repo first, then his other projects (Guillam, Portona, outlearn26) and
   his plan documents, then the vendor's documented practice (Cloudflare, Apple, Anthropic, Rune).
 - List each choice he might have made differently, with its reason, under "Decisions to review" in
   the work's plan or design document, or in your final reply when it has none.
