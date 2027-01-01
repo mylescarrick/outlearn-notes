@@ -16,6 +16,20 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   `spec/page-format.md`, `spec/fixtures/` and `server/src/format.ts` together.
 - Migrations only add tables and nullable columns.
 
+## Deciding without asking
+
+Myles wants work to keep moving on informed choices that he reviews later.
+
+- When a convention settles a question, or a compatible one can be adapted, follow it and carry
+  on. Look in this repo first, then his other projects (Guillam, Portona, outlearn26) and
+  his plan documents, then the vendor's documented practice (Cloudflare, Apple, Anthropic, Rune).
+- List each choice he might have made differently, with its reason, under "Decisions to review" in
+  the work's plan or design document, or in your final reply when it has none.
+- When one part is blocked, finish the parts that aren't.
+- Ask him only for what he alone can give: credentials and sign-ins, spending he hasn't approved,
+  and the pushes, tags, deploys and uploads that the sections below say need his approval. Put
+  those requests together in one message, each with what it will do and its maximum cost.
+
 ## Commands (from `server/`)
 
 - `bun check` typechecks, `bun fmt` formats, `bun test` runs every test (it builds the Worker
