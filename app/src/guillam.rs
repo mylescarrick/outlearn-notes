@@ -222,10 +222,10 @@ pub(super) fn review_scope(c: &Card) -> String {
     };
     if let Some(weeks) = c.weeks {
         format!(
-            "{weeks} weekly reviews. Workers AI reads the latest version of {pages} each time. It can’t make changes."
+            "{weeks} weekly reviews. Workers AI reads the latest version of {pages} each time. Each review may cost money. It can’t make changes."
         )
     } else {
-        format!("Workers AI will read {pages} once. It can’t make changes.")
+        format!("Workers AI will read {pages} once. This may cost money. It can’t make changes.")
     }
 }
 

@@ -1,4 +1,4 @@
-//! Guillam for iPhone: a To-dos list that's ready to type into, your chat with
+//! Guillam for iPhone and iPad: a To-dos list that's ready to type into, your chat with
 //! Guillam, and your pages to read and edit offline.
 //!
 //! To-dos live in a file on the phone, so adding one needs no connection and
@@ -1385,7 +1385,7 @@ impl State {
                 true
             }
             Err(e) => {
-                self.error = Some(format!("Couldn't save on this phone: {e}"));
+                self.error = Some(format!("Couldn't save on this device: {e}"));
                 false
             }
         }
@@ -2689,7 +2689,7 @@ impl State {
         self.session = Session::SigningIn(None);
         self.spawn(move || {
             Msg::SignInReady(
-                SignIn::begin(&server, "Guillam for iPhone", REDIRECT)
+                SignIn::begin(&server, "Guillam for iOS", REDIRECT)
                     .inspect(SignIn::keep)
                     .map(Arc::new)
                     .map_err(|e| e.to_string()),
@@ -3160,7 +3160,7 @@ fn setup(s: &mut State, waker: Waker) {
                 }
                 s.save();
             }
-            Err(e) => s.error = Some(format!("Couldn't read the to-dos on this phone: {e}")),
+            Err(e) => s.error = Some(format!("Couldn't read the to-dos on this device: {e}")),
         }
     }
     s.spawn(|| match Api::restore() {
@@ -3382,8 +3382,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             root.child(bar(bottom))
         };
+        // Keep the list and composer together at the Mac editor's reading
+        // width on a wide iPad. Dialogs still cover the whole window.
+        let content = root.children(layer);
+        let mut layer = Vec::new();
         confirm_dialog(s, &k, &mut layer);
-        root.children(layer)
+        col()
+            .w_full()
+            .h_full()
+            .items_center()
+            .fill(k.c.page)
+            .child(content.max_w(736.0))
+            .children(layer)
     };
     let page = |stack: &NavigationStackState<Screen>, space: &str, page: &str| {
         // Back says where it goes, unless that's another page.
@@ -3476,7 +3486,7 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let (title, description, action, confirm): (_, String, _, fn(&mut State)) = if s.leaving {
         (
             "Sign out?",
-            "Unsent changes will wait on this iPhone until you sign back in to the same account."
+            "Unsent changes stay on this device until you sign back in to the same account. Scheduled reviews continue."
                 .into(),
             "Sign out",
             State::sign_out,
@@ -3487,7 +3497,7 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         (
             "Send local work?",
             format!(
-                "{} to-do or page changes and {} requests on this iPhone have no account. Send them to {} on {}?",
+                "{} to-do or page changes and {} requests on this device have no account. Send them to {} on {}?",
                 q.todos.len() + q.made.len() + q.texts.len(),
                 q.asks.len(),
                 owner.email,
@@ -3549,7 +3559,7 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         (
             title,
             format!(
-                "Guillam can read the {what} from “{}” once you move {them} to Personal. Go back to keep {them} on this iPhone.",
+                "Guillam can read the {what} from “{}” once you move {them} to Personal. Go back to keep {them} on this device.",
                 source.title
             ),
             action,
@@ -4371,7 +4381,7 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
             match &s.pages_error {
                 Some(error) => error.clone(),
                 None if s.tab == Tab::Ask => "Sign in to ask about your notes.".into(),
-                None => "Only on this iPhone until you sign in.".into(),
+                None => "Only on this device until you sign in.".into(),
             },
             Some(
                 Button::new("Sign in")
@@ -4402,7 +4412,7 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
             };
             (
                 format!(
-                    "Couldn’t {what} to “{}”. {they} on this iPhone.",
+                    "Couldn’t {what} to “{}”. {they} on this device.",
                     source.title
                 ),
                 Some(action("Review", "banner/review", |s| s.recovering = true)),

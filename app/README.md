@@ -1,4 +1,4 @@
-# Guillam for Mac and iPhone
+# Guillam for Mac, iPhone and iPad
 
 A native app in [Rune](https://github.com/anomalyco/rune): sign in, list your Personal and Team
 Spaces, browse each Space's page tree, and read and edit pages.
@@ -22,7 +22,8 @@ Check the question, pages, date and number of reviews before approving. A review
 to four personal pages but can’t change them. A one-off uses the original content. A series of
 two to four weekly reviews reads the latest version each time. Each answer appears in **Needs you**.
 If a page changes during a review, ask again. **Stop series** discards any answer in progress and
-cancels future reviews. It leaves earlier answers in place.
+cancels future reviews. It leaves earlier answers in place. Chat and reviews send personal
+content to Workers AI and may incur charges. Signing out does not stop an approved series.
 
 Turn on the weekly brief for a snapshot now
 and at 9am Sydney time each Monday. The server does this work even when the apps are closed.
@@ -92,9 +93,10 @@ has your Spaces. The session (a refresh token and the app's client ID) stays in 
 Against `bun run dev` instead, use `NOTES_SERVER=http://localhost:5173`; the dev login signs you
 in without Access.
 
-## On an iPhone
+## On iPhone and iPad
 
-The same crate builds the iPhone app (`src/phone.rs`). It opens on **To-dos** with the add field
+The same crate builds a universal iOS app (`src/phone.rs`). iPhone uses portrait. iPad supports
+all four orientations and keeps the workspace centred in wide windows. It opens on **To-dos** with the add field
 ready; **Add to** files a to-do under a page, and a page's heading in the list opens that page.
 **Chat** sends what you type or dictate to your assistant (`server/src/assistant.ts`) and lists what it
 answered, changed and read, with Undo; a request made offline is kept and sent later.

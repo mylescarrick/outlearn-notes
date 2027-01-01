@@ -1,7 +1,7 @@
 # Guillam Personal
 
-Guillam keeps your notes, to-dos and personal assistant together on iPhone and Mac. Capture work
-offline on your phone, ask about your pages and review what needs you on either device. The
+Guillam keeps your notes, to-dos and personal assistant together on iPhone, iPad and Mac. Capture work
+offline on iPhone or iPad, ask about your pages and review what needs you on any device. The
 assistant uses only your Personal Space. Team Spaces and the MCP connector still work as before.
 
 For example, add “Check the ferry booking” on a rich page. Ask Guillam to bring it back on Thursday
@@ -15,7 +15,10 @@ push notification. Drafts stay private and nothing sends mail.
 - `spec/`: the page format ([spec/page-format.md](spec/page-format.md)) and the fixtures that
   every parser (the server's, and later the app's) is tested against.
 
-Upgrading from Notes? Keep the same server address. Sign out and back in to grant personal access.
+Upgrading from Notes? Finish syncing and let pending Ask requests finish before the server upgrade.
+Replace Notes on Mac before adding to-do notes. Update the iOS app in place, without deleting it.
+Keep the same server address. Sign out and back in on each updated device to grant personal access.
+Older apps can still sync notes but cannot use Chat or Undo on the new server.
 The bundle identifier, Keychain service, Worker name, page formats and `NOTES_*` variables are unchanged.
 
 ## License

@@ -56,9 +56,16 @@ cat >"$app/Info.plist" <<EOF
   <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
   <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>
   <key>LSRequiresIPhoneOS</key><true/>
-  <key>UIDeviceFamily</key><array><integer>1</integer></array>
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
   <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
   <key>UILaunchScreen</key><dict/>
   <key>CADisableMinimumFrameDurationOnPhone</key><true/>
   <key>UIApplicationSupportsIndirectInputEvents</key><true/>
@@ -90,7 +97,7 @@ cp app/ios/PrivacyInfo.xcprivacy "$app/"
 # The icon, and what Xcode records about itself: App Store Connect checks both.
 sdk=$(tr '[:upper:]' '[:lower:]' <<<"$platform")
 xcrun actool app/ios/Assets.xcassets --compile "$app" --app-icon AppIcon \
-  --platform "$sdk" --target-device iphone \
+  --platform "$sdk" --target-device iphone --target-device ipad \
   --minimum-deployment-target "$IPHONEOS_DEPLOYMENT_TARGET" \
   --output-partial-info-plist "$out/icon.plist" >"$out/actool.log" ||
   { cat "$out/actool.log" >&2; exit 1; }
