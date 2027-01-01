@@ -173,7 +173,7 @@ test("a stale review cannot overwrite the draft or tick a reworded to-do", async
   const cancel = engine().change({ ...confirmed, action: "cancel" })
   expect((await done).state).toBe("done")
   await expect(cancel).rejects.toThrow(/^Conflict:/)
-  expect(writes).toEqual([["personal", proposal.page, task.id, true, "Check times"]])
+  expect(writes).toEqual([["personal", proposal.page, task.id, "Check times", { checked: true }]])
 })
 
 test("closing on the page, deleting or archiving cannot reopen or redirect a reminder", async () => {

@@ -1,12 +1,13 @@
 //! Guillam for iPhone: a To-dos list that's ready to type into, your chat with
-//! Guillam, and your pages to read.
+//! Guillam, and your pages to read and edit offline.
 //!
 //! To-dos live in a file on the phone, so adding one needs no connection and
 //! no sign-in. Once signed in, [`sync`] sends what changed here, from the list
 //! or on a page, and brings back the to-dos on every page, which is where the
 //! server keeps them. The Spaces and page lists are kept in the same file, so
 //! topics can be picked and made offline too. So are requests to the assistant,
-//! which go once there's a connection.
+//! which go once there's a connection, and changes to pages' text ([`pending`]).
+//! Each page that's been read is kept in a file of its own, to open offline.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -16,7 +17,8 @@ use std::time::Duration;
 
 use rune::{
     App, AppSpec, Color, Cx, El, Haptic, Icon, Image, ImageCache, ImpactStrength,
-    KeyboardDismissMode, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el, row, text,
+    KeyboardDismissMode, PillStyle, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, Waker, col, el,
+    row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, DialogMetrics, Kit, Markdown, MarkdownStyle,
@@ -26,6 +28,7 @@ use rune_kit::{
 use serde::{Deserialize, Serialize};
 
 use crate::api::{self, Api, Page, PageSummary, SignIn, Space, Turn};
+use crate::pending::{self, Change};
 use crate::{Load, doc};
 
 mod personal;
@@ -185,8 +188,12 @@ struct Synced {
     settled: Vec<Todo>,
     /// Every to-do on the server, if it could be read.
     list: Option<Vec<Todo>>,
-    /// The page being read, as it is after.
-    page: Option<Page>,
+    /// The changes to pages' text as they were sent, now done with.
+    texts: Vec<Change>,
+    /// The pages that were changed or are being read, as they are after.
+    pages: Vec<Page>,
+    /// The title of a page whose text had changed there too.
+    clashed: Option<String>,
     /// New words for a to-do that had changed on the server, so weren't kept.
     lost: Option<String>,
     error: Option<api::Error>,
@@ -195,6 +202,7 @@ struct Synced {
 /// What a sync has to send.
 struct Outbox {
     made: Vec<NewPage>,
+    texts: Vec<Change>,
     todos: Vec<Todo>,
     /// The key of a to-do that can still be brought back, so stays for now.
     held: Option<String>,
@@ -237,9 +245,85 @@ fn make(api: &Api, new: &NewPage) -> Result<PageSummary, api::Error> {
     })
 }
 
+/// Sends the changes to one page's text, worked out on the page as it is now.
+/// Returns it after, and whether any clashed with a change made there.
+fn send_text(api: &Api, changes: &[Change]) -> Result<(Page, bool), api::Error> {
+    let (space, id) = (&changes[0].space, &changes[0].page);
+    let mut tries = 0;
+    loop {
+        let mut page = api.page(space, id)?;
+        let plan = pending::plan(&mut page, changes);
+        if plan.edits.is_empty() {
+            return Ok((page, plan.clashed));
+        }
+        tries += 1;
+        match api.edit(space, id, &plan.edits, None) {
+            // It changed again in between.
+            Err(api::Error::Conflict(_)) if tries < 3 => {}
+            result => return Ok((result?, plan.clashed)),
+        }
+    }
+}
+
+fn send_texts(api: &Api, mut texts: Vec<Change>, out: &mut Synced) -> Result<(), api::Error> {
+    while let Some(first) = texts.first() {
+        let id = first.page.clone();
+        let (here, others): (Vec<_>, Vec<_>) = texts.into_iter().partition(|c| c.page == id);
+        texts = others;
+        // Its page couldn't be made, so it waits too.
+        if id.starts_with(MADE) {
+            continue;
+        }
+        match send_text(api, &here) {
+            Ok((page, clashed)) => {
+                if clashed {
+                    out.clashed = Some(page.title.clone());
+                }
+                out.texts.extend(here);
+                out.pages.push(page);
+            }
+            // The words stay on the phone; the others still go. What was
+            // deleted here is gone there, or out of reach.
+            Err(e @ api::Error::Refused(_)) => {
+                let gone = here.into_iter().filter(|c| c.now.is_none());
+                out.texts.extend(gone);
+                out.error = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Brings the changes to pages' text up to date with a sync, keeping what was
+/// typed while it ran.
+fn merge_texts(texts: &mut Vec<Change>, sent: &[Change], pages: &[Page]) {
+    texts.retain_mut(|change| {
+        if sent.contains(change) {
+            return false;
+        }
+        let same = |s: &&Change| s.page == change.page && s.block == change.block;
+        let Some(sent) = sent.iter().find(same) else {
+            return true;
+        };
+        // Changed again since: what was sent is what the server has now.
+        if let Some(page) = pages.iter().find(|p| p.id == change.page) {
+            let find = |id: &str| page.blocks.iter().find(|b| b.id == id);
+            let there = find(&sent.copy).or_else(|| find(&sent.block));
+            if let Some(there) = there {
+                change.block = there.id.clone();
+            }
+            change.was = there.cloned();
+            change.copy = api::todo_id();
+        }
+        true
+    });
+}
+
 fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
     let Outbox {
         made,
+        mut texts,
         mut todos,
         held,
         mut reading,
@@ -259,6 +343,9 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
                 topic.page = page.id.clone();
             }
         }
+        for change in texts.iter_mut().filter(|c| c.page == new.page.id) {
+            change.page = page.id.clone();
+        }
         if let Some((_, id)) = &mut reading
             && *id == new.page.id
         {
@@ -266,6 +353,7 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
         }
         out.made.push((new.page.id.clone(), page));
     }
+    send_texts(api, texts, out)?;
     for todo in todos.iter_mut().filter(|t| t.at.is_none() && !t.deleted) {
         // Its page couldn't be made, so it waits too.
         if todo
@@ -362,7 +450,7 @@ fn send(api: &Api, outbox: Outbox, out: &mut Synced) -> Result<(), api::Error> {
     }
     out.list = Some(list);
     if let Some((space, page)) = reading.filter(|(_, page)| !page.starts_with(MADE)) {
-        out.page = api.page(&space, &page).ok();
+        out.pages.extend(api.page(&space, &page));
     }
     Ok(())
 }
@@ -517,6 +605,8 @@ struct Queue {
     todos: Vec<Todo>,
     asks: Vec<Ask>,
     made: Vec<NewPage>,
+    #[serde(default)]
+    texts: Vec<Change>,
 }
 
 /// What the phone keeps.
@@ -535,6 +625,9 @@ struct Store {
     /// `spaces` as well.
     #[serde(default)]
     made: Vec<NewPage>,
+    /// The changes to pages' text the server doesn't have yet.
+    #[serde(default)]
+    texts: Vec<Change>,
     /// The topics whose to-dos are hidden, by page.
     #[serde(default)]
     folded: HashSet<String>,
@@ -549,12 +642,13 @@ impl Store {
         self.folded.clear();
         self.todos.retain(Todo::waiting);
         self.asks.retain(|a| a.waiting() || a.turn.is_none());
-        if !(self.todos.is_empty() && self.asks.is_empty() && self.made.is_empty()) {
+        if !(self.todos.is_empty() && self.asks.is_empty() && self.made.is_empty() && self.texts.is_empty()) {
             self.parked.push(Queue {
                 owner: self.owner.take(),
                 todos: std::mem::take(&mut self.todos),
                 asks: std::mem::take(&mut self.asks),
                 made: std::mem::take(&mut self.made),
+                texts: std::mem::take(&mut self.texts),
             });
         }
         self.take_queue(&owner);
@@ -575,6 +669,7 @@ impl Store {
                 }
             }
             self.made.extend(pending.made);
+            self.texts.extend(pending.texts);
         }
     }
 
@@ -630,6 +725,20 @@ enum Entry {
     Reword(String),
     /// The name of a new page in a Space.
     Name(String),
+    /// Text on a page.
+    Text(Spot),
+}
+
+/// Where text is typed on a page.
+#[derive(Clone, Debug, PartialEq)]
+struct Spot {
+    space: String,
+    page: String,
+    /// The block being changed, as it was when the field opened, or `None` for
+    /// a new one.
+    was: Option<api::Block>,
+    /// The block before it. `None` is the top of the page.
+    after: Option<String>,
 }
 
 /// The field open in a list or on a page. The one that's always at the top of
@@ -659,8 +768,28 @@ impl Field {
 struct Notice {
     n: u64,
     text: String,
-    /// The key of the to-do to bring back.
-    undo: Option<String>,
+    undo: Option<Undo>,
+}
+
+/// What was deleted, to bring back.
+enum Undo {
+    /// A to-do, by its key.
+    Todo(String),
+    /// A page's text, and the change there was to it before.
+    Text {
+        page: String,
+        block: String,
+        before: Option<Change>,
+    },
+}
+
+impl Undo {
+    fn todo(&self) -> Option<&String> {
+        match self {
+            Undo::Todo(key) => Some(key),
+            Undo::Text { .. } => None,
+        }
+    }
 }
 
 enum Session {
@@ -914,7 +1043,7 @@ impl State {
         let text = format!("Deleted “{}”", todo.text);
         // Before the change, whose sync would send it.
         let before = self.notice.take();
-        self.notify(text, Some(key.to_owned()));
+        self.notify(text, Some(Undo::Todo(key.to_owned())));
         let saved = self.change(key, |todo| todo.deleted = true);
         if !saved {
             self.notice = before;
@@ -923,12 +1052,182 @@ impl State {
     }
 
     fn undelete(&mut self) {
-        if let Some(key) = self.notice.take().and_then(|n| n.undo) {
-            self.change(&key, |todo| todo.deleted = false);
+        match self.notice.take().and_then(|n| n.undo) {
+            Some(Undo::Todo(key)) => {
+                self.change(&key, |todo| todo.deleted = false);
+            }
+            Some(Undo::Text {
+                page,
+                block,
+                before,
+            }) => {
+                let page = self.real(&page).to_owned();
+                let texts = &mut self.store.texts;
+                let last = texts
+                    .iter()
+                    .rposition(|c| c.page == page && c.block == block);
+                if let Some(last) = last {
+                    texts.remove(last);
+                }
+                texts.extend(before.map(|c| Change { page, ..c }));
+                self.save();
+                self.sync();
+            }
+            None => {}
         }
     }
 
-    fn notify(&mut self, text: String, undo: Option<String>) {
+    /// A page with what was changed here, as last read.
+    fn shown(&self, page: &str) -> Option<Page> {
+        let Some(Load::Ready(read)) = self.opened.get(page) else {
+            return None;
+        };
+        let mut shown = read.clone();
+        let changes = self.store.texts.iter().filter(|c| c.page == page);
+        pending::plan(&mut shown, changes);
+        Some(shown)
+    }
+
+    /// Saves what's typed on a page, or deletes the block if that's nothing.
+    /// Returns the last block written, if any was, or `Err` if it couldn't be
+    /// saved.
+    fn write(&mut self, spot: &Spot, edit: &TextEdit) -> Result<Option<String>, ()> {
+        let Some(page) = self.shown(&spot.page) else {
+            return Err(());
+        };
+        // The page may have been converted since the field opened.
+        let rich = spot
+            .was
+            .as_ref()
+            .map_or(page.is_rich(), |was| !was.kind().is_empty());
+        let mut blocks = doc::typed(edit, rich);
+        let same = match &spot.was {
+            Some(was) => doc::typed(&doc::block_editor(Some(was), rich), rich) == blocks,
+            None => blocks.is_empty(),
+        };
+        if same {
+            return Ok(None);
+        }
+        let before = self.store.texts.clone();
+        let mut after = spot.after.clone();
+        // Shown before the sync, which would send the change otherwise.
+        let mut notice = None;
+        if let Some(was) = &spot.was {
+            let now = (!blocks.is_empty()).then(|| blocks.remove(0));
+            let texts = &mut self.store.texts;
+            // The change that put these words there. One whose words are
+            // elsewhere on the page, as the block changed there too, stays.
+            let found = texts.iter().rposition(|c| {
+                c.page == spot.page
+                    && (c.copy == was.id || (c.block == was.id && c.now.as_ref() == Some(was)))
+            });
+            let old = found.map(|i| texts[i].clone());
+            let block = old.as_ref().map_or(&was.id, |c| &c.block).clone();
+            if now.is_none() {
+                let words = words(&doc::block_editor(Some(was), rich).text);
+                let undo = Undo::Text {
+                    page: spot.page.clone(),
+                    block: block.clone(),
+                    before: old,
+                };
+                notice = Some((format!("Deleted “{words}”"), undo));
+            }
+            let now = now.map(|b| api::Block {
+                id: block.clone(),
+                ..b
+            });
+            match found {
+                Some(i) => texts[i].now = now,
+                None => texts.push(Change {
+                    space: spot.space.clone(),
+                    page: spot.page.clone(),
+                    block,
+                    after: after.clone(),
+                    was: Some(was.clone()),
+                    now,
+                    copy: api::todo_id(),
+                }),
+            }
+            after = Some(was.id.clone());
+        }
+        // Lines pasted in become blocks of their own.
+        for now in blocks {
+            let id = api::todo_id();
+            self.store.texts.push(Change {
+                space: spot.space.clone(),
+                page: spot.page.clone(),
+                block: id.clone(),
+                after,
+                was: None,
+                now: Some(api::Block {
+                    id: id.clone(),
+                    ..now
+                }),
+                copy: api::todo_id(),
+            });
+            after = Some(id);
+        }
+        if !self.save() {
+            self.store.texts = before;
+            return Err(());
+        }
+        if let Some((text, undo)) = notice {
+            self.notify(text, Some(undo));
+        }
+        self.sync();
+        Ok(after)
+    }
+
+    /// How many changes the server hasn't got.
+    fn waiting(&self) -> usize {
+        let todos = self.store.todos.iter().filter(|t| t.waiting()).count();
+        todos + self.store.made.len() + self.texts_waiting()
+    }
+
+    fn texts_waiting(&self) -> usize {
+        // One added and deleted again is nothing to send.
+        let counts = |c: &&Change| c.was.is_some() || c.now.is_some();
+        self.store.texts.iter().filter(counts).count()
+    }
+
+    /// Where a page that's been read is kept.
+    fn page_file(&self, id: &str) -> Option<PathBuf> {
+        let safe = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let pages = self.path.as_ref()?.with_file_name("pages");
+        id.chars()
+            .all(safe)
+            .then(|| pages.join(format!("{id}.json")))
+    }
+
+    /// Takes a page as the server has it, unless a later one came first.
+    fn put_page(&mut self, page: Page) {
+        if let Some(Load::Ready(had)) = self.opened.get(&page.id)
+            && had.updated_at > page.updated_at
+        {
+            return;
+        }
+        if let Some(file) = self.page_file(&page.id)
+            && let Ok(bytes) = serde_json::to_vec(&page)
+        {
+            // Without it the page only needs a connection to open.
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            let next = file.with_extension("next");
+            if std::fs::write(&next, bytes).is_ok() {
+                std::fs::rename(next, file).ok();
+            }
+        }
+        self.load_images(&page);
+        self.opened.insert(page.id.clone(), Load::Ready(page));
+    }
+
+    fn kept_page(&self, id: &str) -> Option<Page> {
+        let bytes = std::fs::read(self.page_file(id)?).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn notify(&mut self, text: String, undo: Option<Undo>) {
         self.count += 1;
         let n = self.count;
         self.notice = Some(Notice { n, text, undo });
@@ -938,6 +1237,23 @@ impl State {
         });
     }
 
+    /// What a field starts with.
+    fn edit_for(&self, entry: &Entry) -> Option<TextEdit> {
+        let mut edit = match entry {
+            Entry::Reword(key) => {
+                let todo = self.store.todos.iter().find(|t| t.key() == *key)?;
+                TextEdit::new(todo.text.clone())
+            }
+            Entry::Text(spot) => {
+                let rich = self.shown(&spot.page)?.is_rich();
+                doc::block_editor(spot.was.as_ref(), rich)
+            }
+            _ => TextEdit::default(),
+        };
+        edit.focused = true;
+        Some(edit)
+    }
+
     /// Opens a field, saving the one that was.
     fn begin(&mut self, entry: Entry, tx: &mut Tx) {
         self.commit(false, tx);
@@ -945,16 +1261,10 @@ impl State {
         if self.field.is_some() {
             return;
         }
-        let text = match &entry {
-            Entry::Reword(key) => match self.store.todos.iter().find(|t| t.key() == *key) {
-                Some(todo) => todo.text.clone(),
-                None => return,
-            },
-            _ => String::new(),
+        let Some(edit) = self.edit_for(&entry) else {
+            return;
         };
         self.count += 1;
-        let mut edit = TextEdit::new(text);
-        edit.focused = true;
         let field = Field {
             n: self.count,
             entry,
@@ -1000,6 +1310,18 @@ impl State {
                 }
                 None
             }
+            Entry::Text(spot) => match self.write(spot, &field.edit) {
+                Ok(last) => last.filter(|_| more && spot.was.is_none()).map(|last| {
+                    Entry::Text(Spot {
+                        after: Some(last),
+                        ..spot.clone()
+                    })
+                }),
+                Err(()) => {
+                    self.field = Some(field);
+                    return;
+                }
+            },
             Entry::Name(_) if text.is_empty() => None,
             Entry::Name(space) => {
                 let Some(topic) = self.make_page(space, &text) else {
@@ -1021,8 +1343,7 @@ impl State {
         match next {
             // The same field, so the keyboard stays up.
             Some(entry) => {
-                let mut edit = TextEdit::default();
-                edit.focused = true;
+                let edit = self.edit_for(&entry).unwrap_or_default();
                 let field = Field {
                     n: field.n,
                     entry,
@@ -1102,6 +1423,17 @@ impl State {
             for p in entry.pages.iter_mut().filter(|p| p.id == id) {
                 *p = page.clone();
             }
+        }
+        for change in self.store.texts.iter_mut().filter(|c| c.page == id) {
+            change.page = page.id.clone();
+        }
+        if let Some(Field {
+            entry: Entry::Text(spot),
+            ..
+        }) = &mut self.field
+            && spot.page == id
+        {
+            spot.page = page.id.clone();
         }
         let topics = self.store.todos.iter_mut().filter_map(|t| t.topic.as_mut());
         let field = self.field.as_mut().and_then(|f| match &mut f.entry {
@@ -1191,10 +1523,16 @@ impl State {
             return;
         }
         self.syncing = true;
+        let undo = self.notice.as_ref().and_then(|n| n.undo.as_ref());
+        let free = |c: &&Change| {
+            !matches!(undo, Some(Undo::Text { page, block, .. })
+                if self.real(page) == c.page && *block == c.block)
+        };
         let outbox = Outbox {
             made: self.store.made.clone(),
+            texts: self.store.texts.iter().filter(free).cloned().collect(),
             todos: self.store.todos.clone(),
-            held: self.notice.as_ref().and_then(|n| n.undo.clone()),
+            held: undo.and_then(Undo::todo).cloned(),
             reading: self.reading(),
         };
         self.spawn(move || {
@@ -1216,9 +1554,14 @@ impl State {
         for (id, page) in made {
             self.made(id, page);
         }
-        if let Some(page) = synced.page.take() {
-            self.load_images(&page);
-            self.opened.insert(page.id.clone(), Load::Ready(page));
+        merge_texts(&mut self.store.texts, &synced.texts, &synced.pages);
+        for page in std::mem::take(&mut synced.pages) {
+            self.put_page(page);
+        }
+        if let Some(title) = synced.clashed.take()
+            && self.notice.is_none()
+        {
+            self.notify(format!("Also changed elsewhere, so check “{title}”"), None);
         }
         // It never takes the place of an Undo.
         if let Some(text) = synced.lost.take()
@@ -1228,7 +1571,9 @@ impl State {
         }
         merge(&mut self.store.todos, synced);
         self.save();
-        if new_pages {
+        // The server can be reached again, so the page lists can too.
+        let back = !retry && self.pages_error.take().is_some();
+        if new_pages || back {
             self.refresh();
         }
         if signed_out {
@@ -1519,6 +1864,9 @@ impl State {
         self.sync_again = false;
         self.asking = false;
         self.undoing = None;
+        if let Some(path) = &self.path {
+            std::fs::remove_dir_all(path.with_file_name("pages")).ok();
+        }
         self.sync_error = None;
         self.ask_error = None;
         self.pages_error = None;
@@ -1561,9 +1909,11 @@ impl State {
     }
 
     fn open_page(&mut self, space: String, page: String, tx: &mut Tx) {
-        let Some(api) = self.api() else {
+        // A restored session may be offline before /me can respond. Open its
+        // cached pages, but keep every network operation behind verification.
+        if self.store.owner.is_none() || !matches!(self.session, Session::SignedIn(_)) {
             return;
-        };
+        }
         let page = self.real(&page).to_owned();
         if page.starts_with(MADE) {
             // There's nothing on it but what was added here.
@@ -1572,21 +1922,33 @@ impl State {
             self.opened.insert(page.clone(), Load::Ready(blank));
         } else {
             if !matches!(self.opened.get(&page), Some(Load::Ready(_))) {
-                self.opened.insert(page.clone(), Load::Loading);
+                let kept = self.kept_page(&page);
+                let load = match kept {
+                    Some(page) => Load::Ready(page),
+                    None if !self.verified => Load::Failed("Connect to open this page.".into()),
+                    None => Load::Loading,
+                };
+                self.opened.insert(page.clone(), load);
             }
-            let (sp, pg) = (space.clone(), page.clone());
-            self.spawn(move || {
-                let result = api.page(&sp, &pg);
-                Msg::Page(api, pg, result)
-            });
+            if let Some(api) = self.api() {
+                let (sp, pg) = (space.clone(), page.clone());
+                self.spawn(move || {
+                    let result = api.page(&sp, &pg);
+                    Msg::Page(api, pg, result)
+                });
+            }
         }
         let stack = match self.tab {
             Tab::Todos => &mut self.todos,
             _ => &mut self.pages,
         };
+        let id = page.clone();
         NavigationStack::push(stack, Screen::Page { space, page }, tx);
         // After typing, the title would get a ring.
         stack.mark_tx_nav_focus(false);
+        if let Some(Load::Ready(page)) = self.opened.get(&id) {
+            self.load_images(page);
+        }
     }
 
     /// Opens a page from the to-do list, or on the Pages tab from an answer.
@@ -1734,15 +2096,25 @@ impl State {
                 self.save();
             }
             Msg::Spaces(_, Err(error)) => self.failed(error),
-            Msg::Page(_, id, Ok(page)) => {
-                self.load_images(&page);
-                self.opened.insert(id, Load::Ready(page));
-            }
+            Msg::Page(_, _, Ok(page)) => self.put_page(page),
             Msg::Page(_, id, Err(error)) => {
-                // The page as last read is better than an error in its place.
-                if !matches!(self.opened.get(&id), Some(Load::Ready(_))) {
-                    self.opened.insert(id, Load::Failed(error.to_string()));
+                let unsent = self.store.texts.iter().any(|c| c.page == id);
+                let ready = matches!(self.opened.get(&id), Some(Load::Ready(_)));
+                // The page as last read is better than an error in its place,
+                // unless it has gone.
+                if ready && (unsent || !matches!(error, api::Error::Refused(_))) {
+                    if error == api::Error::SignedOut {
+                        self.failed(error);
+                    } else {
+                        // Says so if there's no connection, and tries again.
+                        self.sync();
+                    }
+                    return;
                 }
+                if let Some(file) = self.page_file(&id).filter(|_| ready) {
+                    std::fs::remove_file(file).ok();
+                }
+                self.opened.insert(id, Load::Failed(error.to_string()));
                 self.failed(error);
             }
             Msg::NoticeOver(n) => {
@@ -1762,7 +2134,7 @@ impl State {
     /// Downloads a page's images, each shown as it arrives; one that fails
     /// shows its caption.
     fn load_images(&self, page: &Page) {
-        let (Session::SignedIn(api), Some((space, _))) = (&self.session, self.reading()) else {
+        let (Some(api), Some((space, _))) = (self.api(), self.reading()) else {
             return;
         };
         for src in doc::images(page) {
@@ -1849,10 +2221,14 @@ fn on_open_url(s: &mut State, url: &str, _: &mut Tx) {
     s.answered(url);
 }
 
-fn on_visibility(s: &mut State, visible: bool, _: &mut Tx) {
+fn on_visibility(s: &mut State, visible: bool, tx: &mut Tx) {
     if visible {
         s.reconnect();
     } else {
+        // iOS may close the app while it's away.
+        if matches!(&s.field, Some(f) if matches!(f.entry, Entry::Text(_))) {
+            s.commit(false, tx);
+        }
         s.tidy();
     }
 }
@@ -2123,7 +2499,7 @@ fn confirm_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             "Send local work?",
             format!(
                 "{} to-do or page changes and {} requests on this iPhone have no account. Send them to {} on {}?",
-                q.todos.len() + q.made.len(),
+                q.todos.len() + q.made.len() + q.texts.len(),
                 q.asks.len(),
                 owner.email,
                 owner.server
@@ -2285,17 +2661,27 @@ fn field_bar(s: &State, field: &Field, bottom: f32, k: &Kit) -> El {
             )
     };
     let mut bar = row().w_full().h(TAB_BAR).items_center();
-    if let Entry::Reword(key) = &field.entry {
-        let to_delete = key.clone();
+    let deletes = match &field.entry {
+        Entry::Reword(_) => true,
+        Entry::Text(spot) => spot.was.is_some(),
+        _ => false,
+    };
+    if deletes {
+        let entry = field.entry.clone();
         bar = bar.child(button("field/delete", "Delete", 400.0).on_press(
             move |s: &mut State, tx: &mut Tx| {
-                if s.delete(&to_delete) {
+                let deleted = match &entry {
+                    Entry::Reword(key) => s.delete(key),
+                    Entry::Text(spot) => s.write(spot, &TextEdit::default()).is_ok(),
+                    _ => false,
+                };
+                if deleted {
                     s.field = None;
                     tx.blur();
                 }
             },
         ));
-        if s.can_bring_back(key, &field.edit.text) {
+        if let Entry::Reword(key) = &field.entry && s.can_bring_back(key, &field.edit.text) {
             bar = bar
                 .child(button("field/bring-back", "Bring back", 500.0).on_press(State::bring_back));
         }
@@ -2366,16 +2752,25 @@ fn field(s: &State, line: El, label: &str, k: &Kit) -> El {
     };
     let n = field.n;
     let hint = match field.entry {
-        Entry::Add(_) => rune::EnterKeyHint::Next,
+        Entry::Add(_) | Entry::Text(Spot { was: None, .. }) => rune::EnterKeyHint::Next,
         _ => rune::EnterKeyHint::Done,
     };
-    let input = rune::text_input(&field.edit, k.ty.body)
+    let (chip, ink) = (k.c.layer_03, k.c.text_base);
+    let mut input = rune::text_input(&field.edit, k.ty.body)
         .key(field.key())
         .label(label.to_owned())
         .placeholder(label.to_owned(), k.c.text_faint)
         .color(k.c.text_base)
         .caret(k.c.text_base, k.selection())
-        .enter_key_hint(hint)
+        .rich_style(RichStyle {
+            link: k.c.text_accent,
+            code_fg: None,
+            code_bg: k.c.layer_03,
+            code_block_bg: k.c.layer_03,
+            quote_bar: k.c.border_strong,
+            marker: Some(k.c.text_muted),
+        })
+        .pill_style(move |_| PillStyle::new().bg(chip).fg(ink).radius(4.0))
         .on_edit(|s: &mut State| match &mut s.field {
             Some(field) => &mut field.edit,
             None => &mut s.scratch,
@@ -2388,6 +2783,10 @@ fn field(s: &State, line: El, label: &str, k: &Kit) -> El {
         })
         .grow(1.0)
         .min_w(0.0);
+    // In a list, Return starts the next item.
+    if !field.edit.return_inserts_newline() {
+        input = input.enter_key_hint(hint);
+    }
     line.key(field.row()).child(
         row()
             .grow(1.0)
@@ -2736,8 +3135,7 @@ fn banner(s: &State, k: &Kit) -> Option<El> {
         Session::Finishing => ("Signing in…".into(), None),
         Session::SignedIn(_) => {
             let error = s.sync_error.as_ref()?;
-            let waiting = s.store.todos.iter().filter(|t| t.waiting()).count() + s.store.made.len();
-            let message = match waiting {
+            let message = match s.waiting() {
                 0 => error.clone(),
                 1 => format!("1 change waiting to send. {error}"),
                 n => format!("{n} changes waiting to send. {error}"),
@@ -3439,83 +3837,173 @@ fn page_view(s: &State, space: &str, id: &str, k: &Kit) -> El {
     };
     let editable = s.can_edit(space);
     let entry = Entry::Add(s.topic_of(space, id));
-    let source = doc::markdown_below_title(page);
-    let tasks = doc::tasks(&source);
     let (own, new) = todos_on(s, space, page);
+    let shown = s.shown(id).unwrap_or_else(|| page.clone());
+    let parts = doc::parts(&shown);
     // A server that doesn't say what the page's to-dos are leaves them to read.
-    let known = own.len() == tasks.len();
-    let pieces = doc::pieces(&source, if known { &tasks } else { &[] });
+    let tasks: usize = parts.iter().map(|p| doc::tasks(&p.markdown).len()).sum();
+    let known = own.len() == tasks;
     let set_in = |indent: usize| 8.0 * indent.min(10) as f32;
+    // The text being typed on this page.
+    let mut typing = match &s.field {
+        Some(Field {
+            entry: Entry::Text(spot),
+            root: false,
+            ..
+        }) if spot.page == id => Some(spot),
+        _ => None,
+    };
+    let text_field = |indent: usize| {
+        let line = row().w_full().items_start().pl(MARGIN + set_in(indent));
+        field(s, line, "Text", k)
+    };
 
     let mut more: Vec<El> = new.iter().map(|t| todo_row(s, t, None, false, k)).collect();
     if entering(s, &entry, false) {
         more.push(new_todo_row(s, k));
     }
-    // After the last to-do, which is where the server puts them.
-    let last = pieces.iter().rposition(|p| match p {
-        doc::Piece::Task { .. } => true,
-        doc::Piece::Text { markdown, .. } => known && !doc::tasks(markdown).is_empty(),
-    });
     let mut body = col().w_full().pt(8.0).pb(24.0);
     if let Some(banner) = banner(s, k) {
         body = body.child(banner.mt(8.0));
     } else if let Some(error) = &s.pages_error {
         body = body.child(note(error, k).key("error").color(k.c.text_base));
     }
-    if pieces.is_empty() && more.is_empty() {
+    if parts.is_empty() && more.is_empty() && typing.is_none() {
         body = body.child(note("Nothing on this page yet.", k));
     }
-    let count = pieces.len();
-    for (i, piece) in pieces.into_iter().enumerate() {
-        match piece {
-            doc::Piece::Task { n, indent, words } => {
-                if let Some(todo) = &own[n] {
-                    // Its formatting shows until it's reworded here.
-                    let label = (words != todo.text && todo.said.is_none())
-                        .then(|| formatted(space, &words, todo.done, k));
-                    let row = todo_row(s, todo, label, false, k);
-                    body = body.child(row.pl(set_in(indent)));
+    // What's on the page, and whether each has to-dos.
+    let mut rows: Vec<(bool, Option<El>)> = Vec::new();
+    let mut n = 0;
+    for part in parts {
+        if let Some(i) = part.block {
+            let block = &shown.blocks[i];
+            let open = typing.and_then(|spot| spot.was.as_ref());
+            if open.is_some_and(|was| was.id == block.id) {
+                typing = None;
+                rows.push((false, Some(text_field(part.indent))));
+                continue;
+            }
+            let words = page_text(s, space, part.markdown, n, &own, false, k);
+            let mut line = col()
+                .key(format!("page/text/{}", block.id))
+                .w_full()
+                .pl(MARGIN + set_in(part.indent))
+                .pr(MARGIN)
+                .py(if part.item { 4.0 } else { 8.0 })
+                .child(words);
+            if editable {
+                let spot = Spot {
+                    space: space.to_owned(),
+                    page: id.to_owned(),
+                    was: Some(block.clone()),
+                    after: i.checked_sub(1).map(|i| shown.blocks[i].id.clone()),
+                };
+                // Said without its Markdown.
+                let plain = crate::rich::parse(&block.text).filter(|_| !shown.is_rich());
+                let words = plain.map_or_else(|| block.text.clone(), |doc| doc.text);
+                line = line
+                    .role("button")
+                    .label(format!("Edit {words}"))
+                    .preserve_focus_on_press(true)
+                    .press_fill(k.c.pressed)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.begin(Entry::Text(spot.clone()), tx)
+                    });
+            }
+            rows.push((false, Some(line)));
+            continue;
+        }
+        let tasks = doc::tasks(&part.markdown);
+        for piece in doc::pieces(&part.markdown, if known { &tasks } else { &[] }) {
+            match piece {
+                doc::Piece::Task {
+                    n: at,
+                    indent,
+                    words,
+                } => {
+                    let row = own[n + at].as_ref().map(|todo| {
+                        // Its formatting shows until it's reworded here.
+                        let label = (words != todo.text && todo.said.is_none())
+                            .then(|| formatted(space, &words, todo.done, k));
+                        todo_row(s, todo, label, false, k).pl(set_in(indent))
+                    });
+                    rows.push((true, row));
+                }
+                doc::Piece::Text {
+                    first,
+                    indent,
+                    markdown,
+                } => {
+                    let has = known && !doc::tasks(&markdown).is_empty();
+                    let ticks = known && editable;
+                    let text = page_text(s, space, markdown, n + first, &own, ticks, k);
+                    let text = text.pl(MARGIN + set_in(indent)).pr(MARGIN).py(8.0);
+                    rows.push((has, Some(text)));
                 }
             }
-            doc::Piece::Text {
-                first,
-                indent,
-                markdown,
-            } => {
-                let text = page_text(s, space, markdown, first, &own, known && editable, k);
-                body = body.child(text.pl(MARGIN + set_in(indent)).pr(MARGIN).py(8.0));
-            }
         }
-        if Some(i) == last || (last.is_none() && i + 1 == count) {
+        n += tasks.len();
+    }
+    // New to-dos go after the last one, which is where the server puts them.
+    let last = rows.iter().rposition(|(todo, _)| *todo);
+    for (i, (_, row)) in rows.into_iter().enumerate() {
+        body = body.children(row);
+        if Some(i) == last {
             body = body.children(std::mem::take(&mut more));
         }
     }
-    let body = scroll("page-scroll", body.children(more));
+    body = body.children(more);
+    // New text, or a block that went while it was being changed.
+    if typing.is_some() {
+        body = body.child(text_field(0));
+    }
+    let body = scroll("page-scroll", body);
     if !editable || s.field.is_some() {
         return body;
     }
-    let add = row()
-        .key("page/add")
-        .role("button")
-        .label("Add a to-do")
-        .h(44.0)
-        .mx(MARGIN)
-        .my(8.0)
-        .gap(8.0)
-        .center()
-        .radius(CARD)
-        .fill(k.c.bg_base)
-        .press_fill(k.c.pressed)
-        .child(rune::icon(&glyphs::PLUS, 18.0).color(k.c.text_base))
-        .child(
-            text("Add a to-do")
-                .font(TextStyle {
-                    weight: 500.0,
-                    ..k.ty.body
-                })
-                .color(k.c.text_base),
-        )
-        .on_press(move |s: &mut State, tx: &mut Tx| s.begin(entry.clone(), tx));
+    let button = |key: &'static str, label: &'static str, entry: Entry| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .h(44.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center()
+            .radius(CARD)
+            .fill(k.c.bg_base)
+            .press_fill(k.c.pressed)
+            .child(rune::icon(&glyphs::PLUS, 18.0).color(k.c.text_base))
+            .child(
+                text(label)
+                    .font(TextStyle {
+                        weight: 500.0,
+                        ..k.ty.body
+                    })
+                    .color(k.c.text_base),
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| s.begin(entry.clone(), tx))
+    };
+    let end = Entry::Text(Spot {
+        space: space.to_owned(),
+        page: id.to_owned(),
+        was: None,
+        // A page made here has no blocks until the server gives it a heading,
+        // which text goes below.
+        after: Some(shown.blocks.last().map_or(String::new(), |b| b.id.clone())),
+    });
+    let buttons = [
+        button("page/add", "Add a to-do", entry),
+        button("page/add-text", "Add text", end),
+    ];
+    // Side by side, large text wouldn't fit.
+    let add = if k.ty.body.size > 22.0 {
+        col().children(buttons.map(|b| b.grow(0.0).w_full()))
+    } else {
+        row().children(buttons)
+    };
+    let add = add.w_full().px(MARGIN).py(8.0).gap(8.0);
     col().w_full().h_full().child(body).child(add)
 }
 
@@ -3775,6 +4263,7 @@ fn sample_page(s: &mut State) {
                 id: b.id.clone(),
                 text: b.text.clone(),
                 checked: b.rest.get("checked").is_some(),
+                ..Default::default()
             })
             .collect(),
         blocks: fixture.blocks,
@@ -4531,6 +5020,169 @@ mod tests {
         assert_eq!(shows(&rt.state)[1].0, "Cheese (hard)");
         tap(&mut rt, "tab/todos");
         assert!(rt.state.todos.top() == &Screen::Todos);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn page_text_changes_offline_and_the_page_opens_after_a_restart() {
+        let path = scratch("text");
+        let start = || {
+            let mut s = init();
+            sample(&mut s);
+            sample_session(&mut s, Arc::new(Api::unreachable()));
+            s.path = Some(path.clone());
+            s.tab = Tab::Pages;
+            s
+        };
+        let page: Page = serde_json::from_value(serde_json::json!({
+            "id": "pg_garden", "path": "garden", "title": "Garden", "updatedAt": "2",
+            "format": "rich", "blocks": [
+                { "id": "h", "rev": 1, "type": "heading", "level": 1, "text": "Garden" },
+                { "id": "a", "rev": 4, "type": "paragraph", "text": "Two beds" },
+                { "id": "b", "rev": 1, "type": "paragraph", "text": "Old plan" },
+                { "id": "t", "rev": 1, "type": "todo", "text": "Dig", "level": 1, "notes": { "text": "Deep" } },
+            ],
+            "todos": [{ "id": "t", "text": "Dig", "checked": false, "notes": { "text": "Deep" } }],
+        }))
+        .unwrap();
+        let mut s = start();
+        s.receive(Msg::Page(s.api().unwrap(), "pg_garden".into(), Ok(page.clone())));
+        // One read before it, which took longer, doesn't replace it.
+        let mut late = page.clone();
+        late.updated_at = "1".into();
+        late.blocks.clear();
+        s.receive(Msg::Page(s.api().unwrap(), "pg_garden".into(), Ok(late)));
+        let says = |s: &State| -> Vec<String> {
+            let page = s.shown("pg_garden").expect("the page");
+            page.blocks.into_iter().map(|b| b.text).collect()
+        };
+        let mut rt = runtime(s);
+        tap(&mut rt, "page/pg_garden");
+        tap(&mut rt, "page/text/a");
+        type_in(&mut rt, ", and a pond");
+        enter(&mut rt);
+        tap(&mut rt, "page/add-text");
+        for text in ["First", "Second"] {
+            type_in(&mut rt, text);
+            enter(&mut rt);
+        }
+        enter(&mut rt);
+        assert!(rt.state.field.is_none(), "Return on nothing closes it");
+        tap(&mut rt, "page/text/b");
+        tap(&mut rt, "field/delete");
+        let left = ["Garden", "Two beds, and a pond", "Dig", "First", "Second"];
+        assert_eq!(says(&rt.state), left);
+        tap(&mut rt, "notice/undo");
+        assert_eq!(says(&rt.state)[2], "Old plan");
+        tap(&mut rt, "page/text/b");
+        tap(&mut rt, "field/delete");
+
+        // After a restart, still out of reach. What the app doesn't know about
+        // a to-do is kept with the page.
+        let mut s = start();
+        s.store = Store::load(&path).expect("reads");
+        s.verified = false;
+        let kept = s.kept_page("pg_garden").expect("kept");
+        assert_eq!(kept.blocks, page.blocks);
+        assert_eq!(kept.todos[0].rest["notes"]["text"], "Deep");
+        let mut rt = runtime(s);
+        tap(&mut rt, "page/pg_garden");
+        assert_eq!(says(&rt.state), left);
+        assert_eq!(rt.state.texts_waiting(), 4);
+
+        // Typed again while the first was being sent: only that still waits.
+        let sent = rt.state.store.texts.clone();
+        tap(&mut rt, "page/text/a");
+        type_in(&mut rt, "!");
+        enter(&mut rt);
+        let mut there = page;
+        pending::plan(&mut there, &sent);
+        let texts = &mut rt.state.store.texts;
+        merge_texts(texts, &sent, std::slice::from_ref(&there));
+        rt.state.put_page(there);
+        assert_eq!(rt.state.texts_waiting(), 1);
+        assert_eq!(says(&rt.state)[1], "Two beds, and a pond!");
+        let mut kept = rt.state.kept_page("pg_garden").unwrap();
+        let plan = pending::plan(&mut kept, &rt.state.store.texts);
+        assert!(plan.edits.len() == 1 && !plan.clashed);
+
+        let owner = rt.state.store.owner.clone();
+        rt.update(|s, _| s.sign_out());
+        assert!(rt.state.kept_page("pg_garden").is_none() && rt.state.store.texts.is_empty());
+        let mut store = Store::load(&path).unwrap();
+        store.switch(Some(Account { server: owner.as_ref().unwrap().server.clone(), email: "other@example.com".into() }));
+        assert!(store.texts.is_empty());
+        store.switch(owner);
+        assert_eq!(store.texts.len(), 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn typing_over_what_changed_elsewhere_keeps_the_words_still_waiting() {
+        let path = scratch("both");
+        let mut s = init();
+        s.path = Some(path.clone());
+        let page = |format: &str, at: &str, blocks: serde_json::Value| -> Page {
+            serde_json::from_value(serde_json::json!({
+                "id": "pg", "path": "p", "title": "P", "updatedAt": at,
+                "format": format, "blocks": blocks,
+            }))
+            .unwrap()
+        };
+        let spot = |s: &State, block: usize| Spot {
+            space: "sp".into(),
+            page: "pg".into(),
+            was: Some(s.shown("pg").unwrap().blocks[block].clone()),
+            after: None,
+        };
+        let type_at = |s: &mut State, spot: &Spot, text: &str| {
+            let rich = !spot.was.as_ref().unwrap().kind().is_empty();
+            let mut edit = doc::block_editor(spot.was.as_ref(), rich);
+            edit.insert(text);
+            s.write(spot, &edit).unwrap();
+        };
+        let says = |s: &State| -> Vec<String> {
+            let page = s.shown("pg").unwrap();
+            page.blocks.into_iter().map(|b| b.text).collect()
+        };
+        let para = |rev: u64, text: &str| serde_json::json!([{ "id": "a", "rev": rev, "type": "paragraph", "text": text }]);
+        s.put_page(page("rich", "1", para(1, "One")));
+        let at = spot(&s, 0);
+        type_at(&mut s, &at, " mine");
+        s.put_page(page("rich", "2", para(2, "Theirs")));
+        let at = spot(&s, 0);
+        type_at(&mut s, &at, " too");
+        assert_eq!(says(&s), ["Theirs too", "One mine"]);
+        let at = spot(&s, 1);
+        type_at(&mut s, &at, "!");
+        assert_eq!(says(&s), ["Theirs too", "One mine!"]);
+
+        // A list whose page was made rich while it was being typed in.
+        s.store.texts.clear();
+        s.put_page(page(
+            "simple",
+            "3",
+            serde_json::json!([{ "id": "a", "text": "- one\n- two" }]),
+        ));
+        let at = spot(&s, 0);
+        let item = |id: &str, text: &str| serde_json::json!({ "id": id, "rev": 1, "type": "bullet", "text": text });
+        let items = serde_json::json!([item("a", "one"), item("b", "two")]);
+        s.put_page(page("rich", "4", items));
+        type_at(&mut s, &at, "!\nthree\nfour");
+        let both = ["one", "two!", "three", "four"];
+        assert_eq!(says(&s), both);
+        let ids = |s: &State| -> Vec<String> {
+            let page = s.shown("pg").unwrap();
+            page.blocks.into_iter().map(|b| b.id).collect()
+        };
+        assert_eq!(ids(&s), ids(&s), "a row keeps its key from frame to frame");
+        let at = spot(&s, 0);
+        type_at(&mut s, &at, " more");
+        assert_eq!(says(&s), ["one more", "two!", "three", "four"]);
+        // Everything sent is done with, however many changes a block had.
+        let sent = s.store.texts.clone();
+        merge_texts(&mut s.store.texts, &sent, &[]);
+        assert!(s.store.texts.is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

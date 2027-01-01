@@ -1,6 +1,7 @@
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server"
 import { z } from "zod"
-import { INLINE_LIMIT, type Operations } from "./ops"
+import { INLINE_LIMIT, NOTES_LIMIT, type Operations } from "./ops"
+import { notesFromMarkdown, notesMarkdown } from "./rich"
 
 // The MCP server for one request: tools and resources over the caller's
 // operations (src/ops.ts). It holds no logic of its own.
@@ -51,6 +52,8 @@ const blockEdit = z.discriminatedUnion("op", [
   z.object({ op: z.literal("move"), block: z.string(), after: z.string().nullable() }),
 ])
 
+const notes = z.string().max(NOTES_LIMIT)
+
 const json = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
 })
@@ -80,7 +83,10 @@ is safer than rewriting a long page. On a rich page, a block replaced with Markd
 Markdown can't say (underline, colour); give the block as JSON in value to keep it. Edits are saved at once and
 committed to the Space's git history in batches; call save_version to commit now with a message.
 To-dos are Markdown task items (- [ ] / - [x]), or {"type":"todo","checked":true,...} on rich
-pages. list_todos gathers them from every page; add_todo files a new one. Link to another page with [text](notes:<pageId>), or a "page" mark on rich pages.
+pages. list_todos gathers them from every page; add_todo files a new one. They nest four deep (a
+rich block's level, 0 to 3), and can have notes: paragraphs indented under the item, or
+"notes":{"text","marks"} on a rich block. A block edit that doesn't mention a to-do's notes keeps
+them. Web addresses in to-dos and notes show as links. Link to another page with [text](notes:<pageId>), or a "page" mark on rich pages.
 Tables are GFM tables, or {"type":"table","rows":[[{"text":"Head"}],[{"text":"Cell"}]]} on rich
 pages (the first row is the header). Reorder blocks with a move edit, {"op":"move","block","after"}.
 Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
@@ -245,11 +251,23 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
     "list_todos",
     {
       description:
-        "List to-dos from the pages of one Space or every Space you can use, grouped by Space and page. Open ones only, unless include_done.",
+        "List to-dos from the pages of one Space or every Space you can use, grouped by Space and page. Open ones only, with the finished ones they're under, unless include_done. Each has its level, the parent it's under and its notes as Markdown, if any.",
       inputSchema: z.object({ space: space.optional(), include_done: z.boolean().default(false) }),
       annotations: readOnly,
     },
-    ({ space, include_done }) => run(() => ops.listTodos(space, include_done)),
+    ({ space, include_done }) =>
+      run(async () =>
+        (await ops.listTodos(space, include_done)).map((group) => ({
+          ...group,
+          pages: group.pages.map((p) => ({
+            ...p,
+            todos: p.todos.map(({ notes, ...t }) => ({
+              ...t,
+              ...(notes ? { notes: notesMarkdown(notes) } : {}),
+            })),
+          })),
+        })),
+      ),
   )
 
   server.registerTool(
@@ -268,16 +286,36 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
           .max(200)
           .optional()
           .describe("A top-level page's title. The page is created if there isn't one."),
+        parent: z
+          .string()
+          .optional()
+          .describe("The id of a to-do to put it under, from list_todos. Name its page too."),
+        parent_expect: z
+          .string()
+          .optional()
+          .describe("The parent's text from list_todos. If it has changed since, this is refused."),
+        notes: notes.optional().describe("Details to keep with it, in Markdown, links included."),
       }),
       annotations: writes,
     },
-    ({ space, ...input }) => run(() => ops.addTodo(space, strip(input))),
+    ({ space, notes, parent_expect, ...input }) =>
+      run(() =>
+        ops.addTodo(
+          space,
+          strip({
+            ...input,
+            parentExpect: parent_expect,
+            notes: notes === undefined ? undefined : notesFromMarkdown(notes),
+          }),
+        ),
+      ),
   )
 
   server.registerTool(
     "set_todo",
     {
-      description: "Tick a to-do from list_todos, or untick it with checked: false.",
+      description:
+        "Change a to-do from list_todos: tick it, which ticks the to-dos under it too, untick it, set its notes, or put it under another. Without checked, notes or parent, it's ticked.",
       inputSchema: z.object({
         space,
         page,
@@ -285,12 +323,44 @@ Attachments are referenced from pages as ![caption](att:<attachmentId>).`,
         expect: z
           .string()
           .describe("The to-do's text from list_todos. If it has changed since, this is refused."),
-        checked: z.boolean().default(true),
+        checked: z.boolean().optional(),
+        under: z
+          .boolean()
+          .default(true)
+          .describe("Whether ticking it ticks the to-dos under it. Unticking never changes them."),
+        notes: notes
+          .optional()
+          .describe(
+            'Its new notes, in Markdown; "" removes them. They replace the notes in expect_notes, and go below any others.',
+          ),
+        expect_notes: z.string().optional().describe("Its notes as list_todos gave them."),
+        parent: z
+          .string()
+          .nullable()
+          .optional()
+          .describe("The id of a to-do on the page to put it under, or null for none."),
+        parent_expect: z.string().optional().describe("The parent's text from list_todos."),
       }),
       annotations: writes,
     },
-    ({ space, page, todo, checked, expect }) =>
-      run(() => ops.setTodo(space, page, todo, checked, expect)),
+    ({ space, page, todo, expect, notes, expect_notes, parent_expect, ...change }) =>
+      run(() => {
+        const ticks = notes === undefined && change.parent === undefined
+        return ops.setTodo(
+          space,
+          page,
+          todo,
+          expect,
+          strip({
+            ...change,
+            checked: change.checked ?? (ticks ? true : undefined),
+            parentExpect: parent_expect,
+            notes: notes === undefined ? undefined : notes.trim() ? notesFromMarkdown(notes) : null,
+            expectNotes:
+              expect_notes === undefined ? undefined : notesFromMarkdown(expect_notes).text,
+          }),
+        )
+      }),
   )
 
   server.registerTool(

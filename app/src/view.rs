@@ -5,7 +5,8 @@
 
 use rune::{
     Block, Color, Cursor, Cx, Drag, DragPayload, El, Key, Mark, PayloadHoverPhase, PillStyle,
-    PointerEvent, RichStyle, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    PointerEvent, RichStyle, ScrollSpec, TextEdit, TextHighlight, TextStyle, Tx, col, el, row,
+    text,
 };
 use rune_kit::shell::{
     MinApplies, SidebarHeader, SidebarPeek, SidebarRow, SplitPane, SplitView, Toolbar,
@@ -1221,7 +1222,7 @@ fn main(s: &State, k: &Kit, caret: Option<(usize, f32, f32)>) -> El {
     // Formatting floats over the selection's line, out of the page's flow.
     if let Some((_, y, h)) = bar {
         let tools = match &s.link {
-            Some(link) => link_field(link, k),
+            Some(link) => link_field(s, link, k),
             None => format_bar(s, k, (y, h)),
         };
         main = main.child(
@@ -1365,7 +1366,10 @@ fn format_bar(s: &State, k: &Kit, line: (f32, f32)) -> El {
             );
         }
     }
-    let linked = edit.is_some_and(|e| e.active_link().is_some());
+    let linked = edit
+        .and_then(|e| e.active_link())
+        .and_then(crate::outline::own_link)
+        .is_some();
     bar = bar
         .child(
             bar_button(k, "link", "Link", linked)
@@ -1422,11 +1426,12 @@ fn format_button(
         .focusable(false)
 }
 
-/// The URL for a link on the selection. Return applies it; Escape cancels.
-fn link_field(link: &TextEdit, k: &Kit) -> El {
-    TextInput::new(link)
+/// Where a link on the selection goes: an address, or a page by its name.
+/// Return applies it; Escape cancels.
+fn link_field(s: &State, link: &TextEdit, k: &Kit) -> El {
+    let field = TextInput::new(link)
         .label("Link to")
-        .placeholder("https://…")
+        .placeholder("Address or page name")
         .on_edit(|s: &mut State| match &mut s.link {
             Some(link) => link,
             None => &mut s.scratch,
@@ -1444,7 +1449,37 @@ fn link_field(link: &TextEdit, k: &Kit) -> El {
         })
         .build(k)
         .key("link-url")
-        .w(320.0)
+        .w(320.0);
+    let mut column = col().gap(2.0).child(field);
+    for (i, page) in s.link_pages().into_iter().enumerate() {
+        let url = format!("notes:{}", page.id);
+        column = column.child(
+            row()
+                .key(format!("link-page/{i}"))
+                .role("button")
+                .label(page.title.clone())
+                .w(320.0)
+                .h(MENU_ROW)
+                .px(8.0)
+                .radius(4.0)
+                .center_y()
+                // Return picks the first.
+                .fill(if i == 0 {
+                    k.c.layer_03
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(k.c.layer_02)
+                .child(
+                    text(page.title.clone())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .on_press(move |s: &mut State, tx: &mut Tx| s.link_to(&url, tx)),
+        );
+    }
+    column
 }
 
 /// A run of text blocks in one rich editor; read-only for viewers. It's
@@ -1479,7 +1514,7 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit, bar: Option<(usize, f
         // Checkboxes read as part of the line; page links as chips.
         .pill_style(move |id| {
             if id.starts_with("todo:") {
-                PillStyle::new().bg(Color::TRANSPARENT).fg(muted)
+                PillStyle::new().bg(Color::TRANSPARENT).fg(muted).pad_x(2.0)
             } else {
                 PillStyle::new()
                     .bg(accent.alpha(0.15))
@@ -1500,8 +1535,17 @@ fn run_view(run: &Run, editable: bool, s: &State, k: &Kit, bar: Option<(usize, f
         })
         .on_focus_lost(move |s: &mut State, _| s.leave(key))
         .on_input_key(move |s: &mut State, ev, tx: &mut Tx| s.run_key(key, ev, tx))
-        .on_input_paste(|s: &mut State, content, _| s.paste(content))
+        .on_input_paste(move |s: &mut State, content, tx: &mut Tx| {
+            s.paste(content) || s.paste_text(key, content.text(), tx.clock())
+        })
+        .on_link(|s: &mut State, url, tx| s.open_link(url, tx))
         .w_full();
+    let quiet = crate::outline::quiet(&run.edit);
+    field = field.text_highlights(
+        quiet
+            .into_iter()
+            .map(|range| TextHighlight::new(range, Color::TRANSPARENT).color(muted)),
+    );
     if let Some((at, rows, menu)) = menu_view(s, key, k) {
         field = field.line_widget(at, rows as f32 * MENU_ROW + 14.0, menu);
     }
@@ -1824,6 +1868,7 @@ fn table_view(t: &Table, editable: bool, s: &State, k: &Kit) -> El {
                 .on_edit(move |s: &mut State| s.cell_edit(&a, r, ci))
                 .on_input_change(move |s: &mut State, tx: &mut Tx| s.table_changed(&b, tx.clock()))
                 .on_submit(move |s: &mut State, _: &mut Tx| s.cell_submit(&d, r, ci))
+                .on_link(|s: &mut State, url, tx| s.open_link(url, tx))
                 .on_focus_change(move |s: &mut State, focused, _| {
                     if focused {
                         s.table_focus(&e, r, ci);

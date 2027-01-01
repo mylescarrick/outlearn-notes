@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers"
 import { randomId } from "./format"
 import type { UserProps } from "./env"
-import type { Actor, BlockEdit, Space, SpaceRef } from "./space"
+import { type Mark, normalizeMarks, type Text } from "./rich"
+import type { Actor, BlockEdit, Space, SpaceRef, TodoChange } from "./space"
 
 // Every operation on users, Spaces, pages and attachments. The MCP tools
 // (src/mcp.ts) call these, and the app's HTTP API will too. Each one checks
@@ -31,6 +32,29 @@ const rank: Record<Role, number> = { viewer: 0, editor: 1, owner: 2 }
 export const INLINE_LIMIT = 5 * 1024 * 1024
 // Signed upload URLs take files up to this size.
 export const UPLOAD_LIMIT = 100 * 1024 * 1024
+
+// The longest a to-do's notes can be sent as.
+export const NOTES_LIMIT = 20_000
+
+// A to-do's words on one line, with their marks still over the same words.
+function oneLine({ text, marks }: Text): Text {
+  let line = ""
+  let length = 0
+  const at = Array.from(text, (c) => {
+    const before = length
+    const space = /\s/.test(c)
+    if (!space || (line && !line.endsWith(" "))) {
+      line += space ? " " : c
+      length++
+    }
+    return before
+  })
+  line = line.trimEnd()
+  if (!line) throw new BadInput("A to-do needs text.")
+  if (!marks) return { text: line }
+  const moved = marks.map((m) => ({ ...m, from: at[m.from] ?? length, to: at[m.to] ?? length }))
+  return { text: line, marks: normalizeMarks(moved, line) }
+}
 
 // ── Sign-in ──
 
@@ -271,36 +295,44 @@ export function operations(user: UserProps, origin: string, as?: Actor) {
       return groups.filter((g) => g.pages.length > 0)
     },
 
+    // `parent` is a to-do on `page` to put it under.
     async addTodo(
       spaceId: string,
-      input: { text: string; id?: string; page?: string; topic?: string },
+      input: {
+        text: string
+        marks?: Array<Mark>
+        notes?: Text
+        id?: string
+        page?: string
+        topic?: string
+        parent?: string
+        parentExpect?: string
+      },
     ) {
       if (input.page !== undefined && input.topic !== undefined) {
         throw new BadInput("Give either page or topic, not both.")
       }
-      const text = input.text.replace(/\s+/g, " ").trim()
-      if (!text) throw new BadInput("A to-do needs text.")
+      if (input.parent !== undefined && input.page === undefined) {
+        throw new BadInput("Give the page the parent is on.")
+      }
+      const { notes, ...rest } = { ...input, ...oneLine(input) }
       const { space, stub } = await open(spaceId, "editor")
-      return { space: space.id, ...(await stub.addTodo(actor, { ...input, text })) }
+      const todo = notes?.text.trim() ? { ...rest, notes } : rest
+      return { space: space.id, ...(await stub.addTodo(actor, todo)) }
     },
 
-    async setTodo(
-      spaceId: string,
-      page: string,
-      todo: string,
-      checked: boolean,
-      expect: string,
-      words?: string,
-    ) {
-      const text = words?.replace(/\s+/g, " ").trim()
-      if (text === "") throw new BadInput("A to-do needs text.")
+    async setTodo(spaceId: string, page: string, todo: string, expect: string, change: TodoChange) {
+      const { text, marks, ...rest } = change
+      if (marks && text === undefined) throw new BadInput("Give marks with the text they're on.")
+      const words = text === undefined ? {} : oneLine({ text, ...(marks ? { marks } : {}) })
       const { space, stub } = await open(spaceId, "editor")
-      return { space: space.id, ...(await stub.setTodo(actor, page, todo, checked, expect, text)) }
+      const done = await stub.setTodo(actor, page, todo, expect, { ...rest, ...words })
+      return { space: space.id, ...done }
     },
 
-    async deleteTodo(spaceId: string, page: string, todo: string, expect: string) {
+    async deleteTodo(spaceId: string, page: string, todo: string, expect: string, under = false) {
       const { space, stub } = await open(spaceId, "editor")
-      return { space: space.id, ...(await stub.deleteTodo(actor, page, todo, expect)) }
+      return { space: space.id, ...(await stub.deleteTodo(actor, page, todo, expect, under)) }
     },
 
     // Searches one Space, or every Space the caller is in.

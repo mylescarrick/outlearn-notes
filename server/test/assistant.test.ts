@@ -146,6 +146,96 @@ test("ticks a to-do on a Markdown page, and unticks it on undo", async () => {
   expect(await markdown()).toBe("- [ ] Oil the mower\n- [x] Sweep")
 })
 
+test("undo takes back sub-to-dos, notes and ticks under a to-do, but not what's changed since", async () => {
+  // A Markdown page, which the first notes make rich.
+  const made = await myles.call("create_page", {
+    space: "personal",
+    path: "fair",
+    title: "Fair",
+    markdown: "- [ ] Stall\n   - [ ] Table\n   - [ ] Sign\n\n     Blue.\n   - [x] Float",
+  })
+  const page = made.json.page.id
+  const list = async () =>
+    (await myles.call("list_todos", { space: "personal", include_done: true })).json[0].pages.find(
+      (p: any) => p.id === page,
+    ).todos
+  const shape = async () =>
+    (await list()).map(
+      (t: any) => `${t.level}${t.checked ? "x" : " "}${t.text}${t.notes ? `: ${t.notes}` : ""}`,
+    )
+  const before = await shape()
+  const arg = async (text: string) => {
+    const todo = (await list()).find((t: any) => t.text === text)
+    return { page, todo: todo.id, text }
+  }
+  const notes = await ask({
+    calls: [
+      ["set_todo", { ...(await arg("Table")), ticked: true }],
+      ["add_to_notes", { ...(await arg("Sign")), notes: "From [Bo](https://b.example)" }],
+    ],
+  })
+  expect(states(notes)).toEqual([
+    ["tick", "Table", "made"],
+    ["notes", "Sign", "made"],
+  ])
+  expect(await shape()).toEqual([
+    "0 Stall",
+    "1xTable",
+    "1 Sign: Blue.\n\nFrom [Bo](https://b.example)",
+    "1xFloat",
+  ])
+  await undo(notes)
+  expect(await shape()).toEqual(before)
+
+  const stall = await arg("Stall")
+  const more = await ask({
+    calls: [
+      [
+        "add_todo",
+        { text: "Cash tin", page, under: stall.todo, under_text: "Stall", notes: "$50" },
+      ],
+      ["set_todo", { ...stall, ticked: true }],
+    ],
+  })
+  expect(states(more)).toEqual([
+    ["todo", "Cash tin", "made"],
+    ["tick", "Stall", "made"],
+    ["tick", "Table", "made"],
+    ["tick", "Sign", "made"],
+    ["tick", "Cash tin", "made"],
+  ])
+  expect((await shape()).every((t: string) => t[1] === "x")).toBe(true)
+  await undo(more)
+  expect(await shape()).toEqual(before)
+
+  // Notes added to since stay, and so does a to-do that has one under it since.
+  const kept = await ask({
+    calls: [
+      ["add_to_notes", { ...(await arg("Sign")), notes: "Big" }],
+      ["add_todo", { text: "Prizes", page }],
+    ],
+  })
+  const set = async (text: string, change: object) => {
+    const { todo } = await arg(text)
+    await myles.call("set_todo", { space: "personal", page, todo, expect: text, ...change })
+  }
+  await set("Sign", { notes: "Mine" })
+  const prizes = await arg("Prizes")
+  await myles.call("add_todo", { space: "personal", page, text: "Teddy", parent: prizes.todo })
+  expect(states(await undo(kept))).toEqual([
+    ["notes", "Sign", "kept"],
+    ["todo", "Prizes", "kept"],
+  ])
+  expect(await shape()).toEqual([
+    "0 Stall",
+    "1 Table",
+    "1 Sign: Blue.\n\nBig\n\nMine",
+    "1xFloat",
+    "0 Prizes",
+    "1 Teddy",
+  ])
+})
+
 test("links and undo follow pages moved since", async () => {
   const turn = await ask({
     calls: [

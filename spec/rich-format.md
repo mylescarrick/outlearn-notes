@@ -43,13 +43,25 @@ for rich pages: the server writes a derived Markdown file next to each one, in t
 | `heading` | `level` 1–6, `text`, `marks?` | `#` × level |
 | `bullet` | `level` 0–3, `text`, `marks?` | `- `, indented 3 spaces per level |
 | `numbered` | `level` 0–3, `text`, `marks?` | `1. ` (numbered in order) |
-| `todo` | `level` 0–3, `checked?` (only `true` is written), `text`, `marks?` | `- [ ] ` or `- [x] `, indented as bullets |
+| `todo` | `level` 0–3, `checked?` (only `true` is written), `text`, `marks?`, `notes?` | `- [ ] ` or `- [x] `, indented as bullets, then its notes |
 | `quote` | `text`, `marks?` | `> ` |
 | `code` | `lang?`, `text` | a fenced block |
 | `rule` | | `---` |
 | `image` | `attachment`, `caption?`, `width?` (0–1 of the column) | `![caption](att:id)` |
 | `table` | `align?`, `widths?`, `rows` | a GFM table; the first row is the header |
 | `markdown` | `text` | the text as is (HTML, anything else from a simple page) |
+
+A to-do is under the nearest item above it in its list with a lower `level`, and moves with what
+it's under. It sits at most one level below the item above: after edits, the server moves one that
+skips a level up to fit, since its Markdown would read as part of that item's text.
+
+A to-do's `notes` are `{"text", "marks?"}`: text with line breaks and marks, left out when blank. In
+the Markdown they're paragraphs of the item, indented to its text. Spaces at the start of a line of
+notes are lost there, and a line break reads back as one. Paragraphs under a task item, before
+anything else in it, read as its notes.
+
+Web addresses in `text` and `notes` (`https://…`, `http://…`) that have no `link` or `code` mark show
+as links. They're stored as typed, with no mark.
 
 A `table`'s `rows` is a list of rows, each a list of cells `{"text", "marks?"}` (marks as on text
 blocks). A cell is one line: writers turn a line break in a cell into a space. Every row has as
@@ -93,6 +105,11 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
   can't say are lost then, and the answer's `notes` say so.
 - `move` takes `block` and `after` (a block ID, or none for the top) and changes no `rev`.
 - `insert` takes blocks as JSON in `values`, or Markdown in `text`; they get new IDs and `rev` 1.
+  The app may give the first one's `id` (12 characters from `[a-z0-9]`), on simple pages too; when
+  the page has that block already, the insert does nothing, so it can be sent again safely.
+- An edit that replaces a to-do, or deletes it and inserts one with the same words, and says nothing
+  of its `notes` keeps them. `"notes": null` removes them. If the block is no longer a to-do, they
+  stay as a paragraph after it.
 - `replace` and `delete` may carry `rev`, or `expect` (the block's derived Markdown). A block that
   has moved on is a conflict, and nothing in the batch applies.
 - `format: "rich" | "simple"` on an update converts the page first; rich to simple is refused
@@ -102,7 +119,7 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
 
 - **Simple → rich** is lossless: each simple block splits into one block per paragraph or list
   item (new IDs after the first), with the slice 4 parser's rules. A GFM task item becomes a
-  `todo`; a numbered task item has no rich form and stays Markdown. A block it can't read (a
+  `todo`, with the paragraphs under it as its `notes`; a numbered task item has no rich form and stays Markdown. A block it can't read (a
   numbered list starting past 1, raw HTML) becomes a `markdown` block holding its text, shown as
   source. A GFM table becomes a `table`, unless a cell holds something marks can't say (an image,
   HTML), when it stays Markdown.

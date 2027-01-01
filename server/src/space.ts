@@ -16,17 +16,33 @@ import {
 import { SpaceRepo } from "./git"
 import {
   blocksFromMarkdown,
+  fitLevels,
   losses,
+  type Mark,
   normalizeBlock,
   readRich,
   type RichBlock,
   type RichPage,
   richMarkdown,
+  type Text,
   toRich,
   toSimple,
   writeRich,
 } from "./rich"
-import { addTodo, checkTodo, removeTodo, rewordTodo, type Todo, todosOf } from "./todos"
+import {
+  addTodo,
+  checkTodo,
+  levelTodo,
+  moveTodo,
+  type NewTodo,
+  noteTodo,
+  openTodos,
+  removeTodo,
+  rewordTodo,
+  type Todo,
+  todosOf,
+  todosUnder,
+} from "./todos"
 
 // One Space: the single writer for its pages. Edits apply to the pages
 // table at once, so readers see them immediately, and are committed to the
@@ -41,6 +57,8 @@ export type Actor = { userId: string; name: string; email: string }
 // overwriting someone else's change.
 // On rich pages, `rev` does the same by the block's revision, `text` is
 // Markdown that converts to blocks, and `value`/`values` give blocks as JSON.
+// An insert's `id` is the first new block's, made by the sender: inserting the
+// same one again adds nothing.
 type Json = Record<string, unknown>
 export type BlockEdit =
   | {
@@ -54,11 +72,30 @@ export type BlockEdit =
   | {
       op: "insert"
       after: string | null
+      id?: string | undefined
       text?: string | undefined
       values?: Array<Json> | undefined
     }
   | { op: "delete"; block: string; expect?: string | undefined; rev?: number | undefined }
   | { op: "move"; block: string; after: string | null }
+
+// What to change about a to-do; the rest stays.
+export type TodoChange = {
+  checked?: boolean
+  // Ticking it ticks the open to-dos under it too.
+  under?: boolean
+  text?: string
+  // The formatting of its words, which otherwise stays on those that stay.
+  marks?: Array<Mark>
+  level?: number
+  // The to-do on the page to put it under, or null for none.
+  parent?: string | null
+  parentExpect?: string
+  notes?: Text | null
+  // The notes' text as the caller read it. When they say something else by
+  // now, both are kept.
+  expectNotes?: string
+}
 
 type AnyPage = Page | RichPage
 const isRich = (page: AnyPage): page is RichPage => (page as RichPage).format === "rich"
@@ -353,12 +390,11 @@ export class Space extends DurableObject<Env> {
     return this.sql
       .exec<PageRow>("SELECT * FROM pages WHERE archived = 0 ORDER BY path")
       .toArray()
-      .map((row) => ({
-        id: row.id,
-        path: row.path,
-        title: row.title,
-        todos: listed(load(row)).filter((t) => includeDone || !t.checked),
-      }))
+      .map((row) => {
+        const todos = listed(load(row))
+        const { id, path, title } = row
+        return { id, path, title, todos: includeDone ? todos : openTodos(todos) }
+      })
       .filter((page) => page.todos.length > 0)
   }
 
@@ -457,7 +493,12 @@ export class Space extends DurableObject<Env> {
         }
         if (input.markdown !== undefined)
           page.blocks = blocksFromMarkdown(input.markdown, new Set())
-        for (const edit of input.edits ?? []) applyRichEdit(page, edit, notes)
+        const silent = new Set<string>()
+        for (const edit of input.edits ?? []) applyRichEdit(page, edit, notes, silent)
+        if (input.edits?.length) {
+          keepNotes(before.blocks as Array<RichBlock>, page, silent)
+          fitLevels(page.blocks)
+        }
       } else {
         if (input.blocks !== undefined) page.blocks = assignIds(input.blocks as Array<Block>)
         if (input.markdown !== undefined) {
@@ -682,9 +723,11 @@ export class Space extends DurableObject<Env> {
   // one again adds nothing.
   async addTodo(
     actor: Actor,
-    input: { text: string; id?: string; page?: string; topic?: string },
+    input: NewTodo & { id?: string; page?: string; topic?: string; parentExpect?: string },
   ): Promise<{ page: PageSummary; todo: string; added: boolean; newPage: boolean }> {
-    const { id } = input
+    const { id, page: _page, topic: _topic, parentExpect, ...words } = input
+    // Markdown to-dos aren't nested or given notes here, so the page converts.
+    const rich = words.parent !== undefined || words.notes !== undefined
     const sent = () => {
       if (id === undefined) return null
       const row = this.sql
@@ -696,82 +739,135 @@ export class Space extends DurableObject<Env> {
     const before = sent()
     if (before) return before
     const target = this.todoPage(input)
-    const files = filesOf(target.row?.file ?? fileFor(target.path, false, true))
+    const files = [
+      ...new Set([
+        ...(target.row ? filesOf(target.row.file) : []),
+        ...(target.row && !rich ? [] : filesOf(fileFor(target.path, false, true))),
+      ]),
+    ]
     let todo = ""
     const { page } = await this.edit(actor, files, `Add a to-do to ${target.path}`, () => {
       const { row, path, title } = target
       const old = row ? load(row) : null
-      const next: AnyPage = old
+      let next: AnyPage = old
         ? structuredClone(old)
         : toRich({ id: newPageId(), title, tags: [], extra: {}, blocks: [] })
-      todo = addTodo(next, input.text, id)
+      const over = todosOf(next).findIndex((t) => t.id === words.parent)
+      if (words.parent !== undefined) sameTodo(next, words.parent, parentExpect)
+      if (rich && !isRich(next)) next = toRich(next)
+      const parent = todosOf(next)[over]?.id
+      todo = addTodo(next, { ...words, ...(parent === undefined ? {} : { parent }) }, id)
       this.putPage(next, path, false, actor)
       return { pageId: next.id, ...measure(old, next) }
     })
     return { page, todo, added: true, newPage: target.row === null }
   }
 
-  // Ticks or unticks a to-do, and rewords it when given `text`.
-  async setTodo(
-    actor: Actor,
-    ref: string,
-    id: string,
-    checked: boolean,
-    expect: string,
-    text?: string,
-  ) {
-    const verb = text !== undefined ? "Reword" : checked ? "Tick" : "Untick"
-    const page = await this.changeTodo(actor, ref, id, expect, verb, (page, todo) => {
-      const reworded = text !== undefined && text !== todo.text
-      if (todo.checked === checked && !reworded) return false
-      if (todo.checked !== checked) checkTodo(page, id, checked)
-      if (reworded) rewordTodo(page, id, text)
-      return true
-    })
-    return { page, todo: id, checked }
+  // Changes a to-do. `under` in the answer is the to-dos ticked with it. Its
+  // ID is new when its page had to become rich to take notes or a level.
+  async setTodo(actor: Actor, ref: string, id: string, expect: string, change: TodoChange) {
+    const { checked, text, marks, level, parent, notes } = change
+    const verb =
+      level !== undefined || parent !== undefined || notes !== undefined
+        ? "Change"
+        : text !== undefined
+          ? "Reword"
+          : checked
+            ? "Tick"
+            : "Untick"
+    const moves = (todo: Todo) => level !== undefined && level !== todo.level
+    const files = (todo: Todo) => parent !== undefined && (parent ?? undefined) !== todo.parent
+    const noted = (todo: Todo) => notes !== undefined && !!(notes?.text.trim() || todo.notes)
+    let under: Array<string> = []
+    let now = false
+    const done = await this.changeTodo(
+      actor,
+      ref,
+      id,
+      expect,
+      verb,
+      (page, todo, idNow) => {
+        const ticks = checked !== undefined && checked !== todo.checked
+        const below = checked && change.under ? todosUnder(todosOf(page), todo.id) : []
+        under = below.filter((t) => !t.checked).map((t) => t.id)
+        now = checked ?? todo.checked
+        for (const t of [...(ticks ? [todo.id] : []), ...under]) checkTodo(page, t, now)
+        const words = text ?? todo.text
+        const reworded =
+          words !== todo.text ||
+          (marks !== undefined && JSON.stringify(marks) !== JSON.stringify(todo.marks ?? []))
+        if (reworded) rewordTodo(page, todo.id, words, marks)
+        let changed = ticks || under.length > 0 || reworded
+        if (isRich(page)) {
+          if (files(todo)) {
+            moveTodo(page, todo.id, parent == null ? null : idNow(parent, change.parentExpect))
+            changed = true
+          }
+          if (moves(todo)) changed = levelTodo(page, todo.id, level!) || changed
+          if (noted(todo)) {
+            changed = noteTodo(page, todo.id, notes!, change.expectNotes ?? "") || changed
+          }
+        }
+        return changed
+      },
+      (todo) => moves(todo) || files(todo) || noted(todo),
+    )
+    return { ...done, checked: now, under }
   }
 
-  async deleteTodo(actor: Actor, ref: string, id: string, expect: string) {
-    const page = await this.changeTodo(actor, ref, id, expect, "Delete", (page) => {
-      removeTodo(page, id)
+  // Deletes a to-do and its notes, and with `under` the to-dos under it, which
+  // otherwise move up a level.
+  async deleteTodo(actor: Actor, ref: string, id: string, expect: string, under = false) {
+    let gone: Array<string> = []
+    const done = await this.changeTodo(actor, ref, id, expect, "Delete", (page) => {
+      gone = under ? todosUnder(todosOf(page), id).map((t) => t.id) : []
+      // From the end, as deleting one from a block of Markdown renumbers the
+      // ones after it.
+      for (const t of [id, ...gone].toReversed()) removeTodo(page, t)
       return true
     })
-    return { page, todo: id }
+    return { ...done, under: gone }
   }
 
   // Applies `change` to a page for one of its to-dos, unless it returns false.
   // `expect` is the to-do's text as the caller read it: a Markdown task item is
   // known only by its place in its block, so without it a list that changed
-  // could get the wrong item changed.
+  // could get the wrong item changed. When `needsRich`, a simple page becomes
+  // rich first.
   private async changeTodo(
     actor: Actor,
     ref: string,
     id: string,
     expect: string,
     verb: string,
-    change: (page: AnyPage, todo: Todo) => boolean,
-  ): Promise<PageSummary> {
+    // `idNow` is another to-do's ID on the page as it is now, checked as `id` was.
+    change: (page: AnyPage, todo: Todo, idNow: (id: string, expect?: string) => string) => boolean,
+    needsRich: (todo: Todo) => boolean = () => false,
+  ): Promise<{ page: PageSummary; todo: string }> {
     const find = () => {
       const row = this.row(ref)
       const page = load(row)
-      const todo = todosOf(page).find((t) => t.id === id)
-      if (!todo || todo.text !== expect) {
-        throw new Invalid(
-          `${CONFLICT} to-do "${id}" ${todo ? "changed" : "was deleted"} since you loaded it.`,
-        )
-      }
-      const next = structuredClone(page)
-      return { row, page, next, changed: change(next, todo) }
+      const at = sameTodo(page, id, expect)
+      let next: AnyPage = structuredClone(page)
+      if (!isRich(next) && needsRich(todosOf(page)[at]!)) next = toRich(next)
+      const todos = todosOf(next)
+      const todo = todos[at]!
+      const changed = change(next, todo, (id, expect) => todos[sameTodo(page, id, expect)]!.id)
+      return { row, page, next, todo: todo.id, changed }
     }
-    const { row, changed } = find()
-    if (!changed) return this.summary(row.id)
+    const { row, next, changed } = find()
+    if (!changed) return { page: this.summary(row.id), todo: id }
     const message = `${verb} a to-do on ${row.path}`
-    const { page } = await this.edit(actor, filesOf(row.file), message, () => {
+    const file = fileFor(row.path, row.archived === 1, isRich(next))
+    const files = [...new Set([...filesOf(row.file), ...filesOf(file)])]
+    let todo = id
+    const { page } = await this.edit(actor, files, message, () => {
       const now = find()
+      todo = now.todo
       this.putPage(now.next, now.row.path, now.row.archived === 1, actor)
       return { pageId: now.row.id, ...measure(now.page, now.next) }
     })
-    return page
+    return { page, todo }
   }
 
   // Sets a page's content back to what it was at a commit.
@@ -1209,6 +1305,14 @@ const attachmentOut = (row: AttachmentRow) => ({
   createdAt: row.created_at,
 })
 
+// Whether an insert has been here already, by the ID its sender made.
+const sent = (page: AnyPage, id: string | undefined) =>
+  id !== undefined && (page.blocks as Array<{ id: string }>).some((b) => b.id === id)
+
+// New blocks, the first with the sender's ID if it made one.
+const named = <B extends { id: string }>(blocks: Array<B>, id: string | undefined) =>
+  blocks.map((b, i) => (i === 0 && id !== undefined ? { ...b, id } : b))
+
 function applyEdit(page: Page, edit: BlockEdit) {
   if ((edit.op === "replace" || edit.op === "insert") && edit.text === undefined) {
     throw new Invalid("This page is simple: give the block's Markdown as text.")
@@ -1237,8 +1341,9 @@ function applyEdit(page: Page, edit: BlockEdit) {
       return
     }
     case "insert": {
+      if (sent(page, edit.id)) return
       const at = edit.after === null ? 0 : index(edit.after) + 1
-      page.blocks.splice(at, 0, ...fresh(edit.text!))
+      page.blocks.splice(at, 0, ...named(fresh(edit.text!), edit.id))
       return
     }
     case "delete":
@@ -1272,10 +1377,70 @@ const richMarkdownFile = (page: RichPage) => {
   return writePage({ ...simple, extra: { format: "rich", ...simple.extra } })
 }
 
-// The to-dos on a page that say something.
-const listed = (page: AnyPage) => todosOf(page).filter((t) => t.text.trim())
+// A to-do's place among its page's, refused when it's gone or doesn't say what
+// the caller read.
+function sameTodo(page: AnyPage, id: string, expect?: string) {
+  const at = todosOf(page).findIndex((t) => t.id === id)
+  const text = todosOf(page)[at]?.text
+  if (text === undefined || (expect !== undefined && text !== expect)) {
+    throw new Invalid(
+      `${CONFLICT} to-do "${id}" ${at < 0 ? "was deleted" : "changed"} since you loaded it.`,
+    )
+  }
+  return at
+}
 
-function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>) {
+// The to-dos on a page that say something.
+const listed = (page: AnyPage) => {
+  const todos = todosOf(page).filter((t) => t.text.trim())
+  const ids = new Set(todos.map((t) => t.id))
+  return todos.map(({ parent, ...t }): Todo => (parent && ids.has(parent) ? { ...t, parent } : t))
+}
+
+// Edits from a writer that doesn't know about to-dos' notes replace or delete
+// blocks without a word about them: `silent` is the blocks such edits wrote.
+// The notes stay with their to-do's words, or else with its block, and under a
+// block that's no longer a to-do they stay as a paragraph. `notes: null`
+// removes them.
+function keepNotes(before: Array<RichBlock>, page: RichPage, silent: Set<string>) {
+  type Noted = RichBlock & { text: string; notes?: Text }
+  const noted = (b: RichBlock): b is Noted => b.type === "todo" && !!(b as Noted).notes
+  const find = (id: string) => page.blocks.findIndex((b) => b.id === id)
+  const open = (b: RichBlock | undefined) =>
+    !!b && b.type === "todo" && !noted(b) && silent.has(b.id)
+  const left = before.filter(noted).filter((old) => {
+    const at = find(old.id)
+    return at < 0 || silent.has(old.id)
+  })
+  const give = (at: number, old: Noted) => {
+    page.blocks[at] = normalizeBlock({ ...page.blocks[at]!, notes: old.notes } as RichBlock)
+  }
+  // First those whose words are there, so none takes another's place.
+  const lost = left.filter((old) => {
+    const same = (b: RichBlock | undefined) => open(b) && (b as Noted).text === old.text
+    const own = find(old.id)
+    const at = same(page.blocks[own]) ? own : page.blocks.findIndex(same)
+    if (at >= 0) give(at, old)
+    return at < 0
+  })
+  for (const old of lost) {
+    const at = find(old.id)
+    if (at < 0) continue
+    if (open(page.blocks[at])) give(at, old)
+    else {
+      const id = newBlockId(new Set(page.blocks.map((b) => b.id)))
+      const text = { id, rev: 1, type: "paragraph", ...old.notes! } as RichBlock
+      page.blocks.splice(at + 1, 0, normalizeBlock(text))
+    }
+  }
+}
+
+function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>, silent: Set<string>) {
+  const wrote = (blocks: Array<RichBlock>, values?: Array<Json>) =>
+    blocks.forEach((b, i) => {
+      if ("notes" in (values?.[i] ?? b)) silent.delete(b.id)
+      else silent.add(b.id)
+    })
   const index = (id: string) => {
     const i = page.blocks.findIndex((b) => b.id === id)
     if (i < 0) throw new Invalid(`No block "${id}" on this page.`)
@@ -1323,10 +1488,12 @@ function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>) {
       } else {
         throw new Invalid("A replace needs text (Markdown) or value (a block as JSON).")
       }
+      wrote(next, edit.value && [edit.value])
       page.blocks.splice(i, 1, ...next)
       return
     }
     case "insert": {
+      if (sent(page, edit.id)) return
       const at = edit.after === null ? 0 : index(edit.after) + 1
       const ids = taken()
       const blocks =
@@ -1337,7 +1504,9 @@ function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>) {
               return fromJson(v, id, 1)
             })
           : blocksFromMarkdown(edit.text ?? "", ids)
-      page.blocks.splice(at, 0, ...blocks)
+      const made = named(blocks, edit.id)
+      wrote(made, edit.values)
+      page.blocks.splice(at, 0, ...made)
       return
     }
     case "delete":

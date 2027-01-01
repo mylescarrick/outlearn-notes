@@ -42,16 +42,19 @@ impl Doc {
 
     /// An editor for this content that offers only Markdown's formatting.
     pub fn editor(&self) -> TextEdit {
-        TextEdit::from_parts(self.text.clone(), self.marks.clone(), self.blocks.clone())
-            .with_soft_breaks(self.soft.clone())
-            .allow_marks([
-                Mark::Bold,
-                Mark::Italic,
-                Mark::Strike,
-                Mark::Code,
-                Mark::Link(String::new()),
-            ])
-            .allow_blocks(ALLOWED_BLOCKS)
+        let mut edit =
+            TextEdit::from_parts(self.text.clone(), self.marks.clone(), self.blocks.clone())
+                .with_soft_breaks(self.soft.clone())
+                .allow_marks([
+                    Mark::Bold,
+                    Mark::Italic,
+                    Mark::Strike,
+                    Mark::Code,
+                    Mark::Link(String::new()),
+                ])
+                .allow_blocks(ALLOWED_BLOCKS);
+        crate::outline::link_addresses(&mut edit);
+        edit
     }
 
     /// `other`'s lines after this one's.
@@ -584,7 +587,7 @@ fn set_at(marks: &[MarkRange], at: usize) -> Set {
             Mark::Italic => set.italic = true,
             Mark::Strike => set.strike = true,
             Mark::Code => set.code = true,
-            Mark::Link(url) if !url.is_empty() => set.link = Some(url.clone()),
+            Mark::Link(url) => set.link = crate::outline::own_link(url).map(String::from),
             _ => {}
         }
     }
@@ -763,6 +766,7 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
             anchor.map(String::from)
         };
         edits.push(api::Edit::Insert {
+            id: None,
             after,
             text: added[paired..].join("\n\n"),
         });
@@ -1082,6 +1086,7 @@ mod tests {
                     expect: "B".into()
                 },
                 api::Edit::Insert {
+                    id: None,
                     after: Some("b2".into()),
                     text: "X\n\nY".into()
                 },
@@ -1103,6 +1108,7 @@ mod tests {
         assert_eq!(
             diff(&[], &new(&["New"]), Some("zz")),
             [api::Edit::Insert {
+                id: None,
                 after: Some("zz".into()),
                 text: "New".into()
             }]

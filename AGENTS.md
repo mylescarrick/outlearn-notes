@@ -53,8 +53,8 @@ The plan and decisions: https://ampcode.com/artifacts/notes-app-on-rune-cloudfla
   headless checks with `./target/debug/notes --scene guillam --snap out.png --scale 2`.
   See `app/README.md` for the chat, page and review scenes on both platforms.
 - On iOS the same binary is the iPhone app (`app/src/phone.rs`): To-dos first, kept in a file on
-  the phone and synced with `/mcp/api/todos`, and pages, whose to-dos can be changed there and
-  whose text is to read. `NOTES_PHONE=1 ./target/debug/notes` previews it on a Mac, with
+  the phone and synced with `/mcp/api/todos`. Previously opened pages are editable offline;
+  `app/src/pending.rs` reconciles text changes. `NOTES_PHONE=1 ./target/debug/notes` previews it on a Mac, with
   scenes `todos`, `empty`, `topics`, `ask`, `ask-proposal`, `ask-empty`, `ask-refused`,
   `needs-you`, `followups`, `memory`, `signed-out` and `page`. `app/scripts/bundle-ios.sh sim <dir>`
   builds it for the simulator, `device` for a phone (unsigned). `app/scripts/testflight-ios.sh`

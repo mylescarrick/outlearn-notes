@@ -337,7 +337,7 @@ export class FollowUps {
         if (item.state !== "scheduled" && item.state !== "due")
           throw invalid("Review and save this follow-up first.")
         try {
-          await this.ops.setTodo("personal", item.page, item.todo, true, item.title)
+          await this.ops.setTodo("personal", item.page, item.todo, item.title, { checked: true })
         } catch (e) {
           if (e instanceof Error && /^(Conflict:|No page )/.test(e.message)) throw stale()
           throw e

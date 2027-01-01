@@ -9,7 +9,7 @@ A remote MCP server on Cloudflare Workers for notes in Personal and Team Spaces.
 | `src/server.ts` | The Worker entry. `@cloudflare/workers-oauth-provider` serves `/token`, `/register` and the `.well-known` metadata, checks the access token on `/mcp`, and passes the signed-in user to it. |
 | `src/auth.ts` | `/authorize`: Cloudflare Access signs the user in (Google or one-time PIN); this page checks Access's JWT, asks the user to approve the client, and completes the grant. |
 | `src/mcp.ts` | The MCP tools and the `notes://<space>/<page>` resources, on the Agents SDK's `createMcpHandler` (MCP SDK v2). Thin: each tool calls one operation. |
-| `src/api.ts` | The macOS and iPhone apps' JSON API under `/mcp/api/`: read `me`, `spaces`, a Space's `pages` and one page; create a page, apply block edits, move it with its subpages or archive and restore it (`PATCH`, `path`, `archived`), and save a version; list, add, tick, reword and delete `todos`; `search` page text. Under `/mcp` so the same OAuth tokens work; as thin as the tools. A block edit with `expect` (the text it was based on) is refused with 409 if the block changed since. |
+| `src/api.ts` | The macOS and iPhone apps' JSON API under `/mcp/api/`: read `me`, `spaces`, a Space's `pages` and one page; create a page, apply block edits, move it with its subpages or archive and restore it (`PATCH`, `path`, `archived`), and save a version; list, add, change and delete `todos`, with their notes and what's under them; `search` page text. Under `/mcp` so the same OAuth tokens work; as thin as the tools. A block edit with `expect` (the text it was based on) is refused with 409 if the block changed since, and an insert with an `id` the page already has does nothing, so either can be sent again. |
 | `src/assistant.ts` | One `Assistant` Durable Object per user. The Agents SDK's `PiHarness` and Lifecycle jobs share its alarm. Pi uses `ops.ts` in the Personal Space only and records changes for Undo. |
 | `src/followups.ts` | Revision-checked review cards in the Assistant's SQLite. The page owns the task. Only an explicit Done decision ticks it through `ops.ts`. |
 | `src/codemode.ts` | Read-only Code Mode in a fresh Dynamic Worker with no outbound network or host bindings. Only personal search, page and to-do reads cross the boundary. |
@@ -67,8 +67,9 @@ Every commit carries `Notes-Trigger` and `Notes-Size` trailers and is logged
 Spaces: `list_spaces`, `create_team_space`, `list_members`, `add_member`, `remove_member`.
 Pages: `list_pages`, `read_page`, `create_page`, `update_page` (whole Markdown, or block edits by
 ID: replace, insert, delete, move), `move_page` (with the pages under it), `archive_page`.
-To-dos: `list_todos` (from every page, grouped by Space and page), `add_todo`, `set_todo`. They
-live only on pages, as `todo` blocks or Markdown task items (`src/todos.ts`).
+To-dos: `list_todos` (from every page, grouped by Space and page), `add_todo`, `set_todo`
+(tick, notes, what it's under). They live only on pages, as `todo` blocks or Markdown task items
+(`src/todos.ts`). Notes and nesting need a rich page, so a simple one is converted.
 Search and history: `search` (one Space or all), `page_history`, `restore_page`, `save_version`.
 Attachments: `attach_file` (base64, up to 5 MB), `create_upload` (a signed PUT URL, up to
 100 MB), `list_attachments`, `get_attachment` (returns small images and text inline, plus a
