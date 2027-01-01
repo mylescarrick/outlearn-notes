@@ -1,5 +1,7 @@
+import type { LifecycleJobs } from "agents/lifecycle"
 import { Database } from "bun:sqlite"
 import { expect, setSystemTime, test } from "bun:test"
+import { Cards } from "../src/cards"
 import { FollowUps, nextMonday, parseDue } from "../src/followups"
 import type { Operations } from "../src/ops"
 
@@ -58,6 +60,8 @@ function fixture() {
   const task = { id: "abcd", type: "todo", text: "Book ferry", checked: false }
   const page = {
     id: "pg_aaaaaaaa",
+    title: "Harbour walk",
+    markdown: "Ferry at 10am",
     format: "rich",
     archived: false,
     blocks: [task],
@@ -78,8 +82,39 @@ function fixture() {
   } as unknown as Operations
   const engine = () => new FollowUps(sql, ops)
   const proposal = { id: "one", page: page.id, todo: task.id, due: "tomorrow" }
-  return { engine, proposal, page, task, source, writes }
+  return { engine, cards: () => new Cards(sql, ops), proposal, page, task, source, writes }
 }
+
+test("a late answer cannot revive a dismissed, outdated or interrupted page review", async () => {
+  for (const action of ["dismiss", "edit", "restart"]) {
+    const { cards, page } = fixture()
+    const review = await cards().propose("ferry", "turn", "When should I leave?", {
+      kind: "review",
+      page: page.id,
+    })
+    // Deliver the wake-ups ourselves, including one while the model is busy.
+    await cards().queue(review!, { async push() {} } as unknown as LifecycleJobs)
+    let calls = 0
+    const infer = async (): Promise<string> => {
+      calls++
+      if (calls === 1) {
+        if (action === "dismiss") cards().dismiss("ferry")
+        if (action === "edit") page.markdown = "Ferry at 8am"
+        if (action === "restart") await cards().run("ferry", infer)
+      }
+      return "Leave at 9am"
+    }
+    await cards().run("ferry", infer)
+    await cards().run("ferry", infer)
+    expect(calls).toBe(1)
+    const result = cards().get("ferry")
+    if (action === "dismiss") expect(result).toBeNull()
+    else {
+      expect(result?.state).toBe(action === "edit" ? "changed" : "failed")
+      expect(result?.result).not.toContain("Leave at 9am")
+    }
+  }
+})
 
 test("only a stable to-do on the exact active rich page can be followed", async () => {
   const { engine, proposal, page, task } = fixture()
