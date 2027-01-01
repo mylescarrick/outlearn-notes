@@ -456,6 +456,34 @@ test("the app's JSON API writes: block edits, conflicts, roles and versions", as
   ])
   expect(edited.json.blocks[1].id).toBe(first.id)
 
+  // An insert sent again with the ID the app made for it lands once, on
+  // simple and rich pages, and nothing else in its batch is lost.
+  for (const format of ["simple", "rich"]) {
+    const page = await api(token, "POST", "spaces/personal/pages", {
+      path: `drafts/twice-${format}`,
+      title: "Twice",
+      markdown: "One.",
+      format,
+    })
+    const [one] = page.json.blocks
+    const send = (id: string, more: Array<unknown> = []) =>
+      api(token, "PATCH", `spaces/personal/pages/${page.json.id}`, {
+        edits: [{ op: "insert", after: one.id, id, text: "Two.\n\nThree." }, ...more],
+      })
+    const sent = await send("abcdefghij01")
+    expect(sent.json.blocks[1].id).toBe("abcdefghij01")
+    const again = await send("abcdefghij01", [
+      { op: "insert", after: "abcdefghij01", id: "abcdefghij02", text: "Between." },
+    ])
+    expect(again.json.blocks.map((b: { text: string }) => b.text)).toEqual([
+      "One.",
+      "Two.",
+      "Between.",
+      "Three.",
+    ])
+    expect((await send("short")).status).toBe(400)
+  }
+
   // Someone else (an agent over MCP) changes a block; the app's stale edit
   // and stale delete are refused, and nothing in the batch is applied.
   await myles.call("update_page", {

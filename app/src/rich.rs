@@ -766,6 +766,7 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
             anchor.map(String::from)
         };
         edits.push(api::Edit::Insert {
+            id: None,
             after,
             text: added[paired..].join("\n\n"),
         });
@@ -1085,6 +1086,7 @@ mod tests {
                     expect: "B".into()
                 },
                 api::Edit::Insert {
+                    id: None,
                     after: Some("b2".into()),
                     text: "X\n\nY".into()
                 },
@@ -1106,6 +1108,7 @@ mod tests {
         assert_eq!(
             diff(&[], &new(&["New"]), Some("zz")),
             [api::Edit::Insert {
+                id: None,
                 after: Some("zz".into()),
                 text: "New".into()
             }]

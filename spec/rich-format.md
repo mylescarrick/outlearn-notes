@@ -105,6 +105,8 @@ Block edits as on simple pages (`replace`, `insert`, `delete`, `move`):
   can't say are lost then, and the answer's `notes` say so.
 - `move` takes `block` and `after` (a block ID, or none for the top) and changes no `rev`.
 - `insert` takes blocks as JSON in `values`, or Markdown in `text`; they get new IDs and `rev` 1.
+  The app may give the first one's `id` (12 characters from `[a-z0-9]`), on simple pages too; when
+  the page has that block already, the insert does nothing, so it can be sent again safely.
 - An edit that replaces a to-do, or deletes it and inserts one with the same words, and says nothing
   of its `notes` keeps them. `"notes": null` removes them. If the block is no longer a to-do, they
   stay as a paragraph after it.

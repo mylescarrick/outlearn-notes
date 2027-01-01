@@ -57,6 +57,8 @@ export type Actor = { userId: string; name: string; email: string }
 // overwriting someone else's change.
 // On rich pages, `rev` does the same by the block's revision, `text` is
 // Markdown that converts to blocks, and `value`/`values` give blocks as JSON.
+// An insert's `id` is the first new block's, made by the sender: inserting the
+// same one again adds nothing.
 type Json = Record<string, unknown>
 export type BlockEdit =
   | {
@@ -70,6 +72,7 @@ export type BlockEdit =
   | {
       op: "insert"
       after: string | null
+      id?: string | undefined
       text?: string | undefined
       values?: Array<Json> | undefined
     }
@@ -1302,6 +1305,14 @@ const attachmentOut = (row: AttachmentRow) => ({
   createdAt: row.created_at,
 })
 
+// Whether an insert has been here already, by the ID its sender made.
+const sent = (page: AnyPage, id: string | undefined) =>
+  id !== undefined && (page.blocks as Array<{ id: string }>).some((b) => b.id === id)
+
+// New blocks, the first with the sender's ID if it made one.
+const named = <B extends { id: string }>(blocks: Array<B>, id: string | undefined) =>
+  blocks.map((b, i) => (i === 0 && id !== undefined ? { ...b, id } : b))
+
 function applyEdit(page: Page, edit: BlockEdit) {
   if ((edit.op === "replace" || edit.op === "insert") && edit.text === undefined) {
     throw new Invalid("This page is simple: give the block's Markdown as text.")
@@ -1330,8 +1341,9 @@ function applyEdit(page: Page, edit: BlockEdit) {
       return
     }
     case "insert": {
+      if (sent(page, edit.id)) return
       const at = edit.after === null ? 0 : index(edit.after) + 1
-      page.blocks.splice(at, 0, ...fresh(edit.text!))
+      page.blocks.splice(at, 0, ...named(fresh(edit.text!), edit.id))
       return
     }
     case "delete":
@@ -1481,6 +1493,7 @@ function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>, si
       return
     }
     case "insert": {
+      if (sent(page, edit.id)) return
       const at = edit.after === null ? 0 : index(edit.after) + 1
       const ids = taken()
       const blocks =
@@ -1491,8 +1504,9 @@ function applyRichEdit(page: RichPage, edit: BlockEdit, notes: Array<string>, si
               return fromJson(v, id, 1)
             })
           : blocksFromMarkdown(edit.text ?? "", ids)
-      wrote(blocks, edit.values)
-      page.blocks.splice(at, 0, ...blocks)
+      const made = named(blocks, edit.id)
+      wrote(made, edit.values)
+      page.blocks.splice(at, 0, ...made)
       return
     }
     case "delete":

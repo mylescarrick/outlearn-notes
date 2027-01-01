@@ -419,6 +419,18 @@ fn marks_in(doc: &Doc, bytes: &Range<usize>) -> Vec<Value> {
         .collect()
 }
 
+/// A simple page's block as the blocks the server makes of it on a rich page,
+/// without IDs. `None` if the editor can't read it.
+pub fn as_rich(markdown: &str) -> Option<Vec<api::Block>> {
+    blocks_of(&crate::rich::parse(markdown)?)
+        .into_iter()
+        .map(|(mut v, _)| {
+            v["id"] = "".into();
+            serde_json::from_value(v).ok()
+        })
+        .collect()
+}
+
 /// A run's blocks as comparable contents.
 pub fn written(edit: &TextEdit) -> Vec<String> {
     blocks_of(&Doc::of(edit))
@@ -494,6 +506,7 @@ pub fn diff(base: &[Base], new: &[String], anchor: Option<&str>) -> Vec<api::Edi
         }
         if added.len() > old.len() {
             edits.push(api::Edit::InsertBlocks {
+                id: None,
                 after: after.clone(),
                 values: added[old.len()..].iter().map(|v| value(v, false)).collect(),
             });
@@ -583,15 +596,138 @@ pub fn markdown(page: &api::Page) -> String {
     out.join("\n\n")
 }
 
-/// A page's Markdown without a first heading that only repeats its title, for
-/// a screen that shows the title already.
-pub fn markdown_below_title(page: &api::Page) -> String {
-    let all = markdown(page);
-    let (first, rest) = all.split_once('\n').unwrap_or((&all, ""));
-    match first.strip_prefix("# ") {
-        Some(heading) if heading.trim() == page.title.trim() => rest.trim_start().to_owned(),
-        _ => all,
+/// Some of a page, to read or to change on its own.
+#[derive(Debug, PartialEq)]
+pub struct Part {
+    /// The block it is, when its words can be changed as text.
+    pub block: Option<usize>,
+    /// Whether it's a list item, so sits close to the next.
+    pub item: bool,
+    /// Columns it's set in by.
+    pub indent: usize,
+    pub markdown: String,
+}
+
+/// A page with only these of its blocks.
+pub fn with_blocks(page: &api::Page, blocks: &[api::Block]) -> api::Page {
+    api::Page {
+        blocks: blocks.to_vec(),
+        ..page.clone()
     }
+}
+
+/// Splits a page into the blocks whose words can be changed and runs of the
+/// rest. It leaves out a first heading that only repeats the title, for a
+/// screen that shows the title already.
+pub fn parts(page: &api::Page) -> Vec<Part> {
+    let rich = page.is_rich();
+    let mut parts = Vec::new();
+    let mut run: Vec<api::Block> = Vec::new();
+    let flush = |run: &mut Vec<api::Block>, parts: &mut Vec<Part>| {
+        let markdown = markdown(&with_blocks(page, run));
+        if !markdown.trim().is_empty() {
+            parts.push(Part {
+                block: None,
+                item: false,
+                indent: 0,
+                markdown,
+            });
+        }
+        run.clear();
+    };
+    // How far each level of a numbered list has counted.
+    let mut counts: Vec<u64> = Vec::new();
+    for (i, b) in page.blocks.iter().enumerate() {
+        let (words, item) = match b.kind() {
+            "paragraph" | "heading" | "quote" => (true, false),
+            "bullet" | "numbered" => (true, true),
+            "" if !rich => (crate::rich::canonical(&b.text).is_some(), false),
+            _ => (false, false),
+        };
+        if !words {
+            if b.kind() != "todo" {
+                counts.clear();
+            }
+            run.push(b.clone());
+            continue;
+        }
+        flush(&mut run, &mut parts);
+        let mut alone = b.clone();
+        let mut level = 0;
+        if item && let Some(set_in) = alone.rest.remove("level") {
+            level = set_in.as_u64().unwrap_or(0).min(3) as usize;
+        }
+        let mut markdown = markdown(&with_blocks(page, &[alone]));
+        if item {
+            counts.resize(level + 1, 0);
+            if b.kind() == "numbered" {
+                counts[level] += 1;
+                if let Some(rest) = markdown.strip_prefix("1.") {
+                    markdown = format!("{}.{rest}", counts[level]);
+                }
+            } else {
+                counts[level] = 0;
+            }
+        } else {
+            counts.clear();
+        }
+        let title = i == 0
+            && markdown
+                .strip_prefix("# ")
+                .is_some_and(|h| h.trim() == page.title.trim());
+        if !title && !markdown.trim().is_empty() {
+            parts.push(Part {
+                block: Some(i),
+                item,
+                indent: 2 * level,
+                markdown,
+            });
+        }
+    }
+    flush(&mut run, &mut parts);
+    parts
+}
+
+/// An editor for a block [`parts`] says can be changed, or for a new
+/// paragraph. Formatting stays on the words that stay.
+pub fn block_editor(block: Option<&api::Block>, rich: bool) -> TextEdit {
+    let mut edit = match block {
+        Some(b) if rich => editor(&doc_of(&[content(b)])),
+        Some(b) => crate::rich::parse(&b.text).unwrap_or_default().editor(),
+        None if rich => editor(&doc_of(&[json!({ "type": "paragraph", "text": "" })])),
+        None => Doc {
+            blocks: vec![Block::Paragraph],
+            ..Doc::default()
+        }
+        .editor(),
+    };
+    // In a list, Return starts the next item.
+    let list = |b: &Block| matches!(b, Block::Bullet(_) | Block::Numbered(_));
+    edit.set_return_inserts_newline(edit.blocks().iter().any(list));
+    edit.set_caret(edit.text.len());
+    edit
+}
+
+/// What's in an editor from [`block_editor`] as blocks, which have no IDs yet.
+pub fn typed(edit: &TextEdit, rich: bool) -> Vec<api::Block> {
+    let doc = Doc::of(edit);
+    if !rich {
+        let block = |g: crate::rich::Group| api::Block {
+            id: String::new(),
+            text: g.text,
+            rest: Map::new(),
+        };
+        return crate::rich::groups(&doc).into_iter().map(block).collect();
+    }
+    let says = |v: &Value| v["text"].as_str().is_none_or(|t| !t.trim().is_empty());
+    blocks_of(&doc)
+        .into_iter()
+        .filter(|(v, _)| says(v))
+        .filter_map(|(mut v, _)| {
+            v["id"] = "".into();
+            serde_json::from_value(v).ok()
+        })
+        .collect()
 }
 
 /// Where the `[` of each task item is in some Markdown, leaving out empty
@@ -1001,6 +1137,7 @@ mod tests {
             diff(&base, &moved, Some("zz")),
             [
                 api::Edit::InsertBlocks {
+                    id: None,
                     after: Some("zz".into()),
                     values: vec![json!({"type": "paragraph", "text": "Top"})],
                 },
@@ -1022,6 +1159,7 @@ mod tests {
                     rev: 4,
                 },
                 api::Edit::InsertBlocks {
+                    id: None,
                     after: Some("f6a2".into()),
                     values: vec![json!({"type": "paragraph", "text": "Added"})],
                 },
@@ -1060,6 +1198,74 @@ mod tests {
         assert_eq!(images(&page), ["att:at_5h2k8d0w"]);
     }
 
+    #[test]
+    fn a_pages_text_is_changed_a_block_at_a_time() {
+        let page = |format: &str, blocks: Value| -> api::Page {
+            serde_json::from_value(json!({
+                "id": "pg", "path": "p", "title": "Shed", "updatedAt": "",
+                "format": format, "blocks": blocks,
+            }))
+            .unwrap()
+        };
+        let rich = page(
+            "rich",
+            json!([
+                { "id": "a", "type": "heading", "level": 1, "text": "Shed" },
+                { "id": "b", "type": "numbered", "text": "Measure" },
+                { "id": "c", "type": "numbered", "level": 1, "text": "Twice" },
+                { "id": "d", "type": "numbered", "text": "Cut" },
+                { "id": "e", "type": "code", "text": "x" },
+                { "id": "f", "type": "todo", "text": "Sweep" },
+                { "id": "g", "type": "heading", "level": 2, "text": "After" },
+            ]),
+        );
+        let found: Vec<_> = parts(&rich)
+            .into_iter()
+            .map(|p| (p.block, p.indent, p.markdown))
+            .collect();
+        let part = |block, indent, markdown: &str| (block, indent, markdown.to_owned());
+        assert_eq!(
+            found,
+            [
+                part(Some(1), 0, "1. Measure"),
+                part(Some(2), 2, "1. Twice"),
+                part(Some(3), 0, "2. Cut"),
+                part(None, 0, "```\nx\n```\n\n- [ ] Sweep"),
+                part(Some(6), 0, "## After"),
+            ]
+        );
+        let simple = page(
+            "simple",
+            json!([
+                { "id": "a", "text": "# Shed" },
+                { "id": "b", "text": "- [ ] Sweep" },
+                { "id": "c", "text": "- one\n- two" },
+                { "id": "d", "text": "| A |\n| --- |" },
+            ]),
+        );
+        let found: Vec<_> = parts(&simple).into_iter().map(|p| p.block).collect();
+        assert_eq!(found, [None, Some(2), None]);
+
+        // Words added at the end leave the formatting before them alone.
+        let marked: api::Block = serde_json::from_value(json!({
+            "id": "a", "rev": 2, "type": "heading", "level": 2, "text": "Red shed",
+            "marks": [{ "from": 0, "to": 3, "type": "color", "color": "#e05252" }],
+        }))
+        .unwrap();
+        let mut edit = block_editor(Some(&marked), true);
+        assert_eq!(content(&typed(&edit, true)[0]), content(&marked));
+        edit.insert(" two");
+        let mut expected = content(&marked);
+        expected["text"] = "Red shed two".into();
+        assert_eq!(content(&typed(&edit, true)[0]), expected);
+        for rich in [true, false] {
+            let mut edit = block_editor(None, rich);
+            assert!(typed(&edit, rich).is_empty());
+            edit.insert("New");
+            assert_eq!(typed(&edit, rich)[0].text, "New");
+        }
+    }
+
     /// The phone tells the server which to-do it means by its place among
     /// them, so an empty one, which the server leaves out, mustn't count.
     #[test]
@@ -1077,7 +1283,8 @@ mod tests {
             ],
         }))
         .unwrap();
-        let source = markdown_below_title(&page);
+        let parts: Vec<String> = parts(&page).into_iter().map(|p| p.markdown).collect();
+        let source = parts.join("\n\n");
         assert!(!source.contains("# Shed"));
         let found: Vec<&str> = tasks(&source)
             .into_iter()

@@ -34,7 +34,9 @@ import { CONFLICT } from "./space"
 // pages archived with it, after them.
 //
 // Writes answer with the page as GET reads it, so the app has the new block
-// IDs. An edit whose `expect` no longer matches its block answers 409.
+// IDs. An edit whose `expect` no longer matches its block answers 409. An
+// insert's `id` is its first block's, made by the app: inserting the same one
+// twice inserts it once.
 //
 // A new to-do goes to the personal Space's To-dos page unless it names a
 // Space, a page or a topic (a top-level page's title, made if it's new). Its
@@ -55,6 +57,9 @@ export const API_PREFIX = "/mcp/api/"
 const expect = z.string().optional()
 const rev = z.number().int().positive().optional()
 const json = z.record(z.string(), z.unknown())
+// An ID the app makes for something new, so sending it twice adds it once.
+// Always 12 characters, so one never meets another block's ID by chance.
+const madeId = z.string().regex(/^[a-z0-9]{12}$/)
 const editsBody = z.object({
   title: z.string().min(1).max(200).optional(),
   edits: z
@@ -71,6 +76,7 @@ const editsBody = z.object({
         z.object({
           op: z.literal("insert"),
           after: z.string().nullable(),
+          id: madeId.optional(),
           text: z.string().optional(),
           values: z.array(json).optional(),
         }),
@@ -103,11 +109,7 @@ const addTodoBody = z.object({
   text: z.string().min(1).max(2000),
   marks: marks.optional(),
   notes: notes.optional(),
-  // Always 12 characters, so one never meets another block's ID by chance.
-  id: z
-    .string()
-    .regex(/^[a-z0-9]{12}$/)
-    .optional(),
+  id: madeId.optional(),
   space: z.string().default("personal"),
   page: z.string().optional(),
   topic: z.string().trim().min(1).max(200).optional(),
@@ -137,7 +139,7 @@ const deleteTodoBody = setTodoBody.pick({
   under: true,
 })
 const askBody = z.object({
-  id: z.string().regex(/^[a-z0-9]{12}$/),
+  id: madeId,
   text: z.string().trim().min(1).max(4000),
 })
 const versionBody = z.object({ message: z.string().max(500).optional() })

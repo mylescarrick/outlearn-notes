@@ -81,11 +81,14 @@ pub struct PageTodos {
     pub todos: Vec<Todo>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Todo {
     pub id: String,
     pub text: String,
     pub checked: bool,
+    /// What else the server says of it, so a page kept on the phone keeps it.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A page whose text has the words searched for.
@@ -139,7 +142,7 @@ struct PageList {
     pages: Vec<PageSummary>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub id: String,
@@ -172,7 +175,7 @@ impl Page {
 /// A block: its stable ID and, on a simple page, its Markdown. On a rich
 /// page, `text` is the block's own text and `rest` its other fields (`rev`,
 /// `type`, `marks`…; `spec/rich-format.md`).
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Block {
     pub id: String,
     #[serde(default)]
@@ -194,7 +197,9 @@ impl Block {
 
 /// A change to one block, as the server takes it. `expect` is the block's
 /// text the change was based on: if the block has changed since, the server
-/// refuses the edit ([`Error::Conflict`]) rather than overwrite it.
+/// refuses the edit ([`Error::Conflict`]) rather than overwrite it. An
+/// insert's `id`, made here, is its first block's: sending it again adds
+/// nothing.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Edit {
@@ -204,6 +209,8 @@ pub enum Edit {
         expect: String,
     },
     Insert {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         after: Option<String>,
         text: String,
     },
@@ -220,6 +227,8 @@ pub enum Edit {
     },
     #[serde(rename = "insert")]
     InsertBlocks {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         after: Option<String>,
         values: Vec<serde_json::Value>,
     },
@@ -937,7 +946,7 @@ impl SignIn {
     }
 }
 
-/// A new to-do's ID, as the server takes them: 12 of a-z and 0-9.
+/// An ID for something new, as the server takes them: 12 of a-z and 0-9.
 pub fn todo_id() -> String {
     const LETTERS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz012345";
     let mut bytes = [0u8; 12];

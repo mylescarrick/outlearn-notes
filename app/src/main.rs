@@ -24,6 +24,7 @@ mod api;
 mod doc;
 mod outline;
 mod palette;
+mod pending;
 mod phone;
 mod rich;
 mod slash;
@@ -1294,6 +1295,7 @@ impl State {
                         .collect()
                 }
                 Queued::Table => vec![Edit::InsertBlocks {
+                    id: None,
                     after: self.insert_after(),
                     values: vec![serde_json::json!({"type": "table", "rows": [
                         [{"text": ""}, {"text": ""}],
@@ -1939,6 +1941,7 @@ impl State {
                 Err(api::Error::Other(failed.clone().unwrap_or_default()))
             } else {
                 let insert = Edit::Insert {
+                    id: None,
                     after,
                     text: lines.join("\n\n"),
                 };
@@ -3793,6 +3796,7 @@ mod tests {
         assert_eq!(
             edits,
             [Edit::Insert {
+                id: None,
                 after: Some("d4e6".into()),
                 text: "After the image.".into(),
             }]
