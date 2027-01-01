@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test"
 import { createAI } from "agents/models/pi-ai"
-import { trialBinding, trialUsage, TRIAL_EMAIL, TRIAL_ORIGIN } from "../src/trial"
+import { inferenceBinding, trialUsage, TRIAL_EMAIL, TRIAL_ORIGIN } from "../src/inference"
 
 const model = "@cf/deepseek-ai/deepseek-v4.1-flash-1214"
-const env = { PUBLIC_URL: TRIAL_ORIGIN, DEV_LOGIN_EMAIL: TRIAL_EMAIL, AI_TRIAL: "1" }
+const env = {
+  PUBLIC_URL: TRIAL_ORIGIN,
+  DEV_LOGIN_EMAIL: TRIAL_EMAIL,
+  AI_TRIAL: "1",
+  DB: {} as D1Database,
+}
 const chat = { messages: [{ role: "user" as const, content: "Compare", timestamp: 1 }] }
 
 function fixture(reply?: () => Response) {
@@ -24,21 +29,21 @@ function fixture(reply?: () => Response) {
       })
     },
   } as unknown as Ai
-  return { kv, storage, calls, binding, trial: () => trialBinding(binding, storage, env) }
+  return { kv, storage, calls, binding, trial: () => inferenceBinding(binding, storage, env) }
 }
 
 test("only the explicitly enabled single synthetic local user can run a trial", async () => {
   const { kv, binding, storage, calls, trial } = fixture()
   const elsewhere = { PUBLIC_URL: "https://example.invalid" }
-  expect(trialBinding(binding, storage, elsewhere)).toBe(binding)
   for (const config of [
+    { ...elsewhere, DB: env.DB },
     { ...env, ...elsewhere },
     { ...env, DEV_LOGIN_EMAIL: `${TRIAL_EMAIL},other@example.invalid` },
     { ...env, AI_TRIAL: undefined },
     // A job wakes after restarting cf dev without either trial setting.
-    { PUBLIC_URL: TRIAL_ORIGIN, DEV_LOGIN_EMAIL: "other@example.invalid" },
+    { PUBLIC_URL: TRIAL_ORIGIN, DEV_LOGIN_EMAIL: "other@example.invalid", DB: env.DB },
   ]) {
-    await expect(trialBinding(binding, storage, config).run(model, chat)).rejects.toThrow(
+    await expect(inferenceBinding(binding, storage, config).run(model, chat)).rejects.toThrow(
       /synthetic/,
     )
   }

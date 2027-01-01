@@ -1,8 +1,8 @@
 name: Release
 
 # Push a tag like v0.1.0 that matches app/Cargo.toml's version. CI runs again,
-# then a Mac builds the ad-hoc-signed app and attaches it to a GitHub release,
-# and the server deploys (server/README.md, "Deploying from a tag").
+# then a Mac prepares a draft before the server deploys. Publish the draft
+# only after the live checks in server/README.md, "Deploying from a tag".
 on:
   push:
     tags: ["v*"]
@@ -13,7 +13,7 @@ jobs:
 
   # In the `production` environment (below) for NOTES_PUBLIC_URL only: the
   # app is built with it as its default server.
-  release:
+  draft:
     needs: check
     runs-on: macos-latest
     environment: production
@@ -36,9 +36,12 @@ jobs:
         env:
           NOTES_PUBLIC_URL: ${{ secrets.NOTES_PUBLIC_URL || vars.NOTES_PUBLIC_URL }}
       - run: |
-          gh release create "$GITHUB_REF_NAME" dist/guillam-*.zip --generate-notes --notes "$(cat <<'EOF'
+          gh release create "$GITHUB_REF_NAME" dist/guillam-*.zip --draft --verify-tag --generate-notes --notes "$(cat <<'EOF'
           Guillam Personal for macOS (Apple silicon), signed ad hoc and not notarised. After unzipping,
           clear the quarantine flag before the first launch: `xattr -dr com.apple.quarantine Guillam.app`.
+
+          Upgrading from Notes? Finish syncing, quit Notes and replace it with Guillam before writing
+          to-do notes. Keep the same server. Sign out and back in to grant Chat access.
           EOF
           )"
         env:
@@ -48,7 +51,7 @@ jobs:
   # Cloudflare API token (a secret) and the deployment's values, as secrets or
   # variables. Logs mask secrets; variables show in this public repo's logs.
   deploy:
-    needs: check
+    needs: draft
     runs-on: ubuntu-latest
     environment: production
     concurrency: production
@@ -86,3 +89,16 @@ jobs:
       # --quiet keeps binding values (such as the allowed emails) out of the log.
       - if: steps.newest.outputs.deploy == 'true'
         run: bun run deploy -- --quiet
+      - name: Check the live Worker revision and private API boundary
+        if: steps.newest.outputs.deploy == 'true'
+        run: |
+          for attempt in {1..12}; do
+            revision=$(curl -fs --max-time 10 -o /dev/null -w '%header{x-guillam-revision}' "${NOTES_PUBLIC_URL%/}/" || true)
+            if [ "$revision" = "$GITHUB_SHA" ]; then
+              test "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${NOTES_PUBLIC_URL%/}/mcp/api/assistant")" = 401
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'Worker revision did not become ready. Keep the Mac release in draft.' >&2
+          exit 1

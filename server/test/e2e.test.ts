@@ -19,6 +19,13 @@ const myles = await mcpClient(origin, await signIn(origin))
 const sam = await mcpClient(origin, await signIn(origin, "sam@example.com"))
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+test("release checks can identify the Worker without access to private data", async () => {
+  const home = await fetch(origin)
+  expect(home.status).toBe(200)
+  expect(home.headers.get("x-guillam-revision")).toBe("test-revision")
+  expect((await fetch(`${origin}/mcp/api/assistant`)).status).toBe(401)
+})
+
 // A fresh clone of a Space's repo with a read token, as a person would make one.
 async function clone(spaceId: string) {
   const { repo } = (await db

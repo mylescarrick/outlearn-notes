@@ -1,6 +1,7 @@
 import type { LifecycleJobs } from "agents/lifecycle"
 import { parseDue, weeklyDates } from "./followups"
 import { randomId } from "./format"
+import { PAUSED } from "./inference"
 import type { Operations } from "./ops"
 
 type Source = { id: string; title: string }
@@ -257,8 +258,14 @@ export class Cards {
         id,
       )
       return { rescheduleAt: next.at }
-    } catch {
-      this.update(running, "failed", "Guillam couldn’t finish the review. Ask again to retry.")
+    } catch (error) {
+      this.update(
+        running,
+        "failed",
+        error instanceof Error && error.message === PAUSED
+          ? PAUSED
+          : "Guillam couldn’t finish the review. Ask again to retry.",
+      )
     }
   }
 }

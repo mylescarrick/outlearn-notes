@@ -222,7 +222,10 @@ export async function handleApi(
   try {
     if (first === "assistant" && parts.length <= 3) {
       if (!personal)
-        return error(403, "Sign out and sign in again to allow access to Guillam Personal.")
+        return error(
+          403,
+          "Update to Guillam 0.9 or later, then sign out and sign in again for Chat. Your notes still sync.",
+        )
       const ns = env.ASSISTANT as unknown as DurableObjectNamespace<Assistant>
       const assistant = ns.getByName(ops.user.userId)
       const [, id, action] = parts

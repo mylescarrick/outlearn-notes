@@ -41,6 +41,7 @@ export default defineConfig({
         : {}),
       // This Worker's public origin; /mcp on it is the OAuth protected resource.
       PUBLIC_URL: bindings.text(deploy.NOTES_PUBLIC_URL ?? "http://localhost:5173"),
+      RELEASE_REVISION: bindings.text(deploy.GITHUB_SHA ?? ""),
       ACCESS: bindings.json({
         teamDomain: deploy.NOTES_ACCESS_TEAM_DOMAIN ?? "https://example.cloudflareaccess.com",
         audience: deploy.NOTES_ACCESS_AUD ?? "example-access-aud-tag",

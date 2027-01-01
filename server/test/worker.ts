@@ -65,7 +65,8 @@ export class FakeAI extends WorkerEntrypoint {
           : script.context ? input.messages.filter((m) => m.role === "system").map((m) => text(m.content)).join("\\n")
           : script.answer ?? "Done." }
     const chunks = [{ delta, index: 0 }, { delta: {}, index: 0, finish_reason: call ? "tool_calls" : "stop" }]
-    const body = chunks.map((c) => "data: " + JSON.stringify({ id: "x", model, object: "chat.completion.chunk", choices: [c] }) + "\\n\\n").join("") + "data: [DONE]\\n\\n"
+    const tail = script.usage ? "data: " + JSON.stringify({ choices: [], usage: script.usage }) + "\\n\\n" : ""
+    const body = chunks.map((c) => "data: " + JSON.stringify({ id: "x", model, object: "chat.completion.chunk", choices: [c] }) + "\\n\\n").join("") + tail + "data: [DONE]\\n\\n"
     return new Response(body, { headers: { "content-type": "text/event-stream" } })
   }
 }`
@@ -129,6 +130,7 @@ export async function startWorker(
   const env: Record<string, Binding> = {
     ...built.env,
     PUBLIC_URL: { type: "text", value: origin },
+    RELEASE_REVISION: { type: "text", value: "test-revision" },
     URL_SIGNING_KEY: {
       type: "text",
       value: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),
@@ -192,6 +194,8 @@ export async function startWorker(
         .map((s) => db.prepare(s)),
     )
   }
+  // Only the scripted model. Leave calls without usage fully reserved.
+  await db.prepare("INSERT INTO ai_budget (id, limit_cents) VALUES (1, 10000)").run()
   await mf.ready
   const fetch = (input: string | URL | Request, init?: RequestInit) => globalThis.fetch(input, init)
   return { mf, db, fetch, origin }

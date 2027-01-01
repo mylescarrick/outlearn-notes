@@ -21,14 +21,13 @@ import { slugOf } from "./format"
 import { type Operations, operations } from "./ops"
 import { notesFromMarkdown, notesMarkdown, type Text } from "./rich"
 import { type Todo, todosUnder } from "./todos"
-import { trialBinding, trialUsage } from "./trial"
+import { inferenceBinding, MODEL, PAUSED, trialUsage } from "./inference"
 
 // One person's assistant: Pi (the Agents SDK's PiHarness) with tools over
 // the same operations the MCP server and the apps use. It works in their
 // personal Space only, writes as "Assistant for <name>", and records how to
 // take back each change, so a whole request can be undone.
 
-const MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1214"
 const SPACE = "personal"
 // A request answers within this, or the app asks again for how it went.
 const WAIT_MS = 20_000
@@ -112,7 +111,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 export class Assistant extends DurableObject<Env> {
   private sql = this.ctx.storage.sql
   private ai = createAI({
-    binding: trialBinding(env.AI ?? NO_AI, this.ctx.storage, env),
+    binding: inferenceBinding(env.AI ?? NO_AI, this.ctx.storage, env),
     collectLog: false,
   })
   private registry = createRegistry()
@@ -358,6 +357,7 @@ export class Assistant extends DurableObject<Env> {
               .map((p) => (p.type === "text" ? p.text : ""))
               .join("")
               .trim()
+            if (reply.errorMessage?.includes(PAUSED)) throw new Error(PAUSED)
             if (reply.stopReason !== "stop" || !text) throw new Error("Incomplete review")
             return text
           },
@@ -621,14 +621,15 @@ export class Assistant extends DurableObject<Env> {
       const watch = await this.harness.session().watch()
       const { detail } = (watch.value.docs["pi.live"] as LiveState | undefined)?.runFailure ?? {}
       await watch.stop()
-      console.error(
-        JSON.stringify({ event: "assistant_failed", reason: outcome.reason, error: detail }),
-      )
+      // Provider diagnostics can contain personal content.
+      console.error(JSON.stringify({ event: "assistant_failed", reason: outcome.reason }))
       this.sql.exec(
         "UPDATE turns SET status = 'failed', answer = ? WHERE id = ?",
-        outcome.reason === "turn_limit"
-          ? "That took too many steps, so I stopped. Try asking for less at once."
-          : "I couldn't finish that. Try again.",
+        detail?.includes(PAUSED)
+          ? PAUSED
+          : outcome.reason === "turn_limit"
+            ? "That took too many steps, so I stopped. Try asking for less at once."
+            : "I couldn't finish that. Try again.",
         id,
       )
       return

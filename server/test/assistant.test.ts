@@ -38,6 +38,38 @@ const todos = async (space = "personal") =>
   )
 const states = (turn: any) => turn.changes.map((c: any) => [c.kind, c.text, c.state])
 
+test("one deployment budget covers simultaneous accounts and retains unknown charges", async () => {
+  const other = await startWorker()
+  const { db, origin } = other
+  const first = await signIn(origin, undefined, undefined, true)
+  const second = await signIn(origin, "sam@example.com", undefined, true)
+  const send = async (auth: string, script: object) => {
+    const res = await fetch(`${origin}/mcp/api/assistant`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${auth}`, "content-type": "application/json" },
+      body: JSON.stringify({ id: newId(), text: JSON.stringify(script) }),
+    })
+    return (await res.json()) as { status: string; answer: string }
+  }
+  await db.prepare("DELETE FROM ai_budget").run()
+  expect((await send(first, {})).answer).toContain("paused")
+  await db.prepare("INSERT INTO ai_budget VALUES (1, 32)").run()
+  // A valid tail releases the unused reservation, charging even cached
+  // prompt tokens at full price and including the extra reasoning tokens.
+  const usage = { prompt_tokens: 200, cached_tokens: 80, completion_tokens: 12, total_tokens: 220 }
+  expect((await send(first, { usage })).status).toBe("done")
+  expect(await db.prepare("SELECT nanos, settled FROM ai_calls").first()).toEqual({
+    nanos: 84000,
+    settled: 1,
+  })
+  const race = await Promise.all([send(first, { wait: 30 }), send(second, { wait: 30 })])
+  expect(race.map((r) => r.status).sort()).toEqual(["done", "failed"])
+  expect((await send(second, {})).answer).toContain("spending limit")
+  expect(await db.prepare("SELECT sum(nanos) AS used FROM ai_calls").first()).toEqual({
+    used: 319572000,
+  })
+})
+
 test("adds to-dos once under its own name, and undoes the request", async () => {
   await myles.call("add_todo", { text: "Mine" })
   const script: Script = {
@@ -375,7 +407,9 @@ test("personal history follows the account, not a notes-only grant or a request 
     ["POST", "/review"],
     ["POST", `/${turn.id}/undo`],
   ] as const) {
-    expect((await api(method, path, undefined, ordinary)).status).toBe(403)
+    const denied = await api(method, path, undefined, ordinary)
+    expect(denied.status).toBe(403)
+    expect(denied.json.error).toMatch(/Update .*sign in again/)
   }
   const other = await signIn(origin, "sam@example.com", undefined, true)
   expect((await api("GET", "", undefined, other)).json.turns).toEqual([])

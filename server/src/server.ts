@@ -44,10 +44,13 @@ const site = {
     if (url.pathname === "/authorize") return handleAuthorize(request, env.OAUTH_PROVIDER)
     if (url.pathname.startsWith("/files/")) return handleFiles(request, url)
     if (url.pathname === "/" && request.method === "GET") {
-      return page(
+      const home = page(
         "Guillam",
         "<h1>Connect your notes</h1><p>Add <code>/mcp</code> on this host as an MCP connector for your Personal and Team Spaces.</p>",
       )
+      if (env.RELEASE_REVISION && env.LOADER && env.AI)
+        home.headers.set("X-Guillam-Revision", env.RELEASE_REVISION)
+      return home
     }
     return new Response("Not found", { status: 404 })
   },

@@ -65,6 +65,15 @@ test("workerd wakes a delegated review and rearms Monday's brief across Sydney's
     pages: [{ title: "Camp", markdown: expect.stringContaining("Pack the tent") }],
   })
 
+  // Pausing after approval must catch a scheduled run, but not the brief.
+  const paused = await queue("ask000000003", "today at 8:30am")
+  await db.prepare("UPDATE ai_budget SET limit_cents = 0").run()
+  await wake(Date.parse("2027-03-29T08:30:00+11:00"), monday)
+  expect((await api()).cards[0]).toMatchObject({
+    id: paused.id,
+    state: "failed",
+    result: expect.stringContaining("paused"),
+  })
   await wake(monday, next)
   expect((await api()).brief).toContain("Travel: Book train")
   await call("set_todo", { space: "personal", page, todo: json.todo, expect: "Pack the tent" })

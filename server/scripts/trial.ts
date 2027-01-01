@@ -2,7 +2,7 @@
 // storage across restarts. Replacing the Assistant would reset the allowance.
 import assert from "node:assert/strict"
 import { createHash, randomBytes } from "node:crypto"
-import { TRIAL_EMAIL, TRIAL_ORIGIN, type trialUsage } from "../src/trial"
+import { TRIAL_EMAIL, TRIAL_ORIGIN, type trialUsage } from "../src/inference"
 
 const mode = process.argv[2]
 if (mode !== "--approve-synthetic-review" && mode !== "--usage") {

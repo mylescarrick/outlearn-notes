@@ -114,7 +114,12 @@ export async function handleAuthorize(request: Request, helpers: OAuthHelpers): 
       "Guillam · Allow access?",
       `<h1>Allow ${escape(clientName)}?</h1>
 <p><strong>${escape(clientName)}</strong> wants to read and change the notes in every Space you can use, as <strong>${escape(who.email)}</strong>.</p>
-${personal ? "<p>It can also read your private Guillam conversations, ask on your behalf, edit memory and manage follow-ups and weekly briefs.</p>" : ""}
+${
+  personal
+    ? `<p>It can read your private chats, ask for you, edit Memory and manage follow-ups and weekly briefs.</p>
+<p>It can also approve recurring page reviews. Chat and reviews send personal content to Cloudflare Workers AI and may cost money. <strong>Reviews continue after sign-out.</strong> Stop them in Guillam.</p>`
+    : ""
+}
 <p>It will redirect to <code>${escape(authRequest.redirectUri)}</code>.</p>
 <form method="post"><button name="decision" value="${personal ? "personal" : "allow"}">${personal ? "Allow notes and Guillam" : "Allow"}</button> <button class="secondary" name="decision" value="deny">Deny</button></form>`,
       200,

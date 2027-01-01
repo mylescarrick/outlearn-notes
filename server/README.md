@@ -55,6 +55,36 @@ Code Mode has a five-second deadline, a 100 ms CPU limit and 12 personal reads p
 The bridge limits aggregate data to 100,000 characters and the answer to 8,000. No writes, approvals,
 memory, conversation history, credentials or external connectors are available through that bridge.
 
+### Paid inference starts paused
+
+`0002_ai_budget.sql` adds two empty tables. No row in `ai_budget`, or a zero limit, stops new
+model calls. The deployment shares one cumulative ceiling across people, Chat, tool loops and
+scheduled reviews. It never resets on restart, redeploy or a calendar boundary. The ordinary
+local server uses its own D1. The isolated synthetic trial keeps its separate attempt cap.
+
+With spending approval, use the D1 admin console or CLI to set the **total** in US cents,
+binding `?1` to the approved integer. The app and MCP cannot change it.
+
+```sql
+INSERT INTO ai_budget (id, limit_cents) VALUES (1, ?1)
+ON CONFLICT(id) DO UPDATE SET limit_cents = excluded.limit_cents;
+```
+
+Pause with `UPDATE ai_budget SET limit_cents = 0 WHERE id = 1`. This does not recall an in-flight
+request. A review blocked when due stops its series. Notes, sync, manual reminders and Monday
+briefs keep working. Check outstanding reservations and conservatively accounted usage with:
+
+```sql
+SELECT settled, count(*) AS calls, sum(nanos) / 1e9 AS usd FROM ai_calls GROUP BY settled;
+```
+
+`src/inference.ts` reserves US$0.319488 before each call in one conditional write. That covers
+1,048,576 input and 4,096 output tokens at the pinned model's [published rates](https://developers.cloudflare.com/workers-ai/models/deepseek-v4.1-flash-1214/).
+On a valid final usage report it retains the token cost at uncached rates (`settled = 1`).
+Unknown outcomes keep the full reservation. Less than one reservation remaining stops new calls.
+This limits inference at those rates, not the total Cloudflare invoice. Recheck pricing before changing
+the limit or model. Do not clear the ledger to resume work.
+
 ### Commit batching
 
 Edits apply to the Space at once, so every reader sees them. Each author's edits stay pending
@@ -101,7 +131,7 @@ bun run dev                      # cf dev on http://localhost:5173, then applies
 
 The assistant's model runs on Workers AI, which has no local version. To use it from `cf dev`,
 sign in with `bun run cf-login -- --scopes ai` and start with `NOTES_AI=1 bun run dev`; it's
-billed as in production. Without that, the assistant answers that it couldn't finish. The tests
+billed as in production and requires a local D1 budget (above). The tests
 use a scripted stand-in (`test/worker.ts`).
 
 For a paid pre-release check, stop the ordinary dev server and use the same AI login with
@@ -115,7 +145,7 @@ Pi and background reviews share 50 attempts, including errors, at most 4,096 out
 At [published rates](https://developers.cloudflare.com/workers-ai/models/deepseek-v4.1-flash-1214/)
 the full-context reservation totals US$15.9744. Report token estimates separately from billing;
 missing usage stays unknown. Keep this user and storage across restarts. Replacing either resets
-the counter. Never use `NOTES_AI=1` to resume the trial: ordinary development has no such cap.
+the counter. Never use `NOTES_AI=1` to resume the trial: ordinary development uses a different ledger.
 
 Pi's stored conversations can't be read by an older Pi, so after a deploy that upgrades `agents`
 or `@earendil-works/*`, fix forward instead of rolling back.
@@ -165,9 +195,17 @@ then delete the file. Rotating it only breaks links issued in the last 15 minute
 
 ### Deploying from a tag
 
-Pushing a `v*` tag to the GitHub mirror runs `.github/workflows/release.yml`. If the tag is the
-newest `v*` tag, its `deploy` job applies D1 migrations and runs `bun run deploy -- --quiet`
-with an API token instead of the login. An older tag (a patch to an older line) doesn't deploy.
+Pushing a `v*` tag to the GitHub mirror runs `.github/workflows/release.yml`. CI, the version
+check, the Mac build and a **draft** release must succeed before deployment. Only the newest
+tag applies D1 migrations and runs `bun run deploy -- --quiet` with the production token.
+The job checks the live revision with AI and Worker Loader bound and expects 401 from the private
+API without credentials. If a job fails, fix it and rerun failed jobs. Keep the release in draft.
+
+Before publishing, check notes sync on an old grant and sign in again on the new Mac client.
+With an approved budget, compare two sample pages through Code Mode and check an approved review
+arrives once with the apps closed. Verify the ledger, then publish the draft with approval.
+Upgrade Mac before adding task notes, then distribute through internal TestFlight. If AI fails,
+pause it instead of reverting to a server that cannot protect the new task notes.
 
 Its values live in the repository's `production` environment (Settings → Environments), which
 admits only `v*` tags. The token must be a secret; the rest may be secrets or variables, but
