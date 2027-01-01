@@ -19,6 +19,14 @@ type Card = {
 }
 type Row = { data: string; stamp: string; at: number }
 
+// Only the app handles approvals. Chat needs the sources for citations,
+// but never the card's approval or conversation identifiers.
+export function chatCard(card: Card | null) {
+  if (!card) return null
+  const { id, turn, revision, ...details } = card
+  return details
+}
+
 // The model can propose work but cannot schedule it. A review gets only
 // approved pages, not the conversation, tools or credentials.
 export class Cards {
@@ -172,7 +180,7 @@ export class Cards {
 
   async run(
     id: string,
-    infer: (question: string, pages: Array<Source & { markdown: string }>) => Promise<string>,
+    infer: (question: string, pages: Array<{ title: string; markdown: string }>) => Promise<string>,
   ) {
     const card = this.get(id)
     if (!card?.source) return
@@ -207,7 +215,7 @@ export class Cards {
         return changed()
       const answer = await infer(
         card.text,
-        pages.map((p) => ({ ...p.source, markdown: p.markdown })),
+        pages.map((p) => ({ title: p.source.title, markdown: p.markdown })),
       )
       const after = await this.readAll(ids)
       if (this.get(id)?.revision !== running.revision) return

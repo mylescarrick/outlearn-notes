@@ -412,6 +412,18 @@ test("Pi proposes, two devices review once and Done ticks the original", async (
     toolResult: true,
   })
   const { page, todo } = JSON.parse(added.answer)
+  // The model can retry a rejected time with a guessed suffix or omit the time.
+  const unclear = await ask({
+    answer: "Remind me to book the ferry tomorrow at 7.",
+    calls: [
+      ["propose_followup", { page, todo, due: "tomorrow at 7" }],
+      ["propose_followup", { page, todo, due: "tomorrow at 7pm" }],
+      ["propose_followup", { page, todo, due: "tomorrow" }],
+    ],
+    toolResult: true,
+  })
+  expect(unclear.answer).toContain("7am or 7pm")
+  expect((await api("GET")).json.followups).toEqual([])
   const proposed = await ask({
     calls: [["propose_followup", { page, todo, due: "tomorrow at 10am", draft: "Check seats" }]],
     toolResult: true,
@@ -476,10 +488,18 @@ test("the weekly snapshot uses only current personal tasks and can be paused", a
   expect((await weekly(false)).json).toMatchObject({ weekly: false, brief: null })
 })
 
+const proposal = async (turn: { id: string; answer: string }) => {
+  const card = (await api("GET")).json.cards.find((c: any) => c.turn === turn.id)
+  expect(card).toBeDefined()
+  const { id, revision, turn: request, ...details } = card
+  expect(JSON.parse(turn.answer)).toEqual(details)
+  return card
+}
+
 test("a memory quote needs its owner's approval and a correction retires its source", async () => {
   const quote = "I travel via Circular Quay."
   const turn = await ask({ calls: [["propose_memory", { text: quote }]], toolResult: true })
-  const card = JSON.parse(turn.answer)
+  const card = await proposal(turn)
   expect(card).toMatchObject({ state: "proposed", kind: "memory", turn: turn.id, text: quote })
   expect((await ask({ context: true })).answer).not.toContain(quote)
   const accept = { action: "accept", id: card.id, revision: card.revision }
@@ -505,19 +525,14 @@ test("page memory must quote the approved personal source, unchanged", async () 
   })
   const page = added.json.page.id
   const propose = async (words: string) =>
-    (
-      await ask({
-        calls: [["propose_memory", { page, text: words }]],
-        toolResult: true,
-      })
-    ).answer
-  expect(await propose("My bicycle takes 25 mm tyres.")).toContain("exact words")
-  const first = JSON.parse(await propose(text))
+    ask({ calls: [["propose_memory", { page, text: words }]], toolResult: true })
+  expect((await propose("My bicycle takes 25 mm tyres.")).answer).toContain("exact words")
+  const first = await proposal(await propose(text))
   const accept = (id: string) => api("POST", "/review", { action: "accept", id, revision: 1 })
   await myles.call("add_todo", { page, text: "Check the size" })
   expect((await accept(first.id)).status).toBe(409)
   expect((await api("GET")).json.memory).not.toContain(text)
-  const second = JSON.parse(await propose(text))
+  const second = await proposal(await propose(text))
   const saved = (await accept(second.id)).json
   expect(saved.memory).toContain(text)
   expect(saved.cards[0]).toMatchObject({ state: "saved", source: { id: page, title: "Bicycle" } })
@@ -533,14 +548,7 @@ test("approved reviews run off chat with just the chosen personal page and no to
   const page = added.json.page.id
   const question = "What do I need to pack?"
   const propose = async (due?: string) =>
-    JSON.parse(
-      (
-        await ask({
-          calls: [["propose_review", { page, question, due }]],
-          toolResult: true,
-        })
-      ).answer,
-    )
+    proposal(await ask({ calls: [["propose_review", { page, question, due }]], toolResult: true }))
   const decide = (card: any, action: string) =>
     api("POST", "/review", { action, id: card.id, revision: card.revision })
   const finished = async (id: string) => {
@@ -556,11 +564,17 @@ test("approved reviews run off chat with just the chosen personal page and no to
   const queued = (await decide(later, "accept")).json.cards[0]
   expect(queued.state).toBe("queued")
   expect((await decide(queued, "dismiss")).json.cards).toEqual([])
+  const listed = async () =>
+    JSON.parse((await ask({ calls: [["list_reviews", {}]], toolResult: true })).answer)
+  expect(await listed()).toEqual([])
   const now = await propose()
   const results = await Promise.all([decide(now, "accept"), decide(now, "accept")])
   expect(results.map((r) => r.status).sort()).toEqual([200, 409])
   const ready = await finished(now.id)
   expect(ready.state).toBe("ready")
+  expect(await listed()).toEqual([
+    { kind: "review", state: "ready", text: question, source: ready.source, result: ready.result },
+  ])
   const input = JSON.parse(ready.result)
   expect(input.tools).toBe(0)
   expect(input.messages.map((m: any) => m.role)).toEqual(["system", "user"])
@@ -573,23 +587,21 @@ test("approved reviews run off chat with just the chosen personal page and no to
   const second = (await myles.call("add_todo", { topic: "Picnic", text: "Pack lunch" })).json.page
     .id
   const compare = async (weekly: boolean) =>
-    JSON.parse(
-      (
-        await ask({
-          calls: [
-            [
-              "propose_review",
-              {
-                page,
-                additional: [second],
-                question,
-                ...(weekly && { due: "tomorrow at 11am", weeks: 3 }),
-              },
-            ],
+    proposal(
+      await ask({
+        calls: [
+          [
+            "propose_review",
+            {
+              page,
+              additional: [second],
+              question,
+              ...(weekly && { due: "tomorrow at 11am", weeks: 3 }),
+            },
           ],
-          toolResult: true,
-        })
-      ).answer,
+        ],
+        toolResult: true,
+      }),
     )
   const multi = await compare(false)
   expect(multi.additional).toEqual([{ id: second, title: "Picnic" }])
@@ -604,8 +616,13 @@ test("approved reviews run off chat with just the chosen personal page and no to
       weeks,
     })
   expect((await agree(multi.id)).status).toBe(200)
-  const data = JSON.parse((await finished(multi.id)).result)
-  expect(JSON.parse(data.messages[1].content).pages.map((p: any) => p.id)).toEqual([page, second])
+  const result = await finished(multi.id)
+  expect(result).toMatchObject({ source: { id: page }, additional: [{ id: second }] })
+  const data = JSON.parse(result.result)
+  expect(JSON.parse(data.messages[1].content).pages).toEqual([
+    { title: "Paddle", markdown: expect.stringContaining("Bring sunscreen") },
+    { title: "Picnic", markdown: expect.stringContaining("Pack lunch") },
+  ])
   const series = await compare(true)
   expect((await agree(series.id)).status).toBe(409)
   expect((await agree(series.id, 2)).status).toBe(409)

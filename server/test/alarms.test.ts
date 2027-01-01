@@ -38,9 +38,9 @@ test("workerd wakes a delegated review and rearms Monday's brief across Sydney's
   const page = json.page.id
   const question = "What should I pack?"
   const queue = async (turnId: string, due: string) => {
-    const script = { calls: [["propose_review", { page, question, due }]], toolResult: true }
-    const turn = await api("", { id: turnId, text: JSON.stringify(script) })
-    const { id, revision } = JSON.parse(turn.answer)
+    const script = { calls: [["propose_review", { page, question, due }]] }
+    await api("", { id: turnId, text: JSON.stringify(script) })
+    const { id, revision } = (await api()).cards.find((c: any) => c.turn === turnId)
     const approved = await api("/review", { action: "accept", id, revision })
     expect(approved.cards[0]).toMatchObject({ id, state: "queued" })
     return approved.cards[0]
@@ -58,11 +58,11 @@ test("workerd wakes a delegated review and rearms Monday's brief across Sydney's
   await wake(Date.parse("2027-03-29T08:00:00+11:00"), monday)
   const { cards, brief } = await api()
   expect(brief).not.toContain("Book train")
-  expect(cards).toMatchObject([{ id, state: "ready" }])
+  expect(cards).toMatchObject([{ id, state: "ready", source: { id: page } }])
   const input = JSON.parse(cards[0].result)
   expect(JSON.parse(input.messages.at(-1).content)).toEqual({
     question,
-    pages: [{ id: page, title: "Camp", markdown: expect.stringContaining("Pack the tent") }],
+    pages: [{ title: "Camp", markdown: expect.stringContaining("Pack the tent") }],
   })
 
   await wake(monday, next)

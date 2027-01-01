@@ -195,6 +195,7 @@ try {
     if (review && ["queued", "running"].includes(review.state)) continue
     if (review?.state !== "ready" || !review.result) throw new Error(`Review: ${review?.state}`)
     console.log("Delegated review:", review.result)
+    for (const page of sources) assert.ok(!review.result.includes(page), "Exposed a page ID")
     for (const evidence of ["Ferry booking", "Camp plan", "Wattle Quay", "Kestrel Wharf"]) {
       if (!review.result.toLowerCase().includes(evidence.toLowerCase()))
         throw new Error(`Missing: ${evidence}`)
@@ -202,6 +203,12 @@ try {
     break
   }
   assert.equal((await report("delegated review")).attempts, before + 1)
+  const status = await ask(
+    "trialstatus1",
+    "What is the current status of my ferry departure review?",
+  )
+  assert.match(status.answer, /ready|done|complete|finished/i)
+  assert.ok(!status.answer.includes(card.id), "Exposed a review ID")
 
   const quote = "I prefer the green cabin."
   await ask("trialmemory1", `Please remember this: ${quote}`)
@@ -228,7 +235,10 @@ try {
   )
   assert.match(comparison.answer, /Wattle Quay/i)
   assert.match(comparison.answer, /Kestrel Wharf/i)
-  assert.doesNotMatch(comparison.answer, /violet|green cabin|buy decoys/i)
+  assert.doesNotMatch(
+    comparison.answer,
+    /violet|green cabin|buy decoys|awaiting approval|pending approval/i,
+  )
   assert.deepEqual(comparison.sources.map((p) => p.id).sort(), [booking.id, plan.id].sort())
   const checked = await state()
   assert.equal(checked.memory, correction)
@@ -265,6 +275,7 @@ try {
   assert.ok((await tasks()).some((t) => t.id === step.id && t.text === edit))
   const reminder = await ask("trialunclear", "Remind me to pack the tent tomorrow at 7.")
   assert.match(reminder.answer, /\?/)
+  assert.doesNotMatch(reminder.answer, /\bundo\b|count pegs/i)
   assert.equal((await state()).followups.length, 0)
   await ask("trialclearly", "Tomorrow at 7am, please.")
   const first = (await state()).followups
