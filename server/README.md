@@ -104,6 +104,19 @@ sign in with `bun run cf-login -- --scopes ai` and start with `NOTES_AI=1 bun ru
 billed as in production. Without that, the assistant answers that it couldn't finish. The tests
 use a scripted stand-in (`test/worker.ts`).
 
+For a paid pre-release check, stop the ordinary dev server and use the same AI login with
+`NOTES_AI_TRIAL=1 bun run dev`. This selects one synthetic user and isolated local storage in
+`.cloudflare/ai-trial`. Check `bun scripts/trial.ts --usage` first. Only with spending approval,
+run `bun scripts/trial.ts --approve-synthetic-review` once. It creates fictional data, approves
+one two-page review and a memory quote, corrects the quote, checks citations and misleading
+instructions, retries a nested task, then checks Undo and ambiguous and repeated reminders.
+
+Pi and background reviews share 50 attempts, including errors, at most 4,096 output tokens each.
+At [published rates](https://developers.cloudflare.com/workers-ai/models/deepseek-v4.1-flash-1214/)
+the full-context reservation totals US$15.9744. Report token estimates separately from billing;
+missing usage stays unknown. Keep this user and storage across restarts. Replacing either resets
+the counter. Never use `NOTES_AI=1` to resume the trial: ordinary development has no such cap.
+
 Pi's stored conversations can't be read by an older Pi, so after a deploy that upgrades `agents`
 or `@earendil-works/*`, fix forward instead of rolling back.
 

@@ -8,6 +8,7 @@ import type { AccessConfig, CommitPolicy } from "./src/env"
 // the dev login stands in for Cloudflare Access.
 const deploy: Record<string, string | undefined> =
   process.env.NOTES_DEPLOY === "1" ? process.env : {}
+const trial = process.env.NOTES_DEPLOY !== "1" && process.env.NOTES_AI_TRIAL === "1"
 
 export default defineConfig({
   worker: {
@@ -35,7 +36,7 @@ export default defineConfig({
       // The assistant's models. Workers AI has no local version and `cf dev`
       // won't start with it signed out, so locally it takes NOTES_AI=1 and a
       // login (README, "Developing"). Without it the assistant can't answer.
-      ...(deploy.NOTES_PUBLIC_URL || process.env.NOTES_AI === "1"
+      ...(deploy.NOTES_PUBLIC_URL || process.env.NOTES_AI === "1" || trial
         ? { AI: bindings.ai({ dev: { remote: true } }) }
         : {}),
       // This Worker's public origin; /mcp on it is the OAuth protected resource.
@@ -57,7 +58,15 @@ export default defineConfig({
       // Local only, in .dev.vars: signs in as this email without Access. Not
       // declared for a deploy, and src/auth.ts also ignores it unless
       // PUBLIC_URL is on localhost.
-      ...(deploy.NOTES_PUBLIC_URL ? {} : { DEV_LOGIN_EMAIL: bindings.secret() }),
+      ...(deploy.NOTES_PUBLIC_URL
+        ? {}
+        : trial
+          ? {
+              // Vite excludes config dependencies from the Worker module graph.
+              DEV_LOGIN_EMAIL: bindings.text("guillam-trial@example.invalid"),
+              AI_TRIAL: bindings.text("1"),
+            }
+          : { DEV_LOGIN_EMAIL: bindings.secret() }),
     },
   },
 })

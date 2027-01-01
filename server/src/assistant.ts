@@ -21,6 +21,7 @@ import { slugOf } from "./format"
 import { type Operations, operations } from "./ops"
 import { notesFromMarkdown, notesMarkdown, type Text } from "./rich"
 import { type Todo, todosUnder } from "./todos"
+import { trialBinding, trialUsage } from "./trial"
 
 // One person's assistant: Pi (the Agents SDK's PiHarness) with tools over
 // the same operations the MCP server and the apps use. It works in their
@@ -108,7 +109,10 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 export class Assistant extends DurableObject<Env> {
   private sql = this.ctx.storage.sql
-  private ai = createAI({ binding: env.AI ?? NO_AI, collectLog: false })
+  private ai = createAI({
+    binding: trialBinding(env.AI ?? NO_AI, this.ctx.storage, env),
+    collectLog: false,
+  })
   private registry = createRegistry()
 
   private harness = new PiHarness({
@@ -285,6 +289,7 @@ export class Assistant extends DurableObject<Env> {
         .map((t) => this.view(t)),
       followups,
       cards: cards.list(),
+      ...(env.AI_TRIAL === "1" && { trial: trialUsage(this.ctx.storage) }),
       memory: kv.get<string>("memory") ?? "",
       revision: kv.get<number>("revision") ?? 0,
       weekly: !!kv.get("nextBrief"),
